@@ -126,19 +126,22 @@ OpenAPI spec: `openapi.json`. Interactive docs at `/docs` when running.
 - **대시보드**: `https://agents.bestconsulting.vip` (이 repo + Hermes 실행엔진 / 한국어 + Cloudflare Access / WSL 로컬 + SQLite). ⚠️ 도메인만 BC와 공유, 코드·DB 독립.
 - **Telegram 봇**: `@myroyalaibot` (화이트리스트 User ID 6206674018 / OpenRouter `anthropic/claude-sonnet-4.5`).
 - **실행 환경**: WSL2 Ubuntu, 사용자 `bestconsulting`. Hermes config: `~/.hermes/{config.yaml,.env,SOUL.md,skills/}`.
-- **상시구동**: systemd user(linger) `hermes-gateway`/`mission-control`/`cloudflared-c3` + Windows 작업스케줄러 ONLOGON keep-alive(`sleep infinity`).
+- **구동 방식 = 온디맨드 (2026-11-10 대표 결정, 상시구동 폐지)**: Windows 프로젝트의 Docker가 같은 WSL VM 메모리 상한을 공유해 메모리 부족→`wsl --shutdown`이 잦았다. 이제 WSL은 **필요할 때만** 뜬다('VS Code (WSL)' 등 실행 시) → systemd user(linger) `hermes-gateway`/`mission-control`/`cloudflared-c3`가 자동 기동, 쓰지 않으면 idle 종료로 메모리 반환.
+  - 꺼져 있는 동안: 대시보드·텔레그램 봇·hermes cron(mc-relay·c6-daily-batch 등) **정지**. Windows 프로젝트 L2는 영향 없음(`l2-launch`가 `wsl -l --running`으로 관측만 하고 네이티브 L2로 처리, `MAIA_L2_WSL_BOOT=1`이면 옛 강제부팅).
+  - Windows 작업 `WSL-Hermes-Gateway`·`MAIA-WSL-HealthWatch` = **Disabled**(가역: `Enable-ScheduledTask`). `.wslconfig` = memory 8GB·swap 8GB·`autoMemoryReclaim=dropCache`(백업 `.wslconfig.bak-20261110`).
+  - 상시구동으로 되돌리려면: 두 작업 Enable + VBS를 `sleep infinity`로 + `.wslconfig`에 `vmIdleTimeout=-1`.
 - **mc-relay**: hermes cron(every 1m, `~/.hermes/cron/`)으로 MC task 자동 처리. 연동 스크립트 `~/mission-control/c3_mc_to_hermes.js`(백업 `.c4-tXX-final`). gateway active여야 발동.
 
 ### 빌드·서비스 기동 확인 (mandate — 2026-09-02 8시간 52분 다운 재발방지)
 - **빌드나 서비스를 건드린 세션은 종료 전 반드시 기동을 확인한다**: `systemctl --user is-active mission-control` + `/health` 엔드포인트 조회(→ `{"status":"ok","db":"ok"}`). **커밋·push 검증은 서비스 기동을 보장하지 않는다** — 09-02 오전 세션이 커밋 5건 push·원격 HEAD까지 검증하고 "손댈 트랙 없음"으로 종결했으나, 중단된 빌드 때문에 대시보드는 그 시점부터 **8시간 52분 다운**(재시작 2,606회)이었다.
 - **증상→원인**: 서비스가 `activating (auto-restart)`로 맴돌고 3005가 connection refused면 십중팔구 **빌드 산출물 부재**다. `.next/`에 `standalone`·`static`·`BUILD_ID`가 있는지 보라(0바이트 `lock` 잔존 = 빌드 중단 흔적). 로그는 `journalctl --user -u mission-control -n 30`.
 - **복구 순서**: ①크래시 루프를 먼저 `stop` — 시작 스크립트가 `static`/`public`을 **지운 뒤 다시 복사**하므로 빌드와 충돌한다 ②`.next/lock` 잔존물 제거 ③`NODE_OPTIONS="--dns-result-order=ipv4first" npx next build --webpack`(Turbopack 행·폰트 IPv6 함정) ④`start` ⑤`/health` 확인. **빌드 20분+ 소요 → 대표께 선고지**.
-- **감시**: healthwatch(Windows 스케줄러, 15분)가 WSL 생존 확인 후 **MC `/health`까지 프로브**해 다운 시 Telegram(6h 쿨다운). 끄기 `MAIA_HEALTHWATCH_MC_OFF=1`, URL override `MAIA_MC_HEALTH_URL`. ⚠️`hermes-gateway`가 살아 있어도 대시보드는 죽을 수 있다(이번 사례) — 둘은 별개 서비스다.
+- **감시** (⚠️2026-11-10 온디맨드 전환으로 **Disabled** — 아래는 재활성 시 거동): healthwatch(Windows 스케줄러, 15분)가 WSL 생존 확인 후 **MC `/health`까지 프로브**해 다운 시 Telegram(6h 쿨다운). 끄기 `MAIA_HEALTHWATCH_MC_OFF=1`, URL override `MAIA_MC_HEALTH_URL`. ⚠️`hermes-gateway`가 살아 있어도 대시보드는 죽을 수 있다(이번 사례) — 둘은 별개 서비스다.
 
 ### WSL git 작업 함정 (mandate)
 - `cd ~/mission-control`이 Git bash 경유 시 무력화됨(BC cwd 고정). **반드시 `powershell -NoProfile -Command "wsl.exe -d Ubuntu -u bestconsulting --cd /home/bestconsulting/mission-control -- git ..."`** (`--cd` 명시). push EXIT=0 믿지 말고 `git ls-remote`로 remote HEAD 직접 검증.
 - ✅ credential 설정됨(2026-07-02 검증): WSL에서 `git -C /home/bestconsulting/mission-control push` 직접 push 성공(`e846ab2`)·`ls-remote` 검증. 과거 "credential 미설정 push 보류" carry는 **해소**. (ai-bootstrap도 동일, `66afd2d`.) ※ 세션이 이미 WSL 내부면 line 위 `powershell ... wsl.exe --cd` 래퍼 불필요 — `git -C <경로>`로 직접.
 
 ### 진행 상태 (C cycle)
-- C1 Hermes+Telegram ✅ / R6 상시구동 ✅(keep-alive 영속성 carry) / C2 위키보고 ✅ / C3 대시보드 ✅ / C4 3층위 정합 ✅(T1~T14).
-- 차기 carry: ④B 부트스트랩 연동(.claude/agents 자동 등록) / WSL keep-alive 영속성 검증 / gateway 자동재기동 진단(SIGTERM 후 미부활 이력).
+- C1 Hermes+Telegram ✅ / R6 상시구동 → 2026-11-10 온디맨드로 전환(keep-alive carry 종결) / C2 위키보고 ✅ / C3 대시보드 ✅ / C4 3층위 정합 ✅(T1~T14).
+- 차기 carry: ④B 부트스트랩 연동(.claude/agents 자동 등록) / gateway 자동재기동 진단(SIGTERM 후 미부활 이력).
