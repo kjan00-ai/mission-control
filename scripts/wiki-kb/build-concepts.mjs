@@ -20,7 +20,7 @@ export const CONCEPTS = `${VAULT}/wiki/concepts`
 export const SHARED = `${VAULT}/wiki/shared-modules`
 const PSHORT = { 'best-consulting-hp': 'BC', StarFollow: 'SF', ModuCare: 'ModuCare', 'mission-control': 'MC' }
 const PORDER = ['best-consulting-hp', 'StarFollow', 'ModuCare', 'mission-control']
-const TODAY = '2026-12-01'
+const TODAY = process.env.WIKI_KB_DATE || new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10) // KST
 
 // 코드 구간(펜스·인라인)을 피해 텍스트 구간에만 fn 적용
 export function mapOutsideCode(text, fn) {

@@ -116,7 +116,10 @@ export function applyWrites(snapdir, writes, { hooks = {} } = {}) {
       results.push({ path: abs, status: 'skipped', reason: 'changed-before-rename', current: cur2 })
       continue
     }
+    // 한계(기지): 위 재확인과 아래 rename 사이의 아주 짧은 창에 제3자가 쓰면 그 내용은 탐지 없이 덮어써진다.
+    // Windows·WSL 을 함께 잠그는 수단이 없어 닫을 수 없다 — 작성자 중지(계획 L2 Codex 반영 4)로 창 자체를 비운다.
     fs.renameSync(tmp, abs)
+    if (hooks.afterRename) hooks.afterRename(abs)
     const post = hashFile(abs)
     if (post === after) {
       appendJournal(snapdir, { path: abs, before: cur, expectedAfter: after, state: 'done' })
@@ -155,7 +158,7 @@ export function recover(snapdir, { dryRun = false } = {}) {
   for (const [p, r] of last) {
     // 중단으로 남은 임시 파일 정리
     if (!dryRun) {
-      try { for (const x of fs.readdirSync(path.dirname(p))) if (x.startsWith(path.basename(p) + '.wikikb-tmp-')) fs.rmSync(path.join(path.dirname(p), x)) } catch {}
+      try { for (const x of fs.readdirSync(path.dirname(p))) if (x.startsWith(path.basename(p) + '.wikikb-tmp-') || x.startsWith(path.basename(p) + '.wikikb-restore-')) fs.rmSync(path.join(path.dirname(p), x)) } catch {}
     }
     const cur = hashFile(p)
     const entry = manifestEntry(snapdir, p)

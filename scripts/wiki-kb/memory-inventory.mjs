@@ -20,10 +20,10 @@ export function parseMemory(buf) {
   let utf8 = true // 엄격 디코딩으로 판정 — 본문에 U+FFFD 예시를 적은 정상 파일을 오탐하지 않게
   try { new TextDecoder('utf-8', { fatal: true }).decode(buf) } catch { utf8 = false }
   const eol = text.includes('\r\n') ? 'crlf' : 'lf'
-  const norm = text.replace(/^﻿/, '').replace(/\r\n/g, '\n')
+  const norm = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
   const m = norm.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
   const fm = m ? m[1] : ''
-  const get = (k) => { const r = fm.match(new RegExp(`^\\s*${k}:\\s*(.*)$`, 'm')); return r ? r[1].trim().replace(/^"(.*)"$/, '$1') : null }
+  const get = (k) => { const r = fm.match(new RegExp(`^\\s*${k}:\\s*(.*)$`, 'm')); return r ? r[1].trim().replace(/^"(.*)"$/, (_, v) => v.replace(/\\"/g, '"')) : null } // YAML 큰따옴표 값의 \" 이스케이프를 푼다
   return { bom, utf8, eol, hasFrontmatter: !!m, name: get('name'), type: get('type'), description: get('description'), body: m ? m[2] : norm }
 }
 

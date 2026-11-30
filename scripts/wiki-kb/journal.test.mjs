@@ -134,6 +134,15 @@ await t('⑭ adopt: 다른 경로로 만든 신규 파일 편입 → recover 가
   J.recover(s); assert.ok(!fs.existsSync(f)); assert.ok(fs.existsSync(old))
 })
 
+await t('⑮ 교체 직후 제3자 쓰기 → conflict 기록, recover 는 제3자 내용 보존', () => {
+  const d = work(); const f = path.join(d, 'a.md'); fs.writeFileSync(f, 'old')
+  const s = J.takeSnapshot('t', [f])
+  const r = J.applyWrites(s, [{ path: f, content: 'new' }], { hooks: { afterRename: p => fs.writeFileSync(p, 'third') } })
+  assert.strictEqual(r[0].status, 'conflict')
+  assert.strictEqual(J.readJournal(s).at(-1).state, 'conflict')
+  const o = J.recover(s); assert.strictEqual(o[0].action, 'third-party-changed'); assert.strictEqual(read(f).toString(), 'third')
+})
+
 fs.rmSync(BASE, { recursive: true, force: true })
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
