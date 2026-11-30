@@ -12,10 +12,11 @@ import crypto from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tokenize, parseInner, linkTo, plainOf, applyChanges, replayInverse, visibleInvariant, TASK_RE, OLD_MEMORY_RE, frontmatterRange } from './repair-core.mjs'
-import { takeSnapshot, applyWrites, sha256, recover } from './journal.mjs'
-import { addRefs, verifyRefsAdd } from './refs-core.mjs'
+import { takeSnapshot, applyWrites, applyDeletes, sha256, recover } from './journal.mjs'
+import { addRefs, verifyRefsAdd, editFrontmatter, verifyFmEdit } from './refs-core.mjs'
 
 const require = createRequire(import.meta.url)
+const WO = require(path.join(os.homedir(), '.ai-bootstrap', 'wiki-origin.js'))
 const L = require(path.join(os.homedir(), '.ai-bootstrap', 'wiki-lint.js'))
 
 export const VAULT = process.env.WIKI_KB_VAULT || '/mnt/d/BestConsulting_OS'
@@ -317,7 +318,17 @@ export function planR10(ctx) {
 }
 
 // ── 검증 ──────────────────────────────────────────────────────────────────
+// 파일별 변환 — plan 자체검증·apply·verify 가 같은 함수를 쓴다. fm=frontmatter 편집(원인 연결), autogen=생성기 구역 교체.
+export function transform(orig, f) {
+  if (f.fm) return editFrontmatter(orig, f.fm)
+  if (f.autogen != null) { const u = WO.replaceAutogen(orig, f.autogen); if (u == null) throw new Error('autogen 구역 없음: ' + f.id); return u }
+  if (f.refs) return addRefs(orig, f.refs, { standalone: !!f.standalone })
+  if (f.append != null) return orig + f.append
+  return applyChanges(orig, f.changes)
+}
 export function checkFile(original, updated, f) {
+  if (f.fm) return verifyFmEdit(original, updated, f.fm) && updated === editFrontmatter(original, f.fm)
+  if (f.autogen != null) return WO.outsideAutogen(original) != null && WO.outsideAutogen(original) === WO.outsideAutogen(updated) && updated === WO.replaceAutogen(original, f.autogen)
   if (f.refs) return verifyRefsAdd(original, updated, f.refs) && updated === addRefs(original, f.refs, { standalone: !!f.standalone })
   if (f.append != null) return updated === original + f.append && f.append.includes(AUTO_MARK)
   const ok1 = replayInverse(original, updated, f.changes)
@@ -379,7 +390,7 @@ async function main() {
     let bad = 0
     for (const f of pl.files) {
       const orig = fs.readFileSync(`${VAULT}/${f.id}`, 'utf8')
-      const upd = f.refs ? addRefs(orig, f.refs, { standalone: !!f.standalone }) : f.append != null ? orig + f.append : applyChanges(orig, f.changes)
+      const upd = transform(orig, f)
       if (!checkFile(orig, upd, f)) { bad++; f.verifyFail = true }
     }
     const planText = JSON.stringify(pl, null, 1)
@@ -401,7 +412,7 @@ async function main() {
       if (fails.length) { console.error('적용 거부 — 쓰기 중지 점검 실패:\n' + fails.map(x => '  - ' + x).join('\n')); process.exitCode = 3; return }
     }
     const label = opt('--label', 'stage4-' + pl.rules.join('').toLowerCase())
-    const targets = [...pl.files.map(f => `${VAULT}/${f.id}`), ...(pl.creates || []).map(c => `${VAULT}/${c.id}`)]
+    const targets = [...pl.files.map(f => `${VAULT}/${f.id}`), ...(pl.creates || []).map(c => `${VAULT}/${c.id}`), ...(pl.deletes || []).map(d => `${VAULT}/${d.id}`)]
     const snap = takeSnapshot(label, targets)
     // 새 파일(R1 작업 페이지)을 먼저 만들고, 하나라도 실패하면 기존 문서를 건드리지 않고 복구한다(codex L2 4a0f937a)
     const createRes = applyWrites(snap, (pl.creates || []).map(c => ({ path: `${VAULT}/${c.id}`, content: c.content, expectBeforeSha: null })))
@@ -414,10 +425,16 @@ async function main() {
     for (const f of pl.files) {
       const abs = `${VAULT}/${f.id}`
       const orig = fs.readFileSync(abs, 'utf8')
-      const upd = f.refs ? addRefs(orig, f.refs, { standalone: !!f.standalone }) : f.append != null ? orig + f.append : applyChanges(orig, f.changes)
+      const upd = transform(orig, f)
       writes.push({ path: abs, content: upd, expectBeforeSha: f.sha })
     }
-    const res = createRes.concat(applyWrites(snap, writes))
+    let res = createRes.concat(applyWrites(snap, writes))
+    // 삭제(이동의 옛 위치) — 계획 시점 sha 와 같을 때만. 새 위치 생성이 전부 성공한 뒤에만 도달한다.
+    if ((pl.deletes || []).length) {
+      const okDel = [], badDel = []
+      for (const d of pl.deletes) { const abs = `${VAULT}/${d.id}`; (sha256(fs.readFileSync(abs)) === d.sha ? okDel : badDel).push(abs) }
+      res = res.concat(badDel.map(p => ({ path: p, status: 'skipped', reason: 'changed-since-plan' })), applyDeletes(snap, okDel))
+    }
     const late = a.includes('--skip-writer-check') ? [] : writerCheck()
     const tally = res.reduce((m, r) => (m[r.status] = (m[r.status] || 0) + 1, m), {})
     fs.writeFileSync(path.join(snap, 'apply-result.json'), JSON.stringify({ plan: opt('--plan'), planSha, tally, res, writerCheckAfter: late }, null, 1))
@@ -429,6 +446,8 @@ async function main() {
     let ok = 0; const fail = [], notWritten = []
     const ar = JSON.parse(fs.readFileSync(path.join(snap, 'apply-result.json'), 'utf8'))
     const done = new Set(ar.res.filter(r => r.status === 'done').map(r => r.path))
+    for (const c of pl.creates || []) { const abs = `${VAULT}/${c.id}`; if (!done.has(abs)) notWritten.push(c.id); else if (!fs.existsSync(abs) || fs.readFileSync(abs, 'utf8') !== c.content) fail.push(c.id + ' :: create-mismatch'); else ok++ }
+    for (const d of pl.deletes || []) { const abs = `${VAULT}/${d.id}`; if (!done.has(abs)) notWritten.push(d.id); else if (fs.existsSync(abs)) fail.push(d.id + ' :: still-exists'); else ok++ }
     for (const f of pl.files) {
       if (!done.has(`${VAULT}/${f.id}`)) { notWritten.push(f.id); continue }
       try {

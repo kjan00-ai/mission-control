@@ -63,3 +63,67 @@ export function verifyRefsAdd(orig, upd, links) {
   const m = upd.match(FM_RE)
   return !!m && links.every(l => m[3].includes(`[[${l.replace(/^\[\[|\]\]$/g, '')}`) || m[3].includes(l))
 }
+
+// ── 원인 연결(2026-12-01) — frontmatter 편집: refs 추가·제거 + 단일행 키 set/unset ──
+// op = { add: [링크], remove: [대상 id], set: {키: 값}, unset: [키] }. 본문·다른 frontmatter 줄은 바이트 동일.
+const linkTarget = l => String(l).replace(/^\s*"|"\s*$/g, '').replace(/^\[\[|\]\]$/g, '').split('|')[0].replace(/\.md$/i, '').trim().toLowerCase()
+function parseRefs(lines) {
+  const i = lines.findIndex(l => /^refs\s*:/.test(l))
+  if (i < 0) return { i: -1, j: -1, items: [], style: 'none' }
+  const inline = lines[i].match(/^refs\s*:\s*\[(.*)\]\s*$/)
+  if (inline) {
+    const items = (inline[1].match(/"(?:[^"\\]|\\.)*"|[^,]+/g) || []).map(s => s.trim()).filter(Boolean).map(s => s.replace(/^"|"$/g, '').replace(/\\"/g, '"'))
+    return { i, j: i + 1, items, style: 'inline' }
+  }
+  if (!/^refs\s*:\s*$/.test(lines[i])) throw new Error('refs 형식 미지원: ' + lines[i])
+  let j = i + 1; const items = []
+  while (j < lines.length && (/^\s+-\s/.test(lines[j]) || /^-\s/.test(lines[j]))) { items.push(lines[j].replace(/^\s*-\s*/, '').trim().replace(/^"|"$/g, '').replace(/\\"/g, '"')); j++ }
+  return { i, j, items, style: 'block', indent: (lines[i + 1] && (lines[i + 1].match(/^(\s*)-/) || [])[1]) || '  ' }
+}
+export function editFrontmatter(text, op = {}) {
+  const m = text.match(FM_RE)
+  if (!m) throw new Error('frontmatter 없음')
+  const [whole, bom, nl] = m
+  let lines = m[3].split(/\r?\n/)
+  const q = l => `"${l.replace(/"/g, '\\"')}"`
+  const rm = new Set((op.remove || []).map(linkTarget))
+  const r = parseRefs(lines)
+  let items = r.items.filter(x => !rm.has(linkTarget(x)))
+  const have = new Set(items.map(linkTarget))
+  for (const l of op.add || []) if (!have.has(linkTarget(l))) { items.push(l); have.add(linkTarget(l)) }
+  const refsLines = r.style === 'inline' ? [`refs: [${items.map(q).join(', ')}]`] : ['refs:', ...items.map(x => `${r.indent || '  '}- ${q(x)}`)]
+  if (r.i < 0) lines = [...lines, ...refsLines]
+  else lines = [...lines.slice(0, r.i), ...refsLines, ...lines.slice(r.j)]
+  for (const k of op.unset || []) lines = lines.filter(l => !new RegExp(`^${k}\\s*:`).test(l))
+  for (const [k, v] of Object.entries(op.set || {})) {
+    const s = `${k}: ${typeof v === 'string' ? q(v) : v}`
+    const idx = lines.findIndex(l => new RegExp(`^${k}\\s*:`).test(l))
+    if (idx >= 0) lines[idx] = s
+    else { const ri = lines.findIndex(l => /^refs\s*:/.test(l)); lines.splice(ri < 0 ? lines.length : ri, 0, s) }
+  }
+  return text.replace(whole, `${bom}---${nl}${lines.join(nl)}${nl}---${m[4]}`)
+}
+export function refsOf(text) {
+  const m = text.match(FM_RE); if (!m) return []
+  try { return parseRefs(m[3].split(/\r?\n/)).items } catch (e) {
+    const sc = m[3].split(/\r?\n/).find(l => /^refs\s*:/.test(l)) // 스칼라 refs(읽기 전용 경로에서만 관용)
+    const v = sc ? sc.replace(/^refs\s*:\s*/, '').trim().replace(/^"|"$/g, '') : ''
+    return v ? [v] : []
+  }
+}
+export function verifyFmEdit(orig, upd, op = {}) {
+  const mo = orig.match(FM_RE), mu = upd.match(FM_RE)
+  if (!mo || !mu) return false
+  if (orig.slice(mo[0].length) !== upd.slice(mu[0].length)) return false
+  const keys = new Set([...(op.unset || []), ...Object.keys(op.set || {})])
+  const rest = fm => { const ls = fm.split(/\r?\n/); const r = parseRefs(ls); return ls.filter((l, k) => !(r.i >= 0 && k >= r.i && k < r.j) && ![...keys].some(x => new RegExp(`^${x}\\s*:`).test(l))).join('\n') }
+  if (rest(mo[3]) !== rest(mu[3])) return false
+  const before = new Set(refsOf(orig).map(linkTarget)), after = new Set(refsOf(upd).map(linkTarget))
+  const rm = new Set((op.remove || []).map(linkTarget))
+  const want = new Set([...before].filter(x => !rm.has(x)).concat((op.add || []).map(linkTarget)))
+  if (want.size !== after.size || [...want].some(x => !after.has(x))) return false
+  const ul = mu[3].split(/\r?\n/)
+  for (const k of op.unset || []) if (ul.some(l => new RegExp(`^${k}\\s*:`).test(l))) return false
+  for (const k of Object.keys(op.set || {})) if (!ul.some(l => new RegExp(`^${k}\\s*:`).test(l))) return false
+  return true
+}
