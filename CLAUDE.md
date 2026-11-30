@@ -127,7 +127,7 @@ OpenAPI spec: `openapi.json`. Interactive docs at `/docs` when running.
 - **Telegram 봇**: `@myroyalaibot` (화이트리스트 User ID 6206674018 / OpenRouter `anthropic/claude-sonnet-4.5`).
 - **실행 환경**: WSL2 Ubuntu, 사용자 `bestconsulting`. Hermes config: `~/.hermes/{config.yaml,.env,SOUL.md,skills/}`.
 - **구동 방식 = 온디맨드 (2026-11-10 대표 결정, 상시구동 폐지)**: Windows 프로젝트의 Docker가 같은 WSL VM 메모리 상한을 공유해 메모리 부족→`wsl --shutdown`이 잦았다. 이제 WSL은 **필요할 때만** 뜬다('VS Code (WSL)' 등 실행 시) → systemd user(linger) `hermes-gateway`/`mission-control`/`cloudflared-c3`가 자동 기동, 쓰지 않으면 idle 종료로 메모리 반환.
-  - 꺼져 있는 동안: 대시보드·텔레그램 봇·hermes cron(mc-relay·c6-daily-batch 등) **정지**. Windows 프로젝트 L2는 영향 없음(`l2-launch`가 `wsl -l --running`으로 관측만 하고 네이티브 L2로 처리, `MAIA_L2_WSL_BOOT=1`이면 옛 강제부팅).
+  - 꺼져 있는 동안: 대시보드·텔레그램 봇·hermes cron(mc-relay·c6-daily-batch 등) **정지**. hermes 는 놓친 실행을 2시간까지만 따라잡으므로, WSL 기동 시 systemd user `c6-catchup.service`(정본 `~/.ai-bootstrap/hermes-scripts/c6-catchup.py`)가 **밀린 c6-daily-batch 를 1회 실행**한다(2026-12-01, 일시정지·비활성 작업은 건드리지 않음). Windows 프로젝트 L2는 영향 없음(`l2-launch`가 `wsl -l --running`으로 관측만 하고 네이티브 L2로 처리, `MAIA_L2_WSL_BOOT=1`이면 옛 강제부팅).
   - Windows 작업 `WSL-Hermes-Gateway`·`MAIA-WSL-HealthWatch` = **Disabled**(가역: `Enable-ScheduledTask`). `.wslconfig` = memory 8GB·swap 8GB·`autoMemoryReclaim=dropCache`(백업 `.wslconfig.bak-20261110`).
   - 상시구동으로 되돌리려면: 두 작업 Enable + VBS를 `sleep infinity`로 + `.wslconfig`에 `vmIdleTimeout=-1`.
 - **mc-relay**: hermes cron(every 1m, `~/.hermes/cron/`)으로 MC task 자동 처리. 연동 스크립트 `~/mission-control/c3_mc_to_hermes.js`(백업 `.c4-tXX-final`). gateway active여야 발동.
