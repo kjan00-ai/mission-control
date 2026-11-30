@@ -132,6 +132,25 @@ export function applyWrites(snapdir, writes, { hooks = {} } = {}) {
   return results
 }
 
+// 삭제(이름 변경 = 새 파일 생성 + 옛 파일 삭제, 2026-12-01 허브 이름 변경). 스냅샷 해시와 같을 때만 지우고,
+// 저널에 expectedAfter:null 로 남긴다 → recover 는 "현재 없음 = 적용 직후 상태" 로 보고 스냅샷에서 되살린다.
+export function applyDeletes(snapdir, paths) {
+  const out = []
+  for (const p0 of paths) {
+    const abs = path.resolve(p0)
+    const entry = manifestEntry(snapdir, abs)
+    if (!entry || !entry.existed) { out.push({ path: abs, status: 'error', reason: 'not-in-snapshot' }); continue }
+    const cur = hashFile(abs)
+    if (cur !== entry.sha256) { out.push({ path: abs, status: 'skipped', reason: 'changed-since-snapshot', current: cur }); continue }
+    appendJournal(snapdir, { path: abs, before: cur, expectedAfter: null, state: 'pending' })
+    fs.rmSync(abs)
+    const post = hashFile(abs)
+    appendJournal(snapdir, { path: abs, before: cur, expectedAfter: null, state: post === null ? 'done' : 'conflict', current: post })
+    out.push({ path: abs, status: post === null ? 'done' : 'conflict' })
+  }
+  return out
+}
+
 // 다른 경로(예: Write 도구 — 훅 검사 실증용)로 만든 신규 파일을 저널에 편입한다.
 // 조건: 스냅샷에 existed:false 로 등록돼 있고, 지금 파일이 있으며, 아직 저널에 없음. 이후 recover 가 이 파일을 지울 수 있다.
 export function adoptCreated(snapdir, p) {

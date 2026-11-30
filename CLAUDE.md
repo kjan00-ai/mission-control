@@ -117,9 +117,9 @@ OpenAPI spec: `openapi.json`. Interactive docs at `/docs` when running.
 - **지식·진행보고·핸드오프**: 위키 `BestConsulting_OS/wiki/projects/mission-control/` (handoffs/decisions/dev-tasks/errors/reviews/references).
 
 ### 세션 시작 시 mandate
-1. **위키 최신 핸드오프 우선 참조**: 위키 `_index.md`가 가리키는 **최신 `[[핸드오프]]`를 추적**해 정독 → 차기 진입점 확인. 인덱스가 불명확하면 `wiki/projects/mission-control/handoffs/`에서 **파일명 날짜가 가장 최신인** `SESSION-HANDOFF-*.md`를 읽는다.
-   - ⚠️ 고정 파일명 금지: 작업이 진행될수록 어긋난다(전역 "Obsidian Wiki 연동" + SF 규약과 일치). **항상 `_index.md` → 최신 핸드오프 경로로 추적**할 것.
-2. **위키 `_index` 참조** + handoffs `to=claude & status=todo` 스캔.
+1. **위키 최신 핸드오프 우선 참조**: 위키 허브 `mission-control.md`(2026-12-01 `_index.md` 에서 이름 변경)가 가리키는 **최신 `[[핸드오프]]`를 추적**해 정독 → 차기 진입점 확인. 인덱스가 불명확하면 `wiki/projects/mission-control/handoffs/`에서 **파일명 날짜가 가장 최신인** `SESSION-HANDOFF-*.md`를 읽는다.
+   - ⚠️ 고정 파일명 금지: 작업이 진행될수록 어긋난다(전역 "Obsidian Wiki 연동" + SF 규약과 일치). **항상 허브 `mission-control.md` → 최신 핸드오프 경로로 추적**할 것.
+2. **위키 허브 `mission-control.md` 참조** + handoffs `to=claude & status=todo` 스캔.
 3. **핵심 메모리 참조**: 위키 `references/` (reference_wsl_daemon_autostart / reference_mc_relay_idempotency / reference_hermes_skill_execute_code_gate / reference_wsl_shutdown_keepalive_restore / project_multiagent_c_cycle).
 
 ### 인프라 좌표 (고정)

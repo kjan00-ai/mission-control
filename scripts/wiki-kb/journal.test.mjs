@@ -143,6 +143,27 @@ await t('⑮ 교체 직후 제3자 쓰기 → conflict 기록, recover 는 제3�
   const o = J.recover(s); assert.strictEqual(o[0].action, 'third-party-changed'); assert.strictEqual(read(f).toString(), 'third')
 })
 
+await t('⑩ 이름 변경(생성+삭제) → recover 로 옛 파일 복원·새 파일 삭제', () => {
+  const d = work(); const o = path.join(d, '_index.md'), nw = path.join(d, 'p.md'); fs.writeFileSync(o, 'HUB')
+  const s = J.takeSnapshot('t', [o, nw])
+  assert.strictEqual(J.applyWrites(s, [{ path: nw, content: 'HUB', expectBeforeSha: null }])[0].status, 'done')
+  assert.strictEqual(J.applyDeletes(s, [o])[0].status, 'done')
+  assert.ok(!fs.existsSync(o) && fs.existsSync(nw))
+  const rec = J.recover(s).map(x => x.action).sort()
+  assert.deepStrictEqual(rec, ['deleted-created', 'restored'])
+  assert.strictEqual(read(o).toString(), 'HUB'); assert.ok(!fs.existsSync(nw))
+})
+await t('⑪ 삭제 대상이 스냅샷 뒤 바뀌면 지우지 않음', () => {
+  const d = work(); const o = path.join(d, 'x.md'); fs.writeFileSync(o, 'A')
+  const s = J.takeSnapshot('t', [o]); fs.writeFileSync(o, 'B')
+  assert.strictEqual(J.applyDeletes(s, [o])[0].status, 'skipped'); assert.strictEqual(read(o).toString(), 'B')
+})
+await t('⑫ 삭제 후 누가 같은 경로에 새로 쓰면 recover 는 건드리지 않음', () => {
+  const d = work(); const o = path.join(d, 'y.md'); fs.writeFileSync(o, 'A')
+  const s = J.takeSnapshot('t', [o]); J.applyDeletes(s, [o]); fs.writeFileSync(o, 'THIRD')
+  assert.strictEqual(J.recover(s)[0].action, 'third-party-changed'); assert.strictEqual(read(o).toString(), 'THIRD')
+})
+
 fs.rmSync(BASE, { recursive: true, force: true })
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
