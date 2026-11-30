@@ -341,7 +341,7 @@ export function writerCheck() {
   // WSL: 자기 조상 프로세스 제외
   const anc = new Set(); let p = process.pid
   for (let i = 0; i < 50 && p > 1; i++) { anc.add(p); try { p = Number(fs.readFileSync(`/proc/${p}/stat`, 'utf8').split(') ')[1].split(' ')[1]) } catch (e) { break } }
-  const out = spawnSync('pgrep', ['-af', '(^|/)(claude|codex|gemini)( |$)'], { encoding: 'utf8' }).stdout || ''
+  const out = spawnSync('pgrep', ['-af', '(^|/)(claude|codex|gemini)( |$)|l2-loop\\.js'], { encoding: 'utf8' }).stdout || ''
   for (const line of out.split('\n').filter(Boolean)) {
     const pid = Number(line.split(' ')[0])
     if (anc.has(pid)) continue
