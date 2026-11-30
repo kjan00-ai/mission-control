@@ -41,6 +41,8 @@ export function chainOf(base) {
 const isAggName = b => /-l2-(aggregation|deepen)-/.test(b)
 const hubIds = p => [`wiki/projects/${p}/${p}`, `wiki/projects/${p}/_index`]
 const vid = abs => abs.slice(V.length + 1).replace(/\.md$/i, '')
+let REPOS = [] // loadCtx 가 설정 — 주 repo 판정(보조 repo 는 family_key 에 repo 이름 접두)
+const keyOf = (root, f) => O.familyKey(root, f, { primary: O.isPrimaryRepo(root, REPOS), repos: REPOS })
 
 // ── 색인 ────────────────────────────────────────────────────────────────────
 function repoIndex(repos) {
@@ -56,19 +58,24 @@ function repoIndex(repos) {
   return { files, bySlug, byFam, byFamRaw }
 }
 function gitHistory(repo) {
-  // 옛 이름 → 현재 경로(이름 변경 추적) / 삭제 커밋
+  // 옛 이름(slug) → 후보들. 같은 이름이 여러 경로면 모두 보존해 모호를 판정한다(L2 8fb21030).
   const out = { renamed: new Map(), deleted: new Map() }
   let txt = ''
-  try { txt = execFileSync('git', ['-C', repo, 'log', '--all', '-M', '--name-status', '--format=@%H', '--diff-filter=RD', '--', '*.md', '*.sql'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 120000 }) } catch (e) { return out }
+  try { txt = execFileSync('git', ['-C', repo, 'log', 'HEAD', '-M', '--name-status', '--format=@%H', '--diff-filter=RD', '--', '*.md', '*.sql'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 120000 }) } catch (e) { return out }
   let commit = null
+  const push = (m, k, v) => { const a = m.get(k) || m.set(k, []).get(k); if (!a.some(x => x.path === v.path)) a.push(v) }
   for (const line of txt.split('\n')) {
     if (line.startsWith('@')) { commit = line.slice(1); continue }
     const p = line.split('\t')
-    if (/^R\d*$/.test(p[0]) && p[2]) { const k = O.asciiSlug(path.basename(p[1])); if (!out.renamed.has(k)) out.renamed.set(k, path.join(repo, p[2])) } // log 는 최신→과거: 처음 본 것이 최신
-    else if (p[0] === 'D' && p[1]) { const k = O.asciiSlug(path.basename(p[1])); if (!out.deleted.has(k)) out.deleted.set(k, { path: path.join(repo, p[1]), commit }) }
+    if (/^R\d*$/.test(p[0]) && p[2]) push(out.renamed, O.asciiSlug(path.basename(p[1])), { from: path.join(repo, p[1]), path: path.join(repo, p[2]) }) // 최신→과거 순
+    else if (p[0] === 'D' && p[1]) push(out.deleted, O.asciiSlug(path.basename(p[1])), { path: path.join(repo, p[1]), commit })
   }
-  // 이름 변경 사슬 끝까지
-  for (const [k, v] of out.renamed) { let cur = v, n = 0; while (!fs.existsSync(cur) && out.renamed.has(O.asciiSlug(path.basename(cur))) && n++ < 10) cur = out.renamed.get(O.asciiSlug(path.basename(cur))); out.renamed.set(k, cur) }
+  // 이름 변경 사슬 끝까지(후보마다)
+  for (const arr of out.renamed.values()) for (const v of arr) {
+    let cur = v.path, n = 0
+    while (!fs.existsSync(cur) && n++ < 10) { const nx = (out.renamed.get(O.asciiSlug(path.basename(cur))) || []).find(x => x.from === cur); if (!nx) break; cur = nx.path }
+    v.final = cur
+  }
   return out
 }
 function snapshotDirs() {
@@ -83,7 +90,7 @@ function makeResolver(project, ctx) {
   let shaIdx = null, headIdx = null
   const unique = (arr) => {
     if (!arr || !arr.length) return { none: true }
-    const keys = new Set(arr.map(x => O.familyKey(x.root, x.f)))
+    const keys = new Set(arr.map(x => keyOf(x.root, x.f)))
     if (keys.size > 1) return { ambiguous: true, cands: arr.map(x => x.f).slice(0, 4) }
     const nonArch = arr.filter(x => !/[\\/]archive[\\/]/.test(x.f))
     const pick = (nonArch.length ? nonArch : arr).sort((a, b) => b.f.localeCompare(a.f))[0]
@@ -91,7 +98,7 @@ function makeResolver(project, ctx) {
   }
   const viaPathValue = (val) => {
     if (!val) return null
-    const tokens = String(val).replace(/\\{2,}/g, '\\').split(/\s+·\s+|\s*,\s*/).map(s => s.trim().replace(/^`|`$/g, '').replace(/\s*\(.*\)$/, '')).filter(Boolean)
+    const tokens = String(val).replace(/\\{2,}/g, '\\').split(/\s+·\s+|\s*,\s*/).map(s => s.trim().replace(/^`|`$/g, '').replace(/\s*\(.*\)$/, '').replace(/^(?:repo|path|원문|경로)\s*:?\s+/i, '').replace(/^(?:repo|path|원문|경로):\s*/i, '')).filter(Boolean)
     for (const t of tokens) {
       if (!/[\\/]|\.(md|sql)$/i.test(t)) continue
       if (O.isSnapshotPath(t)) continue
@@ -102,7 +109,10 @@ function makeResolver(project, ctx) {
         const root = repos.find(r => c.startsWith(r + '/')) || O.findRepoRoot(c)
         if (root) return { kind: 'repo', path: c, root, how: 'frontmatter' }
       }
-      const u = unique(ri.bySlug.get(O.asciiSlug(path.basename(loc))))
+      // 명시 경로가 사라진 경우(옛 OneDrive 절대경로 등): 같은 파일명 중 repo 상대 경로 꼬리가 일치하는 것만(L2 34b7b283)
+      const tail = loc.replace(/\\/g, '/').toLowerCase()
+      const hits = (ri.bySlug.get(O.asciiSlug(path.basename(loc))) || []).filter(x => { const rel = path.relative(x.root, x.f).replace(/\\/g, '/').toLowerCase().replace(/(^|\/)archive\/\d{4}-\d{2}(?=\/)/, ''); const t2 = tail.replace(/(^|\/)archive\/\d{4}-\d{2}(?=\/)/, ''); return t2 === rel || t2.endsWith('/' + rel) }) // 보관함 이동은 같은 문서
+      const u = unique(hits)
       if (u.hit) return { kind: 'repo', path: u.hit.f, root: u.hit.root, how: 'frontmatter-basename' }
     }
     return null
@@ -127,19 +137,24 @@ function makeResolver(project, ctx) {
     const m = String(name).match(new RegExp('^' + re, 'i')); if (!m) return null
     const want = new RegExp('^' + re.replace('(\\d+)', m[1].replace(/^0+/, '0*')) + '(?:[_-]|$)', 'i')
     const fams = new Map()
-    for (const x of ri.files) { const b = path.basename(x.f); if (want.test(b)) fams.set(O.familyKey(x.root, x.f), x) }
+    for (const x of ri.files) { const b = path.basename(x.f); if (want.test(b)) fams.set(keyOf(x.root, x.f), x) }
     if (fams.size === 1) { const x = [...fams.values()][0]; return { kind: 'repo', path: x.f, root: x.root, how: 'doc-number' } }
     if (fams.size > 1) return { kind: 'unresolved', reason: 'ambiguous-doc-number', cands: [...fams.keys()].slice(0, 4) }
     return null
   }
   const viaHistory = (name) => {
     const k = O.asciiSlug(name)
+    const ren = [], del = []
     for (const h of hist) {
-      const r = h.h.renamed.get(k)
-      if (r && fs.existsSync(r)) return { kind: 'repo', path: r, root: h.repo, how: 'git-rename' }
-      const d = h.h.deleted.get(k)
-      if (d) return { kind: 'repo', path: d.path, root: h.repo, deleted: d.commit, how: 'git-deleted' }
+      for (const v of h.h.renamed.get(k) || []) if (v.final && fs.existsSync(v.final)) ren.push({ path: v.final, root: h.repo })
+      for (const d of h.h.deleted.get(k) || []) if (!fs.existsSync(d.path)) del.push({ ...d, root: h.repo }) // 현재 HEAD 에 다시 있으면 삭제 아님
     }
+    const rk = new Set(ren.map(x => keyOf(x.root, x.path)))
+    if (rk.size === 1) return { kind: 'repo', path: ren[0].path, root: ren[0].root, how: 'git-rename' }
+    if (rk.size > 1) return { kind: 'unresolved', reason: 'ambiguous-git-rename', cands: [...rk].slice(0, 4) }
+    const dk = new Set(del.map(x => keyOf(x.root, x.path)))
+    if (dk.size === 1) return { kind: 'repo', path: del[0].path, root: del[0].root, deleted: del[0].commit, how: 'git-deleted' }
+    if (dk.size > 1) return { kind: 'unresolved', reason: 'ambiguous-git-deleted', cands: [...dk].slice(0, 4) }
     return null
   }
   const viaSnapshot = (chain) => {
@@ -174,7 +189,7 @@ function makeResolver(project, ctx) {
         for (const c of cands) {
           if (!fs.existsSync(c) || !O.asciiSlug(path.basename(c)).includes(core)) continue
           const root = repos.find(r => c.startsWith(r + '/')) || O.findRepoRoot(c); if (!root) continue
-          seen.set(O.familyKey(root, c), { path: c, root })
+          seen.set(keyOf(root, c), { path: c, root })
         }
       }
     }
@@ -194,7 +209,7 @@ function makeResolver(project, ctx) {
     for (const x of ri.files) {
       const sl = O.asciiSlug(O.familyOf(path.basename(x.f)))
       if (sl !== core && !sl.startsWith(core + '-')) continue
-      const k = O.familyKey(x.root, x.f)
+      const k = keyOf(x.root, x.f)
       if (kind && !new RegExp(`(^|/)${kind}(/|$)`).test(k.slice(0, k.lastIndexOf('/')))) continue
       fams.set(k, x)
     }
@@ -251,6 +266,7 @@ function loadCtx(project) {
   const rules = O.loadRules()
   const pr = rules.projects?.[project]; if (!pr) throw new Error('규칙에 프로젝트 없음: ' + project)
   const repos = pr.repos.filter(r => fs.existsSync(r))
+  REPOS = pr.repos
   const ri = repoIndex(repos)
   const hist = repos.map(r => ({ repo: r, h: gitHistory(r) }))
   const wikiBySlug = new Map()
@@ -267,11 +283,11 @@ function planOrigin(project, folders) {
   for (const [c, docs] of chains) res.set(c, resolve(c, docs))
   // 계열(원문 연결 페이지) — 리뷰된 계열 + 그 상위 사슬
   const allFam = new Map()
-  for (const x of ctx.ri.files) { const k = O.familyKey(x.root, x.f); (allFam.get(k) || allFam.set(k, { root: x.root, files: [] }).get(k)).files.push(x.f) }
+  for (const x of ctx.ri.files) { const k = keyOf(x.root, x.f); (allFam.get(k) || allFam.set(k, { root: x.root, files: [] }).get(k)).files.push(x.f) }
   const fams = new Map() // key → {root, files, chains:[], deleted}
   const want = (key, root, extra = {}) => { if (!fams.has(key)) fams.set(key, { root, files: (allFam.get(key) || { files: [] }).files.slice(), chains: [], ...extra }); return fams.get(key) }
   for (const [c, r] of res) if (r.kind === 'repo') {
-    const key = O.familyKey(r.root, r.path)
+    const key = keyOf(r.root, r.path)
     const fe = want(key, r.root, r.deleted ? { deleted: r.deleted } : {})
     if (!fe.files.length) fe.files.push(r.path)
     fe.chains.push(c); r.key = key
@@ -299,15 +315,18 @@ function planOrigin(project, folders) {
   }
   // 페이지 id (같은 계열 이름이 여러 디렉터리 → 구분 이름)
   const nameCount = new Map()
-  for (const k of fams.keys()) { const n = O.readableSlug(k.slice(k.lastIndexOf('/') + 1)).toLowerCase(); nameCount.set(n, (nameCount.get(n) || 0) + 1) }
+  const baseName = k => O.pageId(project, k, false).split('/').pop().toLowerCase()
+  for (const k of fams.keys()) { const n = baseName(k); nameCount.set(n, (nameCount.get(n) || 0) + 1) }
   const idOf = new Map()
   for (const k of fams.keys()) {
-    let id = O.pageId(project, k, nameCount.get(O.readableSlug(k.slice(k.lastIndexOf('/') + 1)).toLowerCase()) > 1)
-    // 이미 있는 페이지가 다른 family_key 면 구분 이름
-    const abs = `${V}/${id}.md`
-    if (fs.existsSync(abs)) { const fk = fmVal(fs.readFileSync(abs, 'utf8'), 'family_key'); if (fk && fk !== k) id = O.pageId(project, k, true) }
+    // 후보 id 마다 디스크 소유 계열 확인 — 없거나 같은 계열일 때만 사용(L2 e0ba100f: 남의 페이지를 덮어쓰지 않음)
+    const owned = id => { const abs = `${V}/${id}.md`; return !fs.existsSync(abs) || fmVal(fs.readFileSync(abs, 'utf8'), 'family_key') === k }
+    const cands = nameCount.get(baseName(k)) > 1 ? [O.pageId(project, k, true)] : [O.pageId(project, k, false), O.pageId(project, k, true)]
+    const id = cands.find(owned)
+    if (!id) throw new Error(`원문 페이지 id 를 확보할 수 없음(다른 계열이 차지): ${k} → ${cands.join(', ')}`)
     idOf.set(k, id)
   }
+  { const seenId = new Map(); for (const [k, id] of idOf) { const l = id.toLowerCase(); if (seenId.has(l)) throw new Error(`원문 페이지 id 중복: ${id} ← ${seenId.get(l)} / ${k}`); seenId.set(l, k) } } // L2 fccc68fd
   const originId = r => r.kind === 'wiki' ? r.id : r.kind === 'repo' ? idOf.get(r.key) : null
   // 리뷰 목록(원인 페이지 autogen): 묶음의 head 중 집계 우선
   const reviewsOf = new Map()
@@ -323,10 +342,18 @@ function planOrigin(project, folders) {
   for (const [k, fe] of fams) {
     const id = idOf.get(k), abs = `${V}/${id}.md`
     const pid = parent.get(k) ? idOf.get(parent.get(k)) : null
-    if (fs.existsSync(abs)) { // 재실행 — autogen 만 갱신
+    if (fs.existsSync(abs)) { // 재실행 — 생성기 소유 페이지면 frontmatter(상위·원문 경로·refs)+autogen 갱신(L2 abd9ea1c), 아니면 autogen 만
       const cur = fs.readFileSync(abs, 'utf8'); const auto = autoOf(k)
-      const upd = O.replaceAutogen(cur, auto)
-      if (upd != null && upd !== cur) files.push({ id: id + '.md', sha: sha256(Buffer.from(cur, 'utf8')), autogen: auto, rule: 'O2' })
+      if (/^author: origin-link$/m.test(cur.slice(0, 2000))) {
+        const date = fmVal(cur, 'date') || undefined
+        const want = O.renderPage({ project, key: k, title: '', repoPaths: fe.deleted ? [] : [...new Set(fe.files)], parentId: pid, parentUnresolved: parentUnres.has(k), deleted: fe.deleted, auto, date })
+        const fmText = want.match(/^---\n[\s\S]*?\n---\n/)[0]
+        const f = { id: id + '.md', sha: sha256(Buffer.from(cur, 'utf8')), pointer: { fm: fmText, autogen: auto }, rule: 'O2' }
+        if (transform(cur, f) !== cur) files.push(f)
+      } else {
+        const upd = O.replaceAutogen(cur, auto)
+        if (upd != null && upd !== cur) files.push({ id: id + '.md', sha: sha256(Buffer.from(cur, 'utf8')), autogen: auto, rule: 'O2' })
+      }
       continue
     }
     const content = O.renderPage({ project, key: k, title: k.slice(k.lastIndexOf('/') + 1), repoPaths: fe.deleted ? [] : [...new Set(fe.files)].sort(), parentId: pid, parentUnresolved: parentUnres.has(k), deleted: fe.deleted, auto: autoOf(k) })
@@ -399,9 +426,14 @@ function planMove(from, to) {
     if (FM_RE.test(text)) {
       content = editFrontmatter(text, { remove: hubIds(from), ...(refsOf(text).some(r => hubIds(from).some(h => r.toLowerCase().includes(h.toLowerCase()))) ? { add: [`[[${O.hubId(to)}|${to}]]`] } : {}), ...(fmVal(text, 'project') ? { set: { project: to } } : {}) })
       content = content.replace(new RegExp(`^project: "${to}"$`, 'm'), `project: ${to}`)
+      // 이동 대상 파일을 가리키는 경로형 링크만 새 위치로(L2 1dcba521 — 접두 일괄 치환 금지)
+      content = content.replace(new RegExp(`\\[\\[wiki/projects/${from}/([^\\]|#]+)`, 'g'), (m, rest) => fs.existsSync(path.join(base, rest + '.md')) && !/^(_index|${from})$/.test(rest) ? `[[wiki/projects/${to}/${rest}` : m)
     }
     creates.push({ id: vid(dest) + '.md', content, rule: 'M1', from: vid(abs) + '.md' })
   }
+  // 외부 문서가 옛 경로를 경로형으로 가리키면 거부(L2 6ee01a96 — 이동이 링크를 끊지 않게). 이름형 링크는 위치와 무관하게 해석된다.
+  const ext = walk(path.join(V, 'wiki'), [], q => q.endsWith('.md') && !q.startsWith(base + '/')).filter(q => fs.readFileSync(q, 'utf8').toLowerCase().includes(`wiki/projects/${from.toLowerCase()}/`))
+  if (ext.length) throw new Error(`이동 거부 — 외부 문서 ${ext.length}개가 옛 경로를 가리킴. 먼저 링크를 고칠 것:\n` + ext.slice(0, 20).map(q => '  - ' + vid(q)).join('\n'))
   if (reports.some(r => r.kind === 'collision')) throw new Error('이동 충돌: ' + JSON.stringify(reports))
   return { plan: { stage: 'origin-move', at: new Date().toISOString(), rules: ['M1'], files: [], creates, deletes, reports }, stats: { creates: creates.length, deletes: deletes.length } }
 }
@@ -469,8 +501,10 @@ export function measure(only) {
     const chains = collectReviews([p])
     for (const docs of chains.values()) for (const d of docs.filter(d => d.head)) {
       const o = out[p]; o.heads++
-      const tg = refsOf(d.text).map(r => r.replace(/^\[\[|\]\]$/g, '').split('|')[0].replace(/\.md$/, '').toLowerCase())
-      if (tg.some(t => t.includes('/sources/') || (t.startsWith(`wiki/projects/${p.toLowerCase()}/`) && !t.includes('/reviews/') && !hubIds(p).map(h => h.toLowerCase()).includes(t)))) o.headsWithOrigin++
+      // 실제로 해석되는 링크만 센다(L2 263c20a3) — 문자열에 /sources/ 가 있어도 깨졌으면 원인 없음
+      const tg = refsOf(d.text).filter(r => /^\[\[/.test(r)).map(r => { const t = r.replace(/^\[\[|\]\]$/g, '').split('|')[0]; const x = L.resolveLink(index, `${V}/${d.id}.md`, t); return x.status === 'ok' ? x.path.replace(/\.md$/, '').toLowerCase() : null }).filter(Boolean)
+      const pl = p.toLowerCase(), hl = hubIds(p).map(h => h.toLowerCase())
+      if (tg.some(t => t.startsWith(`wiki/projects/${pl}/`) && (t.includes('/sources/') || (!t.includes('/reviews/') && !hl.includes(t))))) o.headsWithOrigin++
       else if (fmVal(d.text, 'origin') === 'unresolved') o.headsUnresolved++
       else if (tg.some(t => hubIds(p).map(h => h.toLowerCase()).includes(t))) o.headsHubNoMark++
     }

@@ -319,7 +319,15 @@ export function planR10(ctx) {
 
 // ── 검증 ──────────────────────────────────────────────────────────────────
 // 파일별 변환 — plan 자체검증·apply·verify 가 같은 함수를 쓴다. fm=frontmatter 편집(원인 연결), autogen=생성기 구역 교체.
+// pointer = 생성기 소유 원문 연결 페이지 갱신: frontmatter 통째 교체 + autogen 구역 교체. 그 밖의 본문은 바이트 동일.
+const PFM_RE = /^(﻿?)---\r?\n[\s\S]*?\r?\n---\r?\n/
+function pointerUpdate(orig, p) {
+  if (!PFM_RE.test(orig)) throw new Error('frontmatter 없음')
+  const withFm = orig.replace(PFM_RE, (m, bom) => bom + p.fm)
+  const u = WO.replaceAutogen(withFm, p.autogen); if (u == null) throw new Error('autogen 구역 없음'); return u
+}
 export function transform(orig, f) {
+  if (f.pointer) return pointerUpdate(orig, f.pointer)
   if (f.fm) return editFrontmatter(orig, f.fm)
   if (f.autogen != null) { const u = WO.replaceAutogen(orig, f.autogen); if (u == null) throw new Error('autogen 구역 없음: ' + f.id); return u }
   if (f.refs) return addRefs(orig, f.refs, { standalone: !!f.standalone })
@@ -327,6 +335,7 @@ export function transform(orig, f) {
   return applyChanges(orig, f.changes)
 }
 export function checkFile(original, updated, f) {
+  if (f.pointer) { const body = t => WO.outsideAutogen(t.replace(PFM_RE, '')); return /^author: origin-link$/m.test(original.slice(0, 2000)) && body(original) != null && body(original) === body(updated) && updated === pointerUpdate(original, f.pointer) }
   if (f.fm) return verifyFmEdit(original, updated, f.fm) && updated === editFrontmatter(original, f.fm)
   if (f.autogen != null) return WO.outsideAutogen(original) != null && WO.outsideAutogen(original) === WO.outsideAutogen(updated) && updated === WO.replaceAutogen(original, f.autogen)
   if (f.refs) return verifyRefsAdd(original, updated, f.refs) && updated === addRefs(original, f.refs, { standalone: !!f.standalone })
@@ -430,7 +439,10 @@ async function main() {
     }
     let res = createRes.concat(applyWrites(snap, writes))
     // 삭제(이동의 옛 위치) — 계획 시점 sha 와 같을 때만. 새 위치 생성이 전부 성공한 뒤에만 도달한다.
-    if ((pl.deletes || []).length) {
+    // L2 16e2a6f4: 생성·참조 갱신이 하나라도 done 이 아니면 옛 파일을 지우지 않는다(링크 단절 방지 — 다음 실행에서 재처리)
+    const writesAllDone = res.every(r => r.status === 'done')
+    if (!writesAllDone && (pl.deletes || []).length) res = res.concat(pl.deletes.map(d => ({ path: `${VAULT}/${d.id}`, status: 'skipped', reason: 'writes-incomplete' })))
+    else if ((pl.deletes || []).length) {
       const okDel = [], badDel = []
       for (const d of pl.deletes) { const abs = `${VAULT}/${d.id}`; (sha256(fs.readFileSync(abs)) === d.sha ? okDel : badDel).push(abs) }
       res = res.concat(badDel.map(p => ({ path: p, status: 'skipped', reason: 'changed-since-plan' })), applyDeletes(snap, okDel))
