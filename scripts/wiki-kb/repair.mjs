@@ -13,6 +13,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tokenize, parseInner, linkTo, plainOf, applyChanges, replayInverse, visibleInvariant, TASK_RE, OLD_MEMORY_RE, frontmatterRange } from './repair-core.mjs'
 import { takeSnapshot, applyWrites, sha256, recover } from './journal.mjs'
+import { addRefs, verifyRefsAdd } from './refs-core.mjs'
 
 const require = createRequire(import.meta.url)
 const L = require(path.join(os.homedir(), '.ai-bootstrap', 'wiki-lint.js'))
@@ -317,6 +318,7 @@ export function planR10(ctx) {
 
 // ── 검증 ──────────────────────────────────────────────────────────────────
 export function checkFile(original, updated, f) {
+  if (f.refs) return verifyRefsAdd(original, updated, f.refs) && updated === addRefs(original, f.refs, { standalone: !!f.standalone })
   if (f.append != null) return updated === original + f.append && f.append.includes(AUTO_MARK)
   const ok1 = replayInverse(original, updated, f.changes)
   const ok2 = visibleInvariant(original, updated, f.changes.filter(c => c.suffix).map(c => c.suffix))
@@ -377,7 +379,7 @@ async function main() {
     let bad = 0
     for (const f of pl.files) {
       const orig = fs.readFileSync(`${VAULT}/${f.id}`, 'utf8')
-      const upd = f.append != null ? orig + f.append : applyChanges(orig, f.changes)
+      const upd = f.refs ? addRefs(orig, f.refs, { standalone: !!f.standalone }) : f.append != null ? orig + f.append : applyChanges(orig, f.changes)
       if (!checkFile(orig, upd, f)) { bad++; f.verifyFail = true }
     }
     const planText = JSON.stringify(pl, null, 1)
@@ -412,7 +414,7 @@ async function main() {
     for (const f of pl.files) {
       const abs = `${VAULT}/${f.id}`
       const orig = fs.readFileSync(abs, 'utf8')
-      const upd = f.append != null ? orig + f.append : applyChanges(orig, f.changes)
+      const upd = f.refs ? addRefs(orig, f.refs, { standalone: !!f.standalone }) : f.append != null ? orig + f.append : applyChanges(orig, f.changes)
       writes.push({ path: abs, content: upd, expectBeforeSha: f.sha })
     }
     const res = createRes.concat(applyWrites(snap, writes))
