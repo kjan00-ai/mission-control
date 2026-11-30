@@ -213,13 +213,14 @@ function r9Changes(ctx, cands, docId, text, existingTargets) {
 }
 
 // ── 계획 수립 ──────────────────────────────────────────────────────────────
-export function plan(ctx, rules, { now = Date.now() } = {}) {
+export function plan(ctx, rules, { now = Date.now(), only = null } = {}) {
   const docs = ctx.index.ids.filter(id => /^wiki\//.test(id))
   const files = [] // {id, sha, changes, kind:'edit'}
   const reports = []
   const taskRefs = new Map() // pageId → Set(docId)
   const cands = rules.has('R9') ? r9Candidates(ctx) : null
   for (const id of docs) {
+    if (only && !only.has(id)) continue
     const abs = `${VAULT}/${id}`
     let buf; try { buf = fs.readFileSync(abs) } catch (e) { continue }
     const text = buf.toString('utf8'); _txt.set(abs, text)
@@ -331,6 +332,7 @@ export function writerCheck() {
   else for (const line of win.split(/\r?\n/).filter(Boolean)) {
     const [pid, name, cmd = ''] = line.split('\t')
     if (/^obsidian/i.test(name)) fails.push(`Obsidian.exe 실행 중(PID ${pid}) → Obsidian 을 닫고 다시 실행`)
+    else if (/^claude/i.test(name) && /--chrome-native-host/.test(cmd)) continue // Chrome 확장 네이티브 호스트 — 세션 아님, 위키 쓰기 없음
     else if (/^claude/i.test(name)) fails.push(`Windows claude.exe 실행 중(PID ${pid}) → 다른 Claude 창을 닫거나 작업을 멈춘 뒤 재실행`)
     else if (/codex|gemini/i.test(name + ' ' + cmd) && /^(node|codex|gemini)/i.test(name)) fails.push(`Windows ${name} (codex/gemini) 실행 중(PID ${pid}) → 해당 CLI 를 종료 후 재실행`)
   }
@@ -369,7 +371,8 @@ async function main() {
     const ctx = loadContext()
     let pl
     if (rules.has('R10')) { const r = planR10(ctx); pl = { rules: [...rules], at: new Date().toISOString(), files: r.files, creates: [], reports: r.reports, isolatedTotal: r.isolatedTotal } }
-    else pl = plan(ctx, rules)
+    else pl = plan(ctx, rules, { only: opt('--only') ? new Set(opt('--only').split(',')) : null })
+    if (opt('--only') && rules.has('R1')) pl.creates = pl.creates.filter(c => !fs.existsSync(`${VAULT}/${c.id}`)) // 이미 만든 작업 페이지는 다시 만들지 않는다
     // 드라이런 자체 검증: 계획대로 적용한 결과가 검증을 통과하는가
     let bad = 0
     for (const f of pl.files) {
@@ -421,13 +424,18 @@ async function main() {
   }
   if (cmd === 'verify') {
     const snap = opt('--snap'); const pl = JSON.parse(fs.readFileSync(opt('--plan'), 'utf8'))
-    let ok = 0; const fail = []
+    let ok = 0; const fail = [], notWritten = []
+    const ar = JSON.parse(fs.readFileSync(path.join(snap, 'apply-result.json'), 'utf8'))
+    const done = new Set(ar.res.filter(r => r.status === 'done').map(r => r.path))
     for (const f of pl.files) {
-      const orig = fs.readFileSync(path.join(snap, 'files', `${VAULT}/${f.id}`.replace(/^\//, '')), 'utf8')
-      const cur = fs.readFileSync(`${VAULT}/${f.id}`, 'utf8')
-      if (checkFile(orig, cur, f)) ok++; else fail.push(f.id)
+      if (!done.has(`${VAULT}/${f.id}`)) { notWritten.push(f.id); continue }
+      try {
+        const orig = fs.readFileSync(path.join(snap, 'files', `${VAULT}/${f.id}`.replace(/^\//, '')), 'utf8')
+        const cur = fs.readFileSync(`${VAULT}/${f.id}`, 'utf8')
+        if (checkFile(orig, cur, f)) ok++; else fail.push(f.id)
+      } catch (e) { fail.push(f.id + ' :: ' + e.message) }
     }
-    console.log(JSON.stringify({ ok, fail }, null, 1))
+    console.log(JSON.stringify({ ok, fail, notWritten }, null, 1))
     if (fail.length) process.exitCode = 4
     return
   }
