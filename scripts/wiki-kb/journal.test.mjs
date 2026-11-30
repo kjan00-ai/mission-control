@@ -124,6 +124,16 @@ await t('⑬ 원래 있던 빈 폴더는 복구 후에도 남김', () => {
   assert.ok(!fs.existsSync(f)); assert.ok(fs.existsSync(empty), '원래 있던 빈 폴더 삭제됨')
 })
 
+await t('⑭ adopt: 다른 경로로 만든 신규 파일 편입 → recover 가 삭제, 기존 파일·미등록은 거부', () => {
+  const d = work(); const f = path.join(d, 'w.md'); const old = path.join(d, 'old.md'); fs.writeFileSync(old, 'o')
+  const s = J.takeSnapshot('t', [f, old]); fs.writeFileSync(f, 'via write tool')
+  assert.strictEqual(J.adoptCreated(s, f).status, 'done')
+  assert.strictEqual(J.adoptCreated(s, f).reason, 'already-journaled')
+  assert.strictEqual(J.adoptCreated(s, old).reason, 'existed-at-snapshot')
+  assert.strictEqual(J.adoptCreated(s, path.join(d, 'x.md')).reason, 'not-in-snapshot')
+  J.recover(s); assert.ok(!fs.existsSync(f)); assert.ok(fs.existsSync(old))
+})
+
 fs.rmSync(BASE, { recursive: true, force: true })
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

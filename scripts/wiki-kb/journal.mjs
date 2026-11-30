@@ -129,6 +129,20 @@ export function applyWrites(snapdir, writes, { hooks = {} } = {}) {
   return results
 }
 
+// 다른 경로(예: Write 도구 — 훅 검사 실증용)로 만든 신규 파일을 저널에 편입한다.
+// 조건: 스냅샷에 existed:false 로 등록돼 있고, 지금 파일이 있으며, 아직 저널에 없음. 이후 recover 가 이 파일을 지울 수 있다.
+export function adoptCreated(snapdir, p) {
+  const abs = path.resolve(p)
+  const e = manifestEntry(snapdir, abs)
+  if (!e) return { path: abs, status: "error", reason: "not-in-snapshot" }
+  if (e.existed) return { path: abs, status: "error", reason: "existed-at-snapshot" }
+  if (readJournal(snapdir).some(r => r.path === abs)) return { path: abs, status: "error", reason: "already-journaled" }
+  const h = hashFile(abs)
+  if (!h) return { path: abs, status: "error", reason: "missing" }
+  appendJournal(snapdir, { path: abs, before: null, expectedAfter: h, state: "done", adopted: true })
+  return { path: abs, status: "done", after: h }
+}
+
 // 복구: 저널의 파일별 마지막 기록(pending/done/conflict)을 기준으로 판정.
 export function recover(snapdir, { dryRun = false } = {}) {
   const last = new Map()
@@ -189,11 +203,14 @@ if (isMain) {
     const dry = rest.includes('--dry-run')
     const dir = rest.find(a => !a.startsWith('--'))
     console.log(JSON.stringify(recover(dir, { dryRun: dry }), null, 1))
+  } else if (cmd === 'adopt') {
+    const [dir, ...files] = rest
+    console.log(JSON.stringify(files.map(f => adoptCreated(dir, f)), null, 1))
   } else if (cmd === 'status') {
     const dir = rest[0]
     console.log(JSON.stringify({ manifest: readManifest(dir).files.length, journal: readJournal(dir) }, null, 1))
   } else {
-    console.error('usage: journal.mjs take <label> <file>... | recover <snapdir> [--dry-run] | status <snapdir>')
+    console.error('usage: journal.mjs take <label> <file>... | adopt <snapdir> <file>... | recover <snapdir> [--dry-run] | status <snapdir>')
     process.exit(2)
   }
 }
