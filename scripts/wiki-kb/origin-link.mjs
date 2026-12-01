@@ -114,6 +114,8 @@ function makeResolver(project, ctx) {
       const hits = (ri.bySlug.get(O.asciiSlug(path.basename(loc))) || []).filter(x => { const rel = path.relative(x.root, x.f).replace(/\\/g, '/').toLowerCase().replace(/(^|\/)archive\/\d{4}-\d{2}(?=\/)/, ''); const t2 = tail.replace(/(^|\/)archive\/\d{4}-\d{2}(?=\/)/, ''); return t2 === rel || t2.endsWith('/' + rel) }) // 보관함 이동은 같은 문서
       const u = unique(hits)
       if (u.hit) return { kind: 'repo', path: u.hit.f, root: u.hit.root, how: 'frontmatter-basename' }
+      // (꼬리 일치가 없을 때만) 명시 경로가 git 이력에서 삭제된 파일과 정확히 같으면 그 삭제 기록(overrides 로 삭제된 원문을 지정할 때)
+      if (path.isAbsolute(loc)) for (const h of hist) for (const arr of h.h.deleted.values()) { const d = arr.find(x => x.path === loc); if (d) return { kind: 'repo', path: d.path, root: h.repo, deleted: d.commit, how: 'frontmatter-git-deleted' } }
     }
     return null
   }
@@ -240,14 +242,37 @@ function makeResolver(project, ctx) {
       if (r.kind === 'unresolved') { amb = amb || r; continue }
       return r
     }
+    // 마지막: 이미 걸려 있는 원인 링크(사람이 단 링크·이전 적용분) — 원문 연결 페이지면 그 원문, 프로젝트의 결정·설계·작업 문서면 그 문서.
+    // 다른 판정이 모두 실패한 묶음에만 닿으므로 기존 판정은 바뀌지 않는다. 핸드오프·리뷰·허브는 원인으로 보지 않는다.
+    const ex = viaExistingLink(docs); if (ex) return ex
     return amb || { kind: 'unresolved', reason: 'no-match' }
+  }
+  function viaExistingLink(docs) {
+    const pre = `wiki/projects/${project}/`
+    const targets = docs.flatMap(d => refsOf(d.text).filter(r => /^\[\[/.test(r)).map(r => r.replace(/^\[\[|\]\]$/g, '').split('|')[0].split('#')[0].trim()))
+    const idOf = t => t.includes('/') ? t.replace(/\.md$/i, '') : wikiBySlug.get(O.asciiSlug(t)) || null
+    for (const t of targets) { // 원문 연결 페이지 우선
+      const id = idOf(t); if (!id || !id.startsWith(pre + 'sources/')) continue
+      let txt; try { txt = fs.readFileSync(`${V}/${id}.md`, 'utf8') } catch (e) { continue }
+      const m = txt.slice(0, 3000).match(/^repo_paths:\n\s+-\s+"([^"]+)"/m); if (!m) continue
+      const loc = O.toLocalPath(m[1].replace(/\\\\/g, '\\')); if (!fs.existsSync(loc)) continue
+      const root = repos.find(r => loc.startsWith(r + '/')) || O.findRepoRoot(loc)
+      if (root) return { kind: 'repo', path: loc, root, how: 'existing-link' }
+    }
+    for (const t of targets) {
+      const id = idOf(t); if (!id || !id.startsWith(pre)) continue
+      if (/\/(reviews|handoffs|sources)\//.test(id) || hubIds(project).includes(id)) continue
+      if (fs.existsSync(`${V}/${id}.md`)) return { kind: 'wiki', id, how: 'existing-link' }
+    }
+    return null
   }
 }
 
 // ── 리뷰 수집 ────────────────────────────────────────────────────────────────
 function collectReviews(folders) {
   const docs = []
-  for (const f of folders) for (const abs of walk(path.join(V, 'wiki', 'projects', f, 'reviews'), [], p => p.endsWith('.md'))) {
+  // reviews/ + 초기(2026-06 초) 리뷰가 모인 handoffs/reviews/ — 폴더 목차 reviews.md 는 리뷰가 아니다
+  for (const f of folders) for (const sub of ['reviews', 'handoffs/reviews']) for (const abs of walk(path.join(V, 'wiki', 'projects', f, sub), [], p => p.endsWith('.md') && !(sub === 'handoffs/reviews' && path.basename(p) === 'reviews.md'))) {
     const text = fs.readFileSync(abs, 'utf8'); docs.push({ abs, id: vid(abs), base: path.basename(abs, '.md'), text })
   }
   const exists = new Set(docs.map(d => d.base.toLowerCase()))
@@ -403,9 +428,11 @@ function planOrigin(project, folders) {
 function seeded(n) { const x = Math.sin(n * 9301 + 49297) * 233280; return x - Math.floor(x) }
 
 // ── sync: autogen 재생성(멱등) ──────────────────────────────────────────────
-function planSync(project) {
+// 원문 연결 페이지만 갱신 — 생성기 소유 페이지는 pointer(frontmatter+autogen), 그 밖은 autogen 구역만.
+// (옛 필터는 autogen 만 골라 생성기 소유 페이지 = 전부를 빠뜨렸다 — 2026-12-01 정기 실행 도입 때 발견)
+export function planSync(project) {
   const r = planOrigin(project, foldersOf(project))
-  const files = r.plan.files.filter(f => f.autogen != null)
+  const files = r.plan.files.filter(f => (f.autogen != null || f.pointer != null) && f.id.startsWith(`wiki/projects/${project}/sources/`))
   return { plan: { stage: 'origin-sync', project, at: new Date().toISOString(), rules: ['O2'], files, creates: [], reports: [] }, stats: { autogenUpdates: files.length, pendingCreates: r.plan.creates.length, pendingEdits: r.plan.files.filter(f => f.fm).length } }
 }
 const foldersOf = p => [p, ...Object.entries(O.loadRules().folderAlias || {}).filter(([, to]) => to === p).map(([f]) => f)]

@@ -1,0 +1,11 @@
+[Unit]
+Description=위키 원문 연결 페이지 정기 갱신 — 매일 10:30, 꺼져 있어 놓치면 WSL 기동 후 실행(Persistent)
+
+[Timer]
+OnCalendar=*-*-* 10:30:00
+Persistent=true
+RandomizedDelaySec=120
+OnBootSec=10min
+
+[Install]
+WantedBy=timers.target

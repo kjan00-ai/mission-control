@@ -1,0 +1,11 @@
+[Unit]
+Description=위키 원문 연결 페이지 정기 갱신 (판·하위·리뷰 목록, 2026-12-01) — sources/ 생성기 소유 페이지만
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bestconsulting/mission-control
+Environment="PATH=/home/bestconsulting/.nvm/versions/node/v22.22.3/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/home/bestconsulting/.nvm/versions/node/v22.22.3/bin/node /home/bestconsulting/mission-control/scripts/wiki-kb/origin-sync-cron.mjs
+TimeoutStartSec=900
+Nice=10
