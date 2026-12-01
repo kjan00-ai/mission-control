@@ -30,7 +30,8 @@ const walk = (d, o = [], filter = () => true) => {
   return o
 }
 const FM_RE = /^﻿?---\r?\n([\s\S]*?)\r?\n---/
-const fmVal = (t, k) => { const m = t.match(FM_RE); if (!m) return null; const r = m[1].match(new RegExp(`^${k}:\\s*(.*)$`, 'm')); return r ? r[1].trim().replace(/^"(.*)"$/, '$1').replace(/\\\\/g, '\\') : null }
+// 작은따옴표 값(Windows 경로를 Obsidian 이 읽게 바꾼 형태, 2026-12-01)은 역슬래시가 글자 그대로 — '' 만 ' 로
+export const fmVal = (t, k) => { const m = t.match(FM_RE); if (!m) return null; const r = m[1].match(new RegExp(`^${k}:\\s*(.*)$`, 'm')); if (!r) return null; const v = r[1].trim(); const sq = v.match(/^'(.*)'$/); return sq ? sq[1].replace(/''/g, "'") : v.replace(/^"(.*)"$/, '$1').replace(/\\\\/g, '\\') }
 export function chainOf(base) {
   const b = base.replace(/\.md$/i, '')
   let m = b.match(/^(.*?)-l2-(aggregation|deepen|codex|gemini|claude|glm)(?:-|$)/)

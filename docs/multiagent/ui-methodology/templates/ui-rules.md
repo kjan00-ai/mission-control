@@ -1,9 +1,9 @@
 ---
 type: ui-methodology-template
 title: UI Rules (Enforceable Checklist)
-project: <채우기: 프로젝트명>
-tier: <채우기: dashboard | service-page>
-version: <채우기: 0.1.0>
+project: "<채우기: 프로젝트명>"
+tier: "<채우기: dashboard | service-page>"
+version: "<채우기: 0.1.0>"
 status: draft
 ---
 

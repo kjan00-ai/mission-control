@@ -73,7 +73,62 @@ const topTargets = Object.entries(broken.filter(b => b.cls === 'no-candidate').r
 const perProj = {}
 for (const b of broken) { const p = project(b.doc); perProj[p] = perProj[p] || {}; perProj[p][b.cls] = (perProj[p][b.cls] || 0) + 1 }
 
+// ── Obsidian 그래프 기준 (2026-12-01) ─────────────────────────────────────────────
+// 위 수치는 검사기 기준(frontmatter 를 느슨하게 읽음)이라 Obsidian 그래프와 다를 수 있다. Obsidian 1.15.1 원문 실측:
+//  · frontmatter YAML 이 하나라도 틀리면 frontmatter 전체(refs 링크 포함)를 버린다
+//  · frontmatter 링크는 값 전체가 "[[…]]" 인 문자열만(문장 중간 링크·따옴표 없는 - [[x]] 는 링크 아님)
+//  · 설정(.obsidian/app.json userIgnoreFilters)의 제외 파일은 그래프에서 숨김
+//  · vault 전체(wiki/ 밖 포함)가 그래프에 나온다
+const obsidian = (() => {
+  let ignore = []
+  try { ignore = JSON.parse(fs.readFileSync(ROOT + '/.obsidian/app.json', 'utf8')).userIgnoreFilters || [] } catch (e) {}
+  const excluded = id => ignore.some(g => id.startsWith(g))
+  const mdIds = index.ids.filter(id => id.endsWith('.md'))
+  const WHOLE = /^(["'])\[\[([^\]\n]+?)\]\]\1$/
+  const fmLinksOf = rawFm => {
+    const out = []
+    for (const line of String(rawFm).split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:-\s+|[\w.-]+\s*:\s+)(.*?)\s*$/); if (!m) continue
+      const v = m[1]
+      if (v.startsWith('[') && v.endsWith(']')) { for (const it of v.slice(1, -1).match(/"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,]+/g) || []) { const w = it.trim().match(WHOLE); if (w) out.push(w[2].split("|")[0]) } }
+      else { const w = v.match(WHOLE); if (w) out.push(w[2].split("|")[0]) }
+    }
+    return out
+  }
+  const edges = new Map(), fmInvalid = [], fmPartial = []
+  const add = (a, b) => { if (a === b) return; (edges.get(a) || edges.set(a, new Set()).get(a)).add(b); (edges.get(b) || edges.set(b, new Set()).get(b)).add(a) }
+  // resolveLink 의 path = 볼트 상대 id 를 NFC·소문자로 정규화한 키(.md 없음) → 실제 파일 id 로 되돌린다
+  const key = s => String(s).normalize('NFC').toLowerCase().replace(/\.md$/, '')
+  const byKey = new Map(); for (const id of mdIds) if (!byKey.has(key(id))) byKey.set(key(id), id)
+  const idOfPath = p => { let n = lint.normalizePath(p); if (n.startsWith(ROOT + '/')) n = n.slice(ROOT.length + 1); return byKey.get(key(n)) || null }
+  for (const id of mdIds) {
+    let txt; try { txt = fs.readFileSync(ROOT + '/' + id, 'utf8') } catch (e) { continue }
+    const r = lint.splitFrontmatter(txt)
+    const targets = lint.extractLinks(r.body).map(l => l.target)
+    if (r.rawFm != null) {
+      if (lint.fmSyntaxIssues(r.rawFm).length) fmInvalid.push(id)
+      else { const fl = fmLinksOf(r.rawFm); targets.push(...fl); if (/\[\[/.test(r.rawFm) && lint.extractLinks(r.rawFm).length > fl.length) fmPartial.push(id) }
+    }
+    if (excluded(id)) continue
+    for (const t of targets) { const x = lint.resolveLink(index, ROOT + '/' + id, t); if (x.status !== 'ok') continue; const d = idOfPath(x.path); if (d && d.endsWith('.md') && !excluded(d)) add(id, d) }
+  }
+  const comp = new Map(), size = new Map(); let c = 0
+  for (const id of mdIds) { if (excluded(id) || comp.has(id)) continue; c++; const q = [id]; comp.set(id, c); while (q.length) { const x = q.pop(); for (const y of edges.get(x) || []) if (!comp.has(y)) { comp.set(y, c); q.push(y) } } }
+  for (const v of comp.values()) size.set(v, (size.get(v) || 0) + 1)
+  const offHub = {}
+  for (const p of fs.readdirSync(ROOT + '/wiki/projects')) {
+    const hub = `wiki/projects/${p}/${p}.md`; if (!comp.has(hub)) continue
+    const off = mdIds.filter(id => id.startsWith(`wiki/projects/${p}/`) && !excluded(id) && comp.get(id) !== comp.get(hub))
+    if (off.length) offHub[p] = off
+  }
+  const isolated = mdIds.filter(id => !excluded(id) && !(edges.get(id) || new Set()).size)
+  return { shownDocs: mdIds.filter(id => !excluded(id)).length, hiddenByIgnoreFilters: mdIds.filter(excluded).length, components: size.size,
+    fmInvalid: fmInvalid.length, fmInvalidDocs: fmInvalid.slice(0, 50), fmPartialLinkDocs: fmPartial.length,
+    offHubTotal: Object.values(offHub).reduce((n, a) => n + a.length, 0), offHub, isolated: isolated.length, isolatedDocs: isolated.slice(0, 60) }
+})()
+
 const summary = {
+  obsidian,
   root: ROOT, at: new Date().toISOString(), docs: docs.length, memNames: memNames.size,
   counts, brokenTotal: broken.length, brokenDocs: brokenDocs.size,
   brokenRecent30d: broken.filter(b => b.recent).length,

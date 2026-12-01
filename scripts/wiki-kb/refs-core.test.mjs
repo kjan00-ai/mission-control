@@ -59,3 +59,23 @@ test('editFrontmatter: 블록 refs + set(미해결 표시), 중복 추가 안 �
   assert.match(u, /^origin: "unresolved"$/m); assert.match(u, /^origin_reason: "no-match"$/m)
   assert.ok(verifyFmEdit(o, u, op))
 })
+
+// Windows 경로 값(2026-12-01): 큰따옴표 "D:\Projects" 는 YAML 오류라 Obsidian 이 frontmatter 를 통째로 버린다
+import { quoteRef } from './refs-core.mjs'
+test('quoteRef: 잘못된 escape 가 될 역슬래시 값은 작은따옴표, 올바른 escape 값은 큰따옴표 그대로', () => {
+  assert.equal(quoteRef('D:\\Projects\\Ai\\x.md'), "'D:\\Projects\\Ai\\x.md'")
+  assert.equal(quoteRef('D:\\\\Projects\\\\x.md'), '"D:\\\\Projects\\\\x.md"')
+  assert.equal(quoteRef("it's D:\\A"), "'it''s D:\\A'")
+  assert.equal(quoteRef('[[wiki/projects/p/a|a]]'), '"[[wiki/projects/p/a|a]]"')
+})
+test('editFrontmatter: 작은따옴표 Windows 경로 refs 를 읽고 다시 써도 그대로(왕복), 큰따옴표로 되돌리지 않음', () => {
+  const o = "---\ntype: decision\nrefs:\n  - 'D:\\Projects\\Ai-Insight\\ModuCare\\docs\\a.md'\n  - \"D:\\\\Projects\\\\b.md\"\n---\n본문\n"
+  assert.deepEqual(refsOf(o), ['D:\\Projects\\Ai-Insight\\ModuCare\\docs\\a.md', 'D:\\\\Projects\\\\b.md'])
+  const u = editFrontmatter(o, { add: ['[[wiki/projects/p/a|a]]'] })
+  assert.ok(u.includes("  - 'D:\\Projects\\Ai-Insight\\ModuCare\\docs\\a.md'"), u)
+  assert.ok(u.includes('  - "D:\\\\Projects\\\\b.md"'), u)
+  assert.ok(!u.includes('"D:\\Projects\\Ai'), u)
+})
+test('refsOf: 흐름 목록 안 작은따옴표 항목', () => {
+  assert.deepEqual(refsOf("---\nrefs: ['D:\\A\\b.md', \"[[x]]\"]\n---\n"), ['D:\\A\\b.md', '[[x]]'])
+})
