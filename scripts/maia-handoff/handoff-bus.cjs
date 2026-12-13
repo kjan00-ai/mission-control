@@ -123,9 +123,9 @@ function classifyHook(payload, ctx) {
 }
 
 // 커밋이 실제 그 프로젝트 저장소에 있는지 독립 확인(읽기 전용).
-function verifyCommit(repoDir, commit) {
+function verifyCommit(repoDir, commit, gitBin) {
   if (!RE.commit.test(commit || '') || !repoDir) return false
-  const r = spawnSync('git', ['-C', repoDir, 'cat-file', '-e', commit + '^{commit}'], { stdio: 'ignore' })
+  const r = spawnSync(gitBin || 'git', ['-C', repoDir, 'cat-file', '-e', commit + '^{commit}'], { stdio: 'ignore' })
   return r.status === 0
 }
 // 완료 승격: 근거(검증 결과 1~5) + 저장소에 존재하는 커밋이 모두 있어야만 TASK_COMPLETED.
