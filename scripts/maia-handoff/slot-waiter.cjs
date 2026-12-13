@@ -124,7 +124,7 @@ function checkSlot(root, slotId, nowMs, verifyCommit, ctx) {
   if (pub > nowMs + SKEW_MS) return r('rejected', 'future')
   const b = bindingMismatch(arm, ev, pub); if (b) return r('rejected', b)
   if (!verifyCommit(ev.commit)) return r('rejected', 'commit-unverified')
-  return r('verified', null, { event_id: ev.event_id, project: ev.project, route: ev.route, session_id: ev.session_id, task_id: ev.task_id, commit: ev.commit, published_at: rec.published_at })
+  return r('verified', null, { event_id: ev.event_id, project: ev.project, route: ev.route, session_id: ev.session_id, task_id: ev.task_id, commit: ev.commit, event_at: ev.at, published_at: rec.published_at })
 }
 
 // 제한 대기: 마감(arm.deadline 과 호출자 상한 중 이른 쪽)까지만. 시계·잠은 주입(시험용).

@@ -179,10 +179,14 @@ MC 와 AIV 는 따로 센다.
 
 ```
 cd /home/bestconsulting/mc-maia-handoff
-node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-adapter.test.cjs scripts/maia-handoff/slot-waiter.test.cjs scripts/maia-handoff/slot-cli.test.cjs scripts/maia-handoff/slot-cli-aiv.test.cjs
+node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-adapter.test.cjs scripts/maia-handoff/slot-waiter.test.cjs scripts/maia-handoff/slot-cli.test.cjs scripts/maia-handoff/slot-cli-aiv.test.cjs scripts/maia-handoff/next-link.test.cjs
 ```
 
-**결과**: **53 / 53**(기존 43 + AIV 10). WSL 에서 node v24.18.0 과 v22.22.3 둘 다 실측했다. 쓴 것은 합성 저장소와 임시 폴더뿐이다. 실제 AIV worktree 는 Windows git.exe 로 읽기만 했다(없으면 그 시험만 건너뜀). 실제 슬롯이나 발행은 없다.
+저부하로 돌릴 때는 파일 하나씩 `nice -n 10 node --test --test-concurrency=1 <파일>` 로 순차 실행한다(§10.6).
+
+**결과**: **62 / 62** = 53 + 다음 작업 연결 9(§10). 아래 53 의 내역은 AIV 추가 당시 기록이다.
+
+**AIV 추가 당시 결과**: **53 / 53**(기존 43 + AIV 10). WSL 에서 node v24.18.0 과 v22.22.3 둘 다 실측했다. 쓴 것은 합성 저장소와 임시 폴더뿐이다. 실제 AIV worktree 는 Windows git.exe 로 읽기만 했다(없으면 그 시험만 건너뜀). 실제 슬롯이나 발행은 없다.
 
 **AIV 신규 시험**:
 - 스위치는 프로젝트별이다. MC 스위치로 AIV 가 켜지지 않는다.
@@ -205,7 +209,7 @@ node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-
 ## 9. 배포 체크 · 되돌리기
 
 배포(= 실제 슬롯에 쓰기) 전 확인:
-- [ ] §8 명령 53/53, 실행한 HEAD 를 기록
+- [ ] §8 명령 62/62, 실행한 HEAD 를 기록
 - [ ] 해당 프로젝트 `preflight` 가 `status:"ok"`. `wait_argv` 의 node·대기 스크립트·git 이 절대 경로이고 존재. AIV 는 `head` 가 승인값과 같음
 - [ ] 워렌 허용 실행 경로가 `--max-sec` 동안 막혀 기다리는 명령을 허용(시간 제한이 더 짧으면 그보다 짧게)
 - [ ] 그 프로젝트 루트에 열린 다른 슬롯 없음(`status` 의 `open_slots`)
@@ -227,3 +231,57 @@ node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-
 - 슬롯 루트 이름은 `maia-mc-*`/`maia-aiv-*` 여야 한다. 기존 실측 루트 `/tmp/maia-mc-wake-q8n4`, `/tmp/maia-mc-pre-r7c2` 는 이미 이 규칙에 맞다.
 - 엄격 arm 은 대기 명령에 `--repo` 가 같아야 verified 다.
 - 대기 결과에 `route`·`session_id` 가 추가됐다.
+
+## 10. 검증된 완료 → 다음 작업 1회 연결 (`next-link.cjs`)
+
+슬롯 완료가 verified 되면, **미리 등록된** 다음 작업 ID 하나를 **한 번만** 연결해 인계함에 준비한다. 이 도구는 다음 작업을 보내거나 실행하지 않는다. 발송·착수는 워렌이 직접 확인해 수행하고, 여기에는 수신 기록만 남긴다.
+
+### 10.1 범위·스위치
+- 프로젝트: **MC·AIV 만**(`PROJECTS`). 그 외·교차 프로젝트 슬롯은 거부.
+- 영역: `test`(mock 운반)만. 운영(live) 승인 채널은 미정이라 거부한다. 승인·발송·착수 근거는 `mock-…` 형식만 받는다.
+- 쓰기 명령(register·prepare·mark-sent·confirm-start)은 그 명령 하나에 `MAIA_NEXT_LINK_ENABLE=1` 을 붙였을 때만. `status` 는 읽기 전용.
+- 자유 문장·임의 명령 필드 없음. 등록 기록은 ID·해시 대상 값만, 필드 집합 고정. 모듈은 프로세스를 띄우지 않는다.
+
+### 10.2 절차
+```
+# 1) register (워렌, 승인 범위 안에서 "완료 전에" 미리) — 한 슬롯에 다음 작업 하나, 한 다음 작업은 한 번만
+MAIA_NEXT_LINK_ENABLE=1 node scripts/maia-handoff/next-link.cjs register --root <abs> --project MC --next <TASK_ID> \
+  --after-slot MC-SLOT-… --session <UUID> --commit <SHA> --approval-ref mock-…
+# 2) prepare (로컬) — 완료 검증 + 세션 상태 확인 → 인계함 1회 생성
+MAIA_NEXT_LINK_ENABLE=1 node scripts/maia-handoff/next-link.cjs prepare --root <abs> --project MC --next <TASK_ID> \
+  --slot-root /tmp/maia-mc-… --transcripts-dir <abs> --window-tokens <n>
+# 3) mark-sent (워렌, 보내기 "직전"에 1회) · 4) confirm-start (실제 착수를 확인한 뒤)
+MAIA_NEXT_LINK_ENABLE=1 node scripts/maia-handoff/next-link.cjs mark-sent --root <abs> --project MC --link MC-DISPATCH-… --send-ref mock-…
+MAIA_NEXT_LINK_ENABLE=1 node scripts/maia-handoff/next-link.cjs confirm-start --root <abs> --project MC --link MC-DISPATCH-… --started-task <TASK_ID> --start-ref mock-…
+# 상태 (읽기 전용): none → received → prepared → sent-unconfirmed → started
+node scripts/maia-handoff/next-link.cjs status --root <abs> --project MC --link MC-DISPATCH-…
+```
+종료 코드: 0 성공·상태 조회 / 2 꺼짐·사용법 / 3 보류·중단·이미 처리 / 4 거부·오류.
+
+### 10.3 prepare 가 보류(held)하는 경우 — 이유만 돌려주고 인계함 0
+- 등록 없음·손상, 승인 없음·손상(거부 veto 면 `stopped`).
+- 완료가 verified 가 아님(Stop·만료·실패·위조·교차 저장소), 프로젝트·세션·커밋이 등록과 다름, **완료 뒤에 등록**된 것(재생 차단), 완료 게시 후 **15분** 경과, 그 완료에 이미 다른 다음 작업이 연결됨.
+- **세션 상태(fail closed)** — 그 프로젝트 트랜스크립트를 실제로 읽은 근거가 없으면 연결하지 않는다:
+  - `user-directed`: 완료 이후 **대표님 직접 지시**가 있음 → 그 지시가 우선.
+  - `session-in-progress` / `permission-unknown`(도구 대기) / `state-unknown`.
+  - `context-60` / `context-unknown`: 컨텍스트 **60% 이상** 또는 측정 불가(§5).
+  - `newer-session` / `session-mismatch` / `session-unreadable`.
+
+### 10.4 중복·미확인 발송 규칙
+- 연결 ID = `dispatch()` 와 같은 결정적 ID(`<P>-DISPATCH-<16hex>`). 같은 연결의 재준비는 `already-prepared`, 이미 발송 기록이 있으면 `already-sent-unconfirmed` 만 돌려준다.
+- 별도 프로세스 6개가 동시에 준비해도 인계함은 1건, 동시에 발송 기록해도 정확히 1건(독점 생성).
+- **`sent-unconfirmed`(발송 기록은 있고 착수 확인은 없음) = 절대 재발송하지 않는다.** 실제 착수 여부를 사람이 확인한 뒤 `confirm-start` 하거나 대표님이 판단한다.
+- 착수 확인의 작업 ID 가 연결된 다음 작업과 다르면 `started-task-mismatch` 로 거부.
+
+### 10.5 기반 변경
+- `handoff-bus.cjs`: `writeExclusive`·`areaDir`·`RE` 를 내보냄(재사용, 동작 변경 없음).
+- `slot-waiter.cjs`: verified 결과에 `event_at` 추가(완료 시각 이후의 사람 지시 판정용). 기존 필드는 그대로.
+
+### 10.6 시험·검증 기록 (2026-12-13)
+- `next-link.test.cjs` 9건 + 기존 53건 = **62 / 62**(node v24.18.0, 파일별 순차·`--test-concurrency=1`·`nice`). 합성 저장소·임시 폴더·합성 트랜스크립트만 사용. 실제 슬롯·세션·발송 없음.
+- **변이 검사는 완주하지 못했다.** 22:20 묶음 실행이 종료 코드 137(SIGKILL, 원인 미확인)로 끊기면서 변이 1건(`started-task-mismatch` 검사 → `if (false)`)이 소스에 남아 있었다. 재개 세션이 하네스 백업(`.bak`)과 대조해 원본으로 복원했고, 그 변이 1건만 복사본에서 다시 돌려 시험이 잡는 것을 확인했다. 나머지 변이 결과는 없다.
+- 변이 검사를 다시 할 때: **원본을 직접 고치지 말고 복사본 폴더에서**, 변이 하나·시험 파일 하나씩 순차로. 끝나면 `git status` 로 소스가 깨끗한지 확인한다.
+
+### 10.7 되돌리기
+- 즉시 정지: 스위치를 붙이지 않으면 쓰기 0. 기록 파일은 지우지 않고 보존한다.
+- 코드: 이 커밋을 `git revert` 하면 `36f675b` 로 돌아간다. 훅·스케줄러·설정 변경 없음.

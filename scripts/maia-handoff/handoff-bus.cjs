@@ -381,7 +381,7 @@ module.exports = {
   SCHEMA, ROUTES, KINDS, CONTEXT_RESET_PCT, LIVE_ACK_ENABLED,
   validateEvent, eventIdOf, makeEvent, classifyHook, verifyCommit, promoteCompletion, detectSilence, utcNow,
   writeEvent, loadEvents, read, ack, recordApproval, readApproval, decideNext, dispatch, dispatchDir, warrenCycle,
-  estimateContextPct, contextGuard, checkpointDoc, unsafeText,
+  estimateContextPct, contextGuard, checkpointDoc, unsafeText, writeExclusive, areaDir, RE,
 }
 
 // 실제 훅 입력엔 턴 ID가 없다 → 트랜스크립트 마지막 기록의 uuid 를 턴 키로 쓴다(같은 Stop 재발화 = 같은 키).
