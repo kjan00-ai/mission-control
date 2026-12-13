@@ -2,7 +2,7 @@
 // 1회 상태 대조기(읽기 전용) — 완료 알림만 기다리지 않고, 슬롯의 작업이 지금 어떤 상태인지 근거로 가린다 (런북 §11).
 // 대조하는 근거: ① 그 슬롯의 정확한 작업·세션(arm) ② 검증된 완료 기록(checkSlot) ③ 트랜스크립트의 마지막 상태(sessionGate)
 //                ④ 프로세스 생존 증거 — 꺼짐(off)과 관측 불가(unobservable)를 분리한다.
-// 결과 state: completed / running / failed-interrupted / unknown. 완료·중단일 때만 승인된 다음 작업 후보(ID·근거 ID)를 돌려준다.
+// 결과 state: completed / running / failed-interrupted / needs-reconcile / unknown. 완료·중단일 때만 승인된 다음 작업 후보(ID·근거 ID)를 돌려준다.
 // 하지 않는 것: 어떤 파일도 쓰지 않는다. 발송·실행·재시도·대기·상주 없음. 트랜스크립트 원문·경로·비밀을 출력하지 않는다(이유 코드만).
 // 범위: MC·AIV. CLI 는 MAIA_STALL_RECONCILE_ENABLE=1 일 때만 동작(기본 꺼짐).
 'use strict'
@@ -48,17 +48,31 @@ function reconcile(o) {
   // ③ 마지막 상태 (원문은 돌려주지 않고 코드만)
   const since = verified ? Date.parse(c.event_at) : Date.parse(arm.armed_at)
   const g = N.sessionGate(o.transcriptsDir, o.sessionId, since, o.windowTokens)
-  const lastState = g.ok ? 'turn-ended' : MID_TURN.includes(g.reason) ? 'mid-turn' : g.reason === 'user-directed' ? 'user-directed' : g.reason === 'context-60' || g.reason === 'context-unknown' ? 'turn-ended' : 'unreadable'
+  // 마지막 상태: turn-ended / mid-turn(사람·도구 결과 뒤 응답 전, 또는 끝나지 않은 응답) / tool-or-permission-wait(도구 호출 뒤 — 실행 중과 권한 대기는 기록으로 구분 불가) / user-directed / unreadable
+  const lastState = g.ok || g.reason === 'context-60' || g.reason === 'context-unknown' ? 'turn-ended' : g.reason === 'permission-unknown' ? 'tool-or-permission-wait'
+    : MID_TURN.includes(g.reason) ? 'mid-turn' : g.reason === 'user-directed' ? 'user-directed' : 'unreadable'
+  // 바인딩된 턴 종료: 같은 세션(sessionGate 가 확인)에서 arm 이후에 끝난 턴. arm 이전 종료 = 이 지시를 처리한 턴이 아님
+  const bound = lastState === 'turn-ended' && g.last_at != null && g.last_at >= Date.parse(arm.armed_at)
   // ④ 생존
   const liveness = probeLiveness(o.liveness)
-  const ev = { completion, last_state: lastState, liveness, window_passed: windowPassed }
+  const ev = { completion, last_state: lastState, turn_bound: bound, liveness, window_passed: windowPassed }
+  const ACTIVE = { 'mid-turn': 'turn-in-progress', 'tool-or-permission-wait': 'tool-or-permission-wait', 'user-directed': 'user-directed' }
+  const RECONCILE = 'manual-reconcile-no-auto-resend' // 완료로 세지도, 다음 작업을 열지도, 같은 지시를 다시 보내지도 않는다
 
   let state, reason
   if (verified) { state = 'completed'; reason = 'completion-verified' }
-  else if (liveness === 'alive') return out('running', 'process-alive', { evidence: ev }) // 진행 중: 건드리지 않음
+  // 활성 작업 보호: 살아 있고 턴이 진행 중·도구/권한 대기·대표님 직접 지시면 마감이 지났어도 건드리지 않는다
+  else if (liveness === 'alive' && ACTIVE[lastState]) return out('running', ACTIVE[lastState], { evidence: ev })
   else if (c && c.reason === 'closed') { state = 'failed-interrupted'; reason = 'slot-closed' }
   else if (c && c.status === 'rejected') { state = 'unknown'; reason = 'completion-invalid' } // 위조·불일치 기록은 완료도 중단도 아님
-  else if (liveness === 'off') { state = 'failed-interrupted'; reason = lastState === 'mid-turn' ? 'killed-mid-turn' : lastState === 'turn-ended' ? 'ended-without-completion' : 'ended-state-unknown' }
+  else if (liveness === 'alive' && lastState === 'unreadable') return out('unknown', 'alive-state-unreadable', { evidence: ev }) // 살아 있다는 것만으로 running 이라 하지 않는다
+  else if (lastState === 'turn-ended') {
+    // 턴은 끝났는데 완료 기록이 없다: 마감 전·프로세스가 남아 있으면 판단 보류, 마감 후거나 프로세스가 꺼졌으면 명시적 조정 필요
+    const why = bound ? 'turn-ended-no-completion' : 'no-turn-since-arm'
+    if (liveness !== 'off' && !windowPassed) return out('unknown', bound ? 'turn-ended-awaiting-record' : 'no-turn-since-arm-awaiting', { evidence: ev })
+    return out('needs-reconcile', why, { evidence: ev, action: RECONCILE })
+  }
+  else if (liveness === 'off') { state = 'failed-interrupted'; reason = ACTIVE[lastState] && lastState !== 'user-directed' ? 'killed-mid-turn' : 'ended-state-unknown' }
   else { state = 'unknown'; reason = windowPassed ? 'window-passed-liveness-unobservable' : 'liveness-unobservable' } // 시간 초과 ≠ 성공
 
   // 후보: 완료·중단일 때만. 대표님 직접 지시가 있으면 그것이 우선(후보 없음). 60%·상태 불명도 보류.

@@ -184,7 +184,7 @@ node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-
 
 저부하로 돌릴 때는 파일 하나씩 `nice -n 10 node --test --test-concurrency=1 <파일>` 로 순차 실행한다(§10.6).
 
-**결과**: **66 / 66** = 53 + 다음 작업 연결 9(§10) + 상태 대조 4(§11). 아래 53 의 내역은 AIV 추가 당시 기록이다.
+**결과**: **69 / 69** = 53 + 다음 작업 연결 9(§10) + 상태 대조 7(§11). 아래 53 의 내역은 AIV 추가 당시 기록이다.
 
 **AIV 추가 당시 결과**: **53 / 53**(기존 43 + AIV 10). WSL 에서 node v24.18.0 과 v22.22.3 둘 다 실측했다. 쓴 것은 합성 저장소와 임시 폴더뿐이다. 실제 AIV worktree 는 Windows git.exe 로 읽기만 했다(없으면 그 시험만 건너뜀). 실제 슬롯이나 발행은 없다.
 
@@ -209,7 +209,7 @@ node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-
 ## 9. 배포 체크 · 되돌리기
 
 배포(= 실제 슬롯에 쓰기) 전 확인:
-- [ ] §8 명령 66/66, 실행한 HEAD 를 기록
+- [ ] §8 명령 69/69, 실행한 HEAD 를 기록
 - [ ] 해당 프로젝트 `preflight` 가 `status:"ok"`. `wait_argv` 의 node·대기 스크립트·git 이 절대 경로이고 존재. AIV 는 `head` 가 승인값과 같음
 - [ ] 워렌 허용 실행 경로가 `--max-sec` 동안 막혀 기다리는 명령을 허용(시간 제한이 더 짧으면 그보다 짧게)
 - [ ] 그 프로젝트 루트에 열린 다른 슬롯 없음(`status` 의 `open_slots`)
@@ -301,17 +301,33 @@ MAIA_STALL_RECONCILE_ENABLE=1 node scripts/maia-handoff/stall-reconcile.cjs --pr
 |---|---|---|
 | 1 | 요청한 작업·세션이 슬롯 arm 과 다름 | `unknown` / `target-mismatch` |
 | 2 | 검증된 완료 기록(정확한 작업·세션·저장소) | `completed` (알림이 유실돼도 기록만으로 판정) |
-| 3 | 프로세스 alive(`/proc/<pid>/cmdline` 에 세션 표지) | `running` — 건드리지 않음, 후보 없음 |
+| 3 | 프로세스 alive **이고** 마지막 상태가 활성: 턴 진행 중(`turn-in-progress`) · 도구 실행/권한 대기(`tool-or-permission-wait`, 기록으로는 둘을 구분할 수 없음) · 대표님 직접 지시(`user-directed`) | `running` — 마감이 지나도 건드리지 않음, 후보 없음 |
 | 4 | 슬롯이 명시적으로 닫힘 | `failed-interrupted` / `slot-closed` |
 | 5 | 완료 기록이 있으나 무효(위조·교차 저장소 등) | `unknown` / `completion-invalid` |
-| 6 | 프로세스 off(pid 폴더 없음) | `failed-interrupted` / `killed-mid-turn`(137 상당) · `ended-without-completion` · `ended-state-unknown` |
-| 7 | 생존 관측 불가(pid 없음·권한·pid 재사용) | `unknown` — **마감·3분 시간 초과가 지나도 완료로 세지 않는다** |
+| 6 | 프로세스 alive 인데 트랜스크립트를 못 읽음 | `unknown` / `alive-state-unreadable` (살아 있다는 것만으로 running 이라 하지 않는다) |
+| 7 | 턴 종료가 관측됐는데 완료 기록 없음. arm 이후에 끝난 턴이면 바인딩됨 | 마감 전이고 프로세스가 꺼지지 않았으면 `unknown` / `turn-ended-awaiting-record`. 마감 후이거나 프로세스가 꺼졌으면 **`needs-reconcile` / `turn-ended-no-completion`**, `action: manual-reconcile-no-auto-resend`. arm 이전에 끝난 턴(지시를 처리하지 않음)이면 같은 규칙으로 `no-turn-since-arm` |
+| 8 | 프로세스 off, 턴이 끝나지 않음 | `failed-interrupted` / `killed-mid-turn`(137 상당) · `ended-state-unknown` |
+| 9 | 생존 관측 불가(pid 없음·권한·pid 재사용) | `unknown` — **마감·3분 시간 초과가 지나도 완료로 세지 않는다** |
+
+**`needs-reconcile` 이 뜨면**: 완료로 세지 않고, 다음 작업 후보도 주지 않으며, 같은 지시를 다시 보내지도 않는다. 워렌 또는 대표님이 세션 화면과 git 을 직접 확인해 정한다. 일을 했으면 슬롯에 정상 완료를 게시하거나 그 사실을 기록하고, 안 했으면 슬롯을 `close` 하고 다시 지시한다. (2026-12-14 수정: 이전 판 `ef40c97` 은 이 경우를 프로세스가 살아 있으면 `running`, 꺼졌으면 `failed-interrupted`·후보 제공으로 냈다.)
 
 **후보**: `completed`·`failed-interrupted` 일 때만, 그 슬롯 뒤에 미리 등록·승인된 다음 작업의 ID·승인 근거 ID·근거(완료 event_id 또는 중단 reason)를 돌려준다. 다음이면 `hold` 이유만 돌려주고 후보는 주지 않는다: 대표님 직접 지시(`user-directed`), 컨텍스트 60% 이상·불명, 세션을 못 읽음·더 최신 세션, 등록·승인 없음·거부. 중단된 턴의 "진행 중" 흔적은 중단의 근거로만 쓰고 보류 사유로 보지 않는다.
 
 **출력에 넣지 않는 것**: 트랜스크립트 원문, 파일 경로, 비밀. 이유 코드·ID 만 출력한다.
 
-**시험** (`stall-reconcile.test.cjs`, 하나씩 순차 실행): 정상 종료(running → completed) / exit137 상당(killed-mid-turn, 관측 불가 시 마감+3분 뒤에도 unknown, pid 재사용·EACCES 는 관측 불가) / callback 유실(기록만으로 completed, 다른 세션·작업·저장소는 아님) / 직접 사용자 작업 우선(완료·중단 모두 후보 없음, 60% 보류, CLI 기본 꺼짐·MD 거부). 모든 시험에서 대조 전후 파일 목록·크기·시각이 같은지(쓰기 0), 출력에 원문·경로가 없는지 확인한다.
+**시험** (`stall-reconcile.test.cjs`, 하나씩 순차 실행, 7건): idle-gap(바인딩된 턴 종료 + 생존 → 마감 전 unknown, 마감 후 needs-reconcile, arm 이전 턴은 no-turn-since-arm) / 무신호(근거 전무 → unknown, 생존 + 못 읽음 → unknown) / 활성 작업 보호(진행 중·도구/권한 대기·직접 지시 → 마감 후에도 running) / 정상 종료(진행 중 running → completed) / exit137 상당(killed-mid-turn, 관측 불가 시 마감+3분 뒤에도 unknown, pid 재사용·EACCES 는 관측 불가) / callback 유실(기록만으로 completed, 다른 세션·작업·저장소는 아님) / 직접 사용자 작업 우선(완료·중단 모두 후보 없음, 60% 보류, CLI 기본 꺼짐·MD 거부). 모든 시험에서 대조 전후 파일 목록·크기·시각이 같은지(쓰기 0), 출력에 원문·경로가 없는지 확인한다.
 **변이**: 복사본에서 단일 변이 5건을 돌렸다. 처음에는 3건을 잡았다. 살아남은 2건 중 EACCES 를 관측 불가로 처리하는 분기는 시험을 보강해 잡았다. 나머지 1건(`user-directed` 보류 줄)은 바로 다음 분기가 같은 이유 코드로 보류하는 중복 방어라 동작이 같다.
 **한계**: 생존 증거는 WSL `/proc` 기준이다. Windows 쪽 AIV 세션은 pid 를 줘도 관측 불가가 되므로, 완료 기록이 없으면 `unknown` 이다. 실제 프로세스·슬롯에는 아직 돌리지 않았다.
 **되돌리기**: 이 커밋을 `git revert` 하면 된다. 스위치를 붙이지 않으면 아무것도 하지 않는다.
+
+**idle-gap 변이** (2026-12-14, 복사본·단일): 다음 세 변이를 각각 넣어 보았고, idle-gap 시험이 셋 다 잡았다. ① 살아 있기만 하면 running ② arm 이후 바인딩 검사 제거 ③ 턴 종료 분기 제거.
+
+## 12. 슬롯 없는 장기 작업 — 왜 대조기가 판정하지 못하나, 어떻게 연결할 것인가 (제안, 미가동)
+
+**원인**: 대조기의 모든 판정은 슬롯 arm 에서 시작한다. 정확한 작업·세션, 지시 시각(바인딩 기준), 마감이 모두 거기서 나온다. 완료 판정도 그 슬롯의 완료 기록에서 나온다. 워렌이 슬롯 없이 맡긴 장기 작업에는 이 셋이 없다. 그래서 대조기는 그 작업을 "어느 지시의 턴인지", "언제까지 기다릴지", "무엇이 완료인지" 정할 수 없다. 남는 근거는 트랜스크립트와 프로세스뿐인데, 그것만으로 완료를 세면 이번 idle-gap 과 같은 오판이 난다(턴이 끝나고 프로세스가 살아 있음 ≠ 일을 마침). 그래서 지금은 슬롯 없는 작업을 대조하지 않는다. CLI 는 `--slot` 이 없으면 `ids` 로 거부한다.
+
+**연결안** (구현·가동하지 않음, 대표님 승인 대상):
+1. **작업 기록 1건 = 짧은 슬롯 사슬**. 장기 작업을 시작할 때 워렌이 별도 작업 기록을 하나 만든다(작업 ID·세션·승인 근거, 자유 문장 없음). 그 아래로 단계마다 기존과 같은 짧은 슬롯(최대 `MAX_WAIT_SEC`)을 arm 한다. 대조기는 지금처럼 슬롯 단위로만 판정하고, 작업 기록은 "이 슬롯들이 한 작업"이라는 연결만 맡는다.
+2. **긴 마감을 새로 만들지 않는다**. 마감을 늘리면 `turn-ended-awaiting-record` 보류가 길어질 뿐이다. 관측 공백도 그대로 남는다.
+3. **중간 신호는 완료가 아니다**. 단계 완료 기록은 그 슬롯의 완료일 뿐이다. 작업 전체의 완료는 마지막 슬롯의 완료 기록으로만 센다.
+4. **자동화 금지 유지**: arm·재전송·다음 작업 발송은 지금처럼 워렌이 직접 한다. 상주 감시나 예약 실행은 붙이지 않는다. 이 안을 구현하려면 작업 기록 형식과 시험을 먼저 별도 승인받는다.

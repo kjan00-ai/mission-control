@@ -89,14 +89,15 @@ function sessionGate(transcriptsDir, sessionId, sinceMs, windowTokens) {
     if (t > sinceMs) return hold('user-directed') // 완료 이후 사람이 직접 지시함 → 그 지시가 우선, 자동 연결 안 함
   }
   const last = conv[conv.length - 1]
-  if (last.type === 'user') return hold('session-in-progress')
+  const la = Date.parse(last.timestamp); const at = isNaN(la) ? {} : { last_at: la } // 마지막 기록 시각(턴 종료가 어느 지시에 묶였는지 판정용)
+  if (last.type === 'user') return hold('session-in-progress', at)
   const stop = last.message.stop_reason
-  if (stop === 'tool_use') return hold('permission-unknown') // 도구 실행·권한 대기를 구분할 근거가 없다
-  if (stop !== 'end_turn') return hold('state-unknown')
+  if (stop === 'tool_use') return hold('permission-unknown', at) // 도구 실행·권한 대기를 구분할 근거가 없다
+  if (stop !== 'end_turn') return hold('state-unknown', at)
   const pct = B.estimateContextPct(text, windowTokens)
-  if (pct == null) return hold('context-unknown')
-  if (pct >= B.CONTEXT_RESET_PCT) return hold('context-60', { used_pct: pct })
-  return { ok: true, used_pct: pct }
+  if (pct == null) return hold('context-unknown', at)
+  if (pct >= B.CONTEXT_RESET_PCT) return hold('context-60', { used_pct: pct, ...at })
+  return { ok: true, used_pct: pct, ...at }
 }
 
 // ---- 2) 준비 (로컬): 완료 수신 기록 → 검사 → 인계함 1회 생성 ----
