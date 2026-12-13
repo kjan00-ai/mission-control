@@ -179,12 +179,12 @@ MC 와 AIV 는 따로 센다.
 
 ```
 cd /home/bestconsulting/mc-maia-handoff
-node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-adapter.test.cjs scripts/maia-handoff/slot-waiter.test.cjs scripts/maia-handoff/slot-cli.test.cjs scripts/maia-handoff/slot-cli-aiv.test.cjs scripts/maia-handoff/next-link.test.cjs
+node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-adapter.test.cjs scripts/maia-handoff/slot-waiter.test.cjs scripts/maia-handoff/slot-cli.test.cjs scripts/maia-handoff/slot-cli-aiv.test.cjs scripts/maia-handoff/next-link.test.cjs scripts/maia-handoff/stall-reconcile.test.cjs
 ```
 
 저부하로 돌릴 때는 파일 하나씩 `nice -n 10 node --test --test-concurrency=1 <파일>` 로 순차 실행한다(§10.6).
 
-**결과**: **62 / 62** = 53 + 다음 작업 연결 9(§10). 아래 53 의 내역은 AIV 추가 당시 기록이다.
+**결과**: **66 / 66** = 53 + 다음 작업 연결 9(§10) + 상태 대조 4(§11). 아래 53 의 내역은 AIV 추가 당시 기록이다.
 
 **AIV 추가 당시 결과**: **53 / 53**(기존 43 + AIV 10). WSL 에서 node v24.18.0 과 v22.22.3 둘 다 실측했다. 쓴 것은 합성 저장소와 임시 폴더뿐이다. 실제 AIV worktree 는 Windows git.exe 로 읽기만 했다(없으면 그 시험만 건너뜀). 실제 슬롯이나 발행은 없다.
 
@@ -209,7 +209,7 @@ node --test scripts/maia-handoff/handoff-bus.test.cjs scripts/maia-handoff/wake-
 ## 9. 배포 체크 · 되돌리기
 
 배포(= 실제 슬롯에 쓰기) 전 확인:
-- [ ] §8 명령 62/62, 실행한 HEAD 를 기록
+- [ ] §8 명령 66/66, 실행한 HEAD 를 기록
 - [ ] 해당 프로젝트 `preflight` 가 `status:"ok"`. `wait_argv` 의 node·대기 스크립트·git 이 절대 경로이고 존재. AIV 는 `head` 가 승인값과 같음
 - [ ] 워렌 허용 실행 경로가 `--max-sec` 동안 막혀 기다리는 명령을 허용(시간 제한이 더 짧으면 그보다 짧게)
 - [ ] 그 프로젝트 루트에 열린 다른 슬롯 없음(`status` 의 `open_slots`)
@@ -285,3 +285,33 @@ node scripts/maia-handoff/next-link.cjs status --root <abs> --project MC --link 
 ### 10.7 되돌리기
 - 즉시 정지: 스위치를 붙이지 않으면 쓰기 0. 기록 파일은 지우지 않고 보존한다.
 - 코드: 이 커밋을 `git revert` 하면 `36f675b` 로 돌아간다. 훅·스케줄러·설정 변경 없음.
+
+## 11. 1회 상태 대조 (`stall-reconcile.cjs`) — 완료 알림을 기다리지 않고 지금 상태를 가린다
+
+읽기 전용 1회 실행이다. 파일을 쓰지 않고 발송·재시도·대기·상주도 하지 않는다. MC·AIV 만 받고, CLI 는 `MAIA_STALL_RECONCILE_ENABLE=1` 일 때만 동작한다(기본 꺼짐).
+
+```
+MAIA_STALL_RECONCILE_ENABLE=1 node scripts/maia-handoff/stall-reconcile.cjs --project MC --slot MC-SLOT-… --task <TASK_ID> --session <UUID> \
+  --slot-root /tmp/maia-mc-… --transcripts-dir <abs> --window-tokens <n> [--pid <n> --proc-root /proc --marker <UUID>] [--root <다음 작업 등록 루트>] [--repo <MC 저장소>]
+```
+종료 코드: 0 대조 완료(결과는 `state`) / 2 꺼짐 / 4 거부·오류.
+
+**대조 근거 → state**
+| 순서 | 근거 | state / reason |
+|---|---|---|
+| 1 | 요청한 작업·세션이 슬롯 arm 과 다름 | `unknown` / `target-mismatch` |
+| 2 | 검증된 완료 기록(정확한 작업·세션·저장소) | `completed` (알림이 유실돼도 기록만으로 판정) |
+| 3 | 프로세스 alive(`/proc/<pid>/cmdline` 에 세션 표지) | `running` — 건드리지 않음, 후보 없음 |
+| 4 | 슬롯이 명시적으로 닫힘 | `failed-interrupted` / `slot-closed` |
+| 5 | 완료 기록이 있으나 무효(위조·교차 저장소 등) | `unknown` / `completion-invalid` |
+| 6 | 프로세스 off(pid 폴더 없음) | `failed-interrupted` / `killed-mid-turn`(137 상당) · `ended-without-completion` · `ended-state-unknown` |
+| 7 | 생존 관측 불가(pid 없음·권한·pid 재사용) | `unknown` — **마감·3분 시간 초과가 지나도 완료로 세지 않는다** |
+
+**후보**: `completed`·`failed-interrupted` 일 때만, 그 슬롯 뒤에 미리 등록·승인된 다음 작업의 ID·승인 근거 ID·근거(완료 event_id 또는 중단 reason)를 돌려준다. 다음이면 `hold` 이유만 돌려주고 후보는 주지 않는다: 대표님 직접 지시(`user-directed`), 컨텍스트 60% 이상·불명, 세션을 못 읽음·더 최신 세션, 등록·승인 없음·거부. 중단된 턴의 "진행 중" 흔적은 중단의 근거로만 쓰고 보류 사유로 보지 않는다.
+
+**출력에 넣지 않는 것**: 트랜스크립트 원문, 파일 경로, 비밀. 이유 코드·ID 만 출력한다.
+
+**시험** (`stall-reconcile.test.cjs`, 하나씩 순차 실행): 정상 종료(running → completed) / exit137 상당(killed-mid-turn, 관측 불가 시 마감+3분 뒤에도 unknown, pid 재사용·EACCES 는 관측 불가) / callback 유실(기록만으로 completed, 다른 세션·작업·저장소는 아님) / 직접 사용자 작업 우선(완료·중단 모두 후보 없음, 60% 보류, CLI 기본 꺼짐·MD 거부). 모든 시험에서 대조 전후 파일 목록·크기·시각이 같은지(쓰기 0), 출력에 원문·경로가 없는지 확인한다.
+**변이**: 복사본에서 단일 변이 5건을 돌렸다. 처음에는 3건을 잡았다. 살아남은 2건 중 EACCES 를 관측 불가로 처리하는 분기는 시험을 보강해 잡았다. 나머지 1건(`user-directed` 보류 줄)은 바로 다음 분기가 같은 이유 코드로 보류하는 중복 방어라 동작이 같다.
+**한계**: 생존 증거는 WSL `/proc` 기준이다. Windows 쪽 AIV 세션은 pid 를 줘도 관측 불가가 되므로, 완료 기록이 없으면 `unknown` 이다. 실제 프로세스·슬롯에는 아직 돌리지 않았다.
+**되돌리기**: 이 커밋을 `git revert` 하면 된다. 스위치를 붙이지 않으면 아무것도 하지 않는다.

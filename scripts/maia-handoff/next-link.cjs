@@ -165,7 +165,21 @@ function linkState(root, project, linkId) {
   return { state, link_id: linkId, recovery: rule }
 }
 
-module.exports = { AREA, PROJECTS, ENABLE_ENV, LINK_TTL_MS, register, prepare, markSent, confirmStart, linkState, sessionGate, linkIdOf }
+// 읽기 전용: 그 슬롯 뒤에 미리 등록·승인된 다음 작업 후보(ID 와 근거 ID 만). 쓰기 없음.
+function registeredNextFor(root, project, afterSlotId) {
+  guardProject(project)
+  if (!S.SLOT_RE.test(afterSlotId || '') || S.slotProject(afterSlotId) !== project) return { err: 'ids' }
+  const bySlot = readJson(path.join(dirs(root, project).bySlot, afterSlotId + '.json'))
+  if (bySlot === undefined) return { err: 'not-registered' }
+  if (!bySlot || !B.RE.task.test(bySlot.next_task_id || '')) return { err: 'registration-invalid' }
+  const rr = readReg(root, project, bySlot.next_task_id); if (rr.err) return { err: rr.err }
+  const ap = B.readApproval(root, AREA, project, 'task', bySlot.next_task_id)
+  if (!ap) return { err: 'approval-pending' }
+  if (ap.status !== 'approved') return { err: ap.status === 'vetoed' ? 'vetoed' : 'approval-invalid' }
+  return { next_task_id: rr.reg.next_task_id, approval_ref: rr.reg.approval_ref, registered_at: rr.reg.registered_at }
+}
+
+module.exports = { AREA, PROJECTS, ENABLE_ENV, LINK_TTL_MS, register, prepare, markSent, confirmStart, linkState, sessionGate, linkIdOf, registeredNextFor }
 
 // ---- CLI: 쓰기(register·prepare·mark-sent·confirm-start)는 MAIA_NEXT_LINK_ENABLE=1, status 는 읽기 전용 ----
 // node next-link.cjs register      --root <abs> --project MC|AIV --next <id> --after-slot <P-SLOT-..> --session <uuid> --commit <sha> --approval-ref <mock-..>
