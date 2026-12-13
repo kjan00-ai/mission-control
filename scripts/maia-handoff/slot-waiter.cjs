@@ -10,8 +10,9 @@ const path = require('path')
 const crypto = require('crypto')
 const B = require('./handoff-bus.cjs')
 
-const SLOT_RE = /^MC-SLOT-[0-9]{8}-[a-z0-9]{4,12}$/ // 데이터 없는 고정 ID (날짜+짧은 꼬리)
-const PILOT_PROJECTS = Object.freeze(['MC']) // 적용 범위: MC 전용(다른 프로젝트는 arm 부터 거부)
+const SLOT_RE = /^(MC|AIV)-SLOT-[0-9]{8}-[a-z0-9]{4,12}$/ // 데이터 없는 고정 ID (프로젝트+날짜+짧은 꼬리)
+const PILOT_PROJECTS = Object.freeze(['MC', 'AIV']) // 명시 허용 목록: MC·AIV 만(다른 프로젝트는 arm 부터 거부)
+const slotProject = (slotId) => String(slotId).split('-SLOT-')[0]
 const MAX_WAIT_SEC = 180
 const SKEW_MS = 2 * 60 * 1000
 const utc = (ms) => B.utcNow(ms)
@@ -40,9 +41,14 @@ function armSlot(root, slotId, o) {
   const p = slotPaths(root, slotId)
   if (!/^mock-[a-z0-9-]{1,40}$/.test(o.approvalRef || '')) return { status: 'rejected', reason: 'approval-ref' }
   if (!PILOT_PROJECTS.includes(o.project) || !/^[A-Za-z0-9._-]{1,64}$/.test(o.taskId || '')) return { status: 'rejected', reason: 'target' }
+  if (slotProject(slotId) !== o.project) return { status: 'rejected', reason: 'slot-project-mismatch' }
+  // 엄격 바인딩(선택, AIV 는 CLI 가 필수로 요구): 승인된 세션·커밋·저장소를 arm 에 고정 → 게시·검증이 정확히 같은지 본다.
+  const strict = o.sessionId != null || o.commit != null || o.repo != null
+  if (strict && (!/^[A-Za-z0-9-]{1,64}$/.test(o.sessionId || '') || !/^[0-9a-f]{40}$/.test(o.commit || '') || typeof o.repo !== 'string' || !o.repo)) return { status: 'rejected', reason: 'binding' }
   const sec = o.windowSec; if (!Number.isInteger(sec) || sec < 1 || sec > MAX_WAIT_SEC) return { status: 'rejected', reason: 'window' }
   const armed = o.armedAtMs
   const rec = { schema: B.SCHEMA + '.slot-arm', slot_id: slotId, project: o.project, task_id: o.taskId, armed_at: utc(armed), deadline: utc(armed + sec * 1000), approved_by: 'owner', approval_ref: o.approvalRef }
+  if (strict) Object.assign(rec, { route: B.ROUTES[o.project], session_id: o.sessionId, commit: o.commit, repo: o.repo })
   return excl(p.arm, rec) ? { status: 'armed', rec } : { status: 'exists' }
 }
 // publish: Claude 쪽 완료 시. 승인된 슬롯·창 안·검증된 TASK_COMPLETED 만. 한 슬롯 1회(덮어쓰기 없음).
@@ -52,8 +58,19 @@ function publishToSlot(root, slotId, ev, nowMs) {
   if (ev.kind !== 'TASK_COMPLETED' || B.validateEvent(ev) !== null) return { status: 'rejected', reason: 'not-completion' }
   if (ev.project !== arm.project || ev.task_id !== arm.task_id) return { status: 'rejected', reason: 'target-mismatch' }
   if (nowMs > Date.parse(arm.deadline)) return { status: 'rejected', reason: 'window-closed' }
+  const b = bindingMismatch(arm, ev, nowMs); if (b) return { status: 'rejected', reason: b }
   if (fs.existsSync(p.closed)) return { status: 'rejected', reason: 'closed' }
   return excl(p.rec, { schema: B.SCHEMA + '.slot', slot_id: slotId, published_at: utc(nowMs), event: ev }) ? { status: 'published' } : { status: 'exists' }
+}
+
+// 엄격 arm 이면: 세션·커밋 정확히 일치 + 이벤트 생성 시각이 arm 이후·게시 이전(이전 슬롯·과거 완료 레코드 재사용 차단).
+function bindingMismatch(arm, ev, pubMs) {
+  if (arm.session_id == null && arm.commit == null) return null
+  if (ev.session_id !== arm.session_id) return 'session-mismatch'
+  if (ev.commit !== arm.commit) return 'head-mismatch'
+  const at = Date.parse(ev.at)
+  if (!(at >= Date.parse(arm.armed_at)) || !(at <= pubMs)) return 'stale-event'
+  return null
 }
 
 // close: 대표님(또는 지시받은 로컬)이 슬롯을 명시적으로 닫는다. 파일 삭제 없이 닫힘 표지 1건만 독점 생성.
@@ -69,7 +86,8 @@ function closeSlot(root, slotId, nowMs, reason) {
 
 // ---- 읽기 전용 검증 (Codex 가 하는 일) ----
 // verifyCommit 은 주입: WSL 에선 git cat-file, Windows Codex 에선 경계 실측 전이라 별도(설계 §4).
-function checkSlot(root, slotId, nowMs, verifyCommit) {
+// ctx.repo: 대기 명령이 받은 저장소. 엄격 arm 의 repo 와 다르면 교차 저장소로 거부.
+function checkSlot(root, slotId, nowMs, verifyCommit, ctx) {
   const p = slotPaths(root, slotId)
   const r = (status, reason, extra) => ({ status, reason, slot_id: slotId, checked_at: utc(nowMs), ...(extra || {}) })
   for (const f of [p.arm, p.rec]) {
@@ -91,6 +109,9 @@ function checkSlot(root, slotId, nowMs, verifyCommit) {
     /^mock-[a-z0-9-]{1,40}$/.test(arm.approval_ref || '') && parseAt(arm.armed_at) != null && parseAt(arm.deadline) != null &&
     parseAt(arm.deadline) > parseAt(arm.armed_at) && parseAt(arm.deadline) - parseAt(arm.armed_at) <= MAX_WAIT_SEC * 1000
   if (!armOk) return r('rejected', 'arm-invalid')
+  if (arm.project !== slotProject(slotId) || !PILOT_PROJECTS.includes(arm.project)) return r('rejected', 'slot-project-mismatch')
+  if (arm.route != null && arm.route !== B.ROUTES[arm.project]) return r('rejected', 'arm-invalid')
+  if (arm.repo != null && (!ctx || ctx.repo !== arm.repo)) return r('rejected', 'repo-mismatch')
   if (!rec || rec.schema !== B.SCHEMA + '.slot' || rec.slot_id !== slotId || Object.keys(rec).sort().join() !== 'event,published_at,schema,slot_id') return r('rejected', 'record-shape')
   const ev = rec.event
   if (!ev || ev.kind !== 'TASK_COMPLETED') return r('rejected', 'not-completion') // Stop·오류·턴 신호는 완료가 아니다
@@ -101,8 +122,9 @@ function checkSlot(root, slotId, nowMs, verifyCommit) {
   const pub = parseAt(rec.published_at)
   if (pub == null || pub < parseAt(arm.armed_at) || pub > parseAt(arm.deadline)) return r('rejected', 'outside-window')
   if (pub > nowMs + SKEW_MS) return r('rejected', 'future')
+  const b = bindingMismatch(arm, ev, pub); if (b) return r('rejected', b)
   if (!verifyCommit(ev.commit)) return r('rejected', 'commit-unverified')
-  return r('verified', null, { event_id: ev.event_id, project: ev.project, task_id: ev.task_id, commit: ev.commit, published_at: rec.published_at })
+  return r('verified', null, { event_id: ev.event_id, project: ev.project, route: ev.route, session_id: ev.session_id, task_id: ev.task_id, commit: ev.commit, published_at: rec.published_at })
 }
 
 // 제한 대기: 마감(arm.deadline 과 호출자 상한 중 이른 쪽)까지만. 시계·잠은 주입(시험용).
@@ -117,7 +139,7 @@ function waitForSlot(o) {
     const now = clock(); polls++
     if (now - last > interval * 3) sleepDetected = true
     last = now
-    const res = checkSlot(root, slotId, now, verifyCommit)
+    const res = checkSlot(root, slotId, now, verifyCommit, { repo: o.repo })
     // 부분 JSON 방어(원자적 게시가 아닌 쓰기와 겹친 경우): 첫 'json' 은 한 번 더 읽어 보고, 두 번째면 거부(게시된 레코드는 사라지지 않으므로 재설정 불필요).
     const transient = res && res.reason === 'json' && !jsonSeen
     if (transient) jsonSeen = true
@@ -128,7 +150,7 @@ function waitForSlot(o) {
   }
 }
 
-module.exports = { SLOT_RE, MAX_WAIT_SEC, PILOT_PROJECTS, slotPaths, armSlot, publishToSlot, closeSlot, checkSlot, waitForSlot }
+module.exports = { SLOT_RE, MAX_WAIT_SEC, PILOT_PROJECTS, slotProject, slotPaths, armSlot, publishToSlot, closeSlot, checkSlot, waitForSlot }
 
 // ---- CLI (읽기 전용): 워렌 관리 Codex 가 실행할 단 하나의 명령 ----
 // node slot-waiter.cjs wait --root <dir> --slot <MC-SLOT-...> --repo <git dir> [--git <abs git>] [--max-sec 150] [--interval-ms 5000]
@@ -140,8 +162,8 @@ if (require.main === module) {
     const repo = opt('repo'); const git = opt('git') // --git: 절대 경로(PATH 없는 실행 환경 대비, slot-cli preflight 가 채움)
     if (git !== undefined && !path.isAbsolute(git)) throw new Error('git-not-absolute')
     const vc = (c) => B.verifyCommit(repo, c, git)
-    if (a[0] === 'wait') res = waitForSlot({ root: opt('root'), slotId: opt('slot'), verifyCommit: vc, maxWaitSec: Number(opt('max-sec')) || undefined, intervalMs: Number(opt('interval-ms')) || undefined })
-    else if (a[0] === 'check') res = checkSlot(opt('root'), opt('slot'), Date.now(), vc) || { status: 'pending', reason: 'no-record', slot_id: opt('slot') }
+    if (a[0] === 'wait') res = waitForSlot({ root: opt('root'), slotId: opt('slot'), repo, verifyCommit: vc, maxWaitSec: Number(opt('max-sec')) || undefined, intervalMs: Number(opt('interval-ms')) || undefined })
+    else if (a[0] === 'check') res = checkSlot(opt('root'), opt('slot'), Date.now(), vc, { repo }) || { status: 'pending', reason: 'no-record', slot_id: opt('slot') }
     else res = { status: 'rejected', reason: 'usage' }
   } catch (e) { res = { status: 'rejected', reason: 'error-' + String(e.message).slice(0, 30) } }
   console.log(JSON.stringify(res))

@@ -17,7 +17,7 @@ function repo() {
   return { dir: d, sha: g('rev-parse', 'HEAD').stdout.trim() }
 }
 const R = repo()
-const ON = { [C.ENABLE_ENV]: '1' }
+const ON = { [C.ENABLE_ENV]: '1', PATH: process.env.PATH }
 const T0 = Date.parse('2026-12-13T05:00:00Z')
 const SLOT = 'MC-SLOT-20261213-cl01'
 const SID = '11111111-2222-4333-8444-555555555555'
@@ -28,7 +28,7 @@ const pub = (root, now, extra) => C.run(['publish', '--root', root, '--slot', SL
 const files = (root) => { try { return fs.readdirSync(path.join(root, 'slots')).sort() } catch (e) { return [] } }
 
 test('기본 꺼짐: 환경변수 없으면 arm·publish·close 모두 disabled, 파일 0개', () => {
-  const root = tmp('maia-cli-')
+  const root = tmp('maia-mc-')
   for (const env of [{}, { [C.ENABLE_ENV]: 'true' }, { [C.ENABLE_ENV]: '0' }]) assert.equal(arm(root, SLOT, env).status, 'disabled')
   assert.equal(C.run(['publish', '--root', root, '--slot', SLOT], {}, T0, process.execPath).status, 'disabled')
   assert.equal(C.run(['close', '--root', root, '--slot', SLOT, '--reason', 'x'], {}, T0, process.execPath).status, 'disabled')
@@ -38,9 +38,10 @@ test('기본 꺼짐: 환경변수 없으면 arm·publish·close 모두 disabled,
 })
 
 test('MC 전용·한 슬롯만: 다른 프로젝트 거부, 열린 슬롯 있으면 두 번째 arm 거부, 닫힘·게시·만료 뒤엔 허용', () => {
-  const root = tmp('maia-cli-')
-  assert.equal(arm(root, SLOT, ON, T0, ['--project', 'BC']).reason, 'mc-only')
-  assert.equal(S.armSlot(root, SLOT, { project: 'AIV', taskId: 'T', approvalRef: 'mock-o', windowSec: 60, armedAtMs: T0 }).reason, 'target') // 라이브러리도 MC 전용
+  const root = tmp('maia-mc-')
+  assert.equal(arm(root, SLOT, ON, T0, ['--project', 'BC']).reason, 'project-not-allowed')
+  assert.equal(S.armSlot(root, SLOT, { project: 'BC', taskId: 'T', approvalRef: 'mock-o', windowSec: 60, armedAtMs: T0 }).reason, 'target') // 라이브러리도 허용 목록만
+  assert.equal(S.armSlot(root, SLOT, { project: 'AIV', taskId: 'T', approvalRef: 'mock-o', windowSec: 60, armedAtMs: T0 }).reason, 'slot-project-mismatch')
   assert.equal(arm(root).status, 'armed')
   const r2 = arm(root, 'MC-SLOT-20261213-cl02', ON, T0 + 1000)
   assert.equal(r2.reason, 'another-slot-open'); assert.deepEqual(r2.open, [SLOT])
@@ -53,7 +54,7 @@ test('MC 전용·한 슬롯만: 다른 프로젝트 거부, 열린 슬롯 있으
 })
 
 test('publish: 실제 HEAD·검증된 완료만, --commit 불일치·증거 없음·무장 안 됨 거부, 두 번째는 exists', () => {
-  const root = tmp('maia-cli-')
+  const root = tmp('maia-mc-')
   assert.equal(pub(root).reason, 'not-armed')
   arm(root)
   assert.equal(pub(root, T0 + 1000, ['--commit', 'a'.repeat(40)]).reason, 'head-mismatch')
@@ -65,12 +66,12 @@ test('publish: 실제 HEAD·검증된 완료만, --commit 불일치·증거 없�
   assert.equal(pub(root, T0 + 11000).status, 'exists')
   assert.equal(S.checkSlot(root, SLOT, T0 + 12000, (c) => B.verifyCommit(R.dir, c)).status, 'verified')
   assert.equal(C.run(['close', '--root', root, '--slot', SLOT, '--reason', 'late'], ON, T0 + 13000, process.execPath).reason, 'already-published') // 완료 사실은 지우지 않음
-  assert.equal(pub(tmp('maia-cli-'), T0).reason, 'not-armed')
-  const late = tmp('maia-cli-'); arm(late); assert.equal(pub(late, T0 + 151000).reason, 'window-closed') // 만료 뒤 발행 없음
+  assert.equal(pub(tmp('maia-mc-'), T0).reason, 'not-armed')
+  const late = tmp('maia-mc-'); arm(late); assert.equal(pub(late, T0 + 151000).reason, 'window-closed') // 만료 뒤 발행 없음
 })
 
 test('명시 종료: 닫힌 슬롯은 게시 거부, 대기자는 마감까지 기다리지 않고 즉시 closed', () => {
-  const root = tmp('maia-cli-'); arm(root)
+  const root = tmp('maia-mc-'); arm(root)
   assert.equal(C.run(['close', '--root', root, '--slot', SLOT, '--reason', 'Bad Reason'], ON, T0, process.execPath).reason, 'close-reason')
   assert.equal(C.run(['close', '--root', root, '--slot', SLOT, '--reason', 'owner-cancel'], ON, T0 + 1000, process.execPath).status, 'closed')
   assert.equal(C.run(['close', '--root', root, '--slot', SLOT, '--reason', 'owner-cancel'], ON, T0 + 2000, process.execPath).status, 'exists')
@@ -82,7 +83,7 @@ test('명시 종료: 닫힌 슬롯은 게시 거부, 대기자는 마감까지 �
 })
 
 test('원자적 게시: 최종 이름은 완전한 내용으로만 나타나고 임시 파일이 남지 않는다', () => {
-  const root = tmp('maia-cli-'); arm(root)
+  const root = tmp('maia-mc-'); arm(root)
   const recPath = S.slotPaths(root, SLOT).rec
   const orig = fs.fsyncSync; let sawDuringWrite = null
   fs.fsyncSync = function (fd) { sawDuringWrite = fs.existsSync(recPath); return orig.apply(this, arguments) }
@@ -93,7 +94,7 @@ test('원자적 게시: 최종 이름은 완전한 내용으로만 나타나고 
 })
 
 test('부분 JSON 수신: 대기 중 한 번 잘린 레코드를 읽어도 거부하지 않고 다음 확인에서 verified, 계속 깨져 있으면 거부', () => {
-  const root = tmp('maia-cli-'); arm(root)
+  const root = tmp('maia-mc-'); arm(root)
   const ev = B.promoteCompletion({ project: 'MC', session_id: SID, task_id: 'MC-PKG-1', synthetic: false, commit: R.sha, evidence: ['x'] }, R.dir).event
   const full = JSON.stringify({ schema: B.SCHEMA + '.slot', slot_id: SLOT, published_at: '2026-12-13T05:00:10Z', event: ev })
   const rec = S.slotPaths(root, SLOT).rec
@@ -102,14 +103,14 @@ test('부분 JSON 수신: 대기 중 한 번 잘린 레코드를 읽어도 거�
   const res = S.waitForSlot({ root, slotId: SLOT, verifyCommit: (c) => B.verifyCommit(R.dir, c), clock: () => now, intervalMs: 1000,
     sleep: (ms) => { if (++n > 50) throw new Error('runaway'); now += ms; if (n === 1) fs.writeFileSync(rec, full) } })
   assert.equal(res.status, 'verified'); assert.equal(res.polls, 2)
-  const bad = tmp('maia-cli-'); arm(bad); fs.writeFileSync(S.slotPaths(bad, SLOT).rec, '{bad')
+  const bad = tmp('maia-mc-'); arm(bad); fs.writeFileSync(S.slotPaths(bad, SLOT).rec, '{bad')
   let now2 = T0 + 10000; let m = 0
   const res2 = S.waitForSlot({ root: bad, slotId: SLOT, verifyCommit: () => true, clock: () => now2, intervalMs: 1000, sleep: (ms) => { if (++m > 50) throw new Error('runaway'); now2 += ms } })
   assert.equal(res2.status, 'rejected'); assert.equal(res2.reason, 'json'); assert.equal(res2.polls, 2)
 })
 
 test('중복 발행 경합: 별도 프로세스 6개가 동시에 publish → 정확히 1개만 published, 나머지 exists', async () => {
-  const root = tmp('maia-cli-'); arm(root, SLOT, ON, Date.now())
+  const root = tmp('maia-mc-'); arm(root, SLOT, ON, Date.now())
   const one = () => new Promise((resolve) => {
     const ch = spawn(process.execPath, [CLI, 'publish', '--root', root, '--slot', SLOT, '--repo', R.dir, '--session', SID, '--evidence', 'race'], { env: { ...process.env, ...ON } })
     let out = ''; ch.stdout.on('data', (d) => { out += d }); ch.on('close', (code) => resolve({ code, res: JSON.parse(out) }))
@@ -122,7 +123,7 @@ test('중복 발행 경합: 별도 프로세스 6개가 동시에 publish → �
 })
 
 test('preflight(읽기 전용): 절대 Node 경로·버전·대기 명령 생성, 파일 변화 없음, 상대·없는 node 거부', () => {
-  const root = tmp('maia-cli-'); arm(root)
+  const root = tmp('maia-mc-'); arm(root)
   const before = files(root).join()
   const r = C.run(['preflight', '--root', root, '--slot', SLOT, '--repo', R.dir], { PATH: process.env.PATH }, T0, process.execPath) // 꺼져 있어도 읽기는 가능
   assert.equal(r.status, 'ok', r.reason); assert.ok(path.isAbsolute(r.node_path)); assert.equal(r.version_ok, true); assert.ok(path.isAbsolute(r.git_path))
@@ -132,9 +133,9 @@ test('preflight(읽기 전용): 절대 Node 경로·버전·대기 명령 생성
   assert.match(C.run(['preflight', '--root', root, '--slot', SLOT, '--repo', R.dir], {}, T0, 'node').reason, /node-not-absolute/)
   assert.match(C.run(['preflight', '--root', root, '--slot', SLOT, '--repo', R.dir], {}, T0, '/nonexistent/node').reason, /node-not-executable/)
   assert.match(C.run(['preflight', '--root', root, '--slot', SLOT, '--repo', R.dir, '--max-sec', '181'], {}, T0, process.execPath).reason, /max-sec/)
-  assert.match(C.run(['preflight', '--root', tmp('maia-cli-'), '--slot', SLOT, '--repo', R.dir], {}, T0, process.execPath).reason, /not-armed/)
+  assert.match(C.run(['preflight', '--root', tmp('maia-mc-'), '--slot', SLOT, '--repo', R.dir], {}, T0, process.execPath).reason, /not-armed/)
   // 생성된 대기 명령을 PATH 없이 그대로 실행 → 절대 경로만으로 동작(q8n4 PATH 실패 재발 방지)
-  const live = tmp('maia-cli-'); arm(live, SLOT, ON, Date.now())
+  const live = tmp('maia-mc-'); arm(live, SLOT, ON, Date.now())
   assert.equal(C.run(['publish', '--root', live, '--slot', SLOT, '--repo', R.dir, '--session', SID, '--evidence', 'x'], ON, Date.now(), process.execPath).status, 'published')
   const pf = C.run(['preflight', '--root', live, '--slot', SLOT, '--repo', R.dir, '--max-sec', '5'], { PATH: process.env.PATH }, Date.now(), process.execPath)
   const w = spawnSync(pf.wait_argv[0], pf.wait_argv.slice(1), { encoding: 'utf8', env: { PATH: '' } })
@@ -145,7 +146,7 @@ test('preflight(읽기 전용): 절대 Node 경로·버전·대기 명령 생성
 })
 
 test('status(읽기 전용)·사용법: 상태 표시, 알 수 없는 명령·중복 인자·값 없는 인자 거부', () => {
-  const root = tmp('maia-cli-'); arm(root)
+  const root = tmp('maia-mc-'); arm(root)
   const st = C.run(['status', '--root', root, '--slot', SLOT], {}, T0, process.execPath)
   assert.deepEqual({ a: st.armed, p: st.published, c: st.closed, o: st.open_slots }, { a: true, p: false, c: false, o: [SLOT] })
   assert.equal(C.run(['rm', '--root', root, '--slot', SLOT], ON, T0, process.execPath).status, 'usage')
@@ -159,5 +160,6 @@ test('정적: 대기·검증 경로에 쓰기 API 없음(원자적 게시 도입
   assert.ok(!/writeFileSync|writeSync|openSync|linkSync|renameSync|unlinkSync|mkdirSync|appendFile|excl\(/.test(readPath))
   const cli = fs.readFileSync(CLI, 'utf8')
   assert.ok(!/require\(['"](https?|net|tls|dgram)['"]\)|\bfetch\(/.test(cli))
-  assert.deepEqual([...cli.matchAll(/spawnSync\('git', \[[^\]]*?'([a-z-]+)'/g)].map((m) => m[1]), ['rev-parse']) // git 은 rev-parse 만
+  assert.deepEqual([...cli.matchAll(/spawnSync\(([^)]*)\)/g)].map((m) => m[1].replace(/\s+/g, ' ')), ["git, ['-C', repo, 'rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8' }"]) // 프로세스 실행은 git rev-parse 하나(argv, 셸 없음)
+  assert.ok(!/shell:\s*true|execSync|execFile|[^.]\bexec\(/.test(cli)) // regex.exec 는 허용, child_process.exec 는 금지
 })

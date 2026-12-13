@@ -129,10 +129,10 @@ function verifyCommit(repoDir, commit, gitBin) {
   return r.status === 0
 }
 // 완료 승격: 근거(검증 결과 1~5) + 저장소에 존재하는 커밋이 모두 있어야만 TASK_COMPLETED.
-function promoteCompletion(f, repoDir) {
+function promoteCompletion(f, repoDir, gitBin) {
   if (!Array.isArray(f.evidence) || !f.evidence.length) return { ok: false, reason: 'no-evidence' }
   if (f.evidence.some(unsafeText)) return { ok: false, reason: 'evidence-text' }
-  if (!verifyCommit(repoDir, f.commit)) return { ok: false, reason: 'commit-not-in-repo' }
+  if (!verifyCommit(repoDir, f.commit, gitBin)) return { ok: false, reason: 'commit-not-in-repo' }
   return { ok: true, event: makeEvent({ ...f, kind: 'TASK_COMPLETED', key: [f.commit] }) }
 }
 
