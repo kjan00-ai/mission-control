@@ -23,11 +23,11 @@
  ],
  "schema": "maia.live-owner-scope.no-daily-cap.v1",
  "source_instructions": [
+  "Sentinel_8ce664cd38088191a33d4b20614530b6: owner supersedes tomorrow and explicitly requests the approved two read-only jobs now",
   "Sentinel_1aabf5425b6081918896c9ebc2641065: owner explicitly removes daily run count limit",
-  "Sentinel_f7e193460b1881918143fdebf39095c8: one 12/15 KST trial of two read-only summaries only; restore existing settings",
   "Sentinel_5499b7f573108191bded24ba79412e43: exact trial scope, no lasting installation or other project changes"
  ],
  "tz": "Asia/Seoul",
- "valid_date": "2026-12-15",
+ "valid_date": "2026-12-14",
  "daily_run_cap": "none"
 }
