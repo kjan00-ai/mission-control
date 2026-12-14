@@ -294,3 +294,193 @@ test('오래된 큐: 앞 25건 완료(손댐)·25건 무효/무승인이어도 �
   assert.equal(w.sent.length, 1); for (let i = 0; i < 25; i++) assert.equal(w.claim(id(i)), null)
   s.end()
 })
+
+// ================= MC-OPS-CAND-0724: 발송 앵커(READY)·앵커 완료 기록·L2 영수증·워렌 BLOCK =================
+const TXF = (w) => path.join(w.tx, SID + '.jsonl')
+const anchorOf = (w, id) => C.readAnchor(w.base, id).anchor
+const compOf = (w, id) => C.readCompletion(w.base, id).rec
+const two = (w) => { w.approve(w.request(ID1)); w.approve(w.request(ID2)) }
+const step = (w, ms) => { w.tick(ms || 1000) }
+
+test('OPS 즉시 완료·재시작·늦은 감시: 감시 전 완료돼도 앵커 뒤 기록으로 1회 판정, 재시작 뒤 같은 결과, 다음 ID 는 앞 PASS 완료 해시에 결속', async () => {
+  const w = world(); two(w)
+  const s1 = w.server(); const t1 = await s1.tick(); assert.equal(t1.status, 'sent'); assert.equal(w.sent.length, 1)
+  const a1 = anchorOf(w, ID1); assert.ok(a1); assert.equal(a1.prev_completion_sha, 'none'); assert.equal(a1.seq, 1)
+  assert.equal(a1.offset, fs.statSync(TXF(w)).size); assert.equal(a1.ino, String(fs.statSync(TXF(w)).ino)) // 전송 직전 로그 위치
+  s1.end() // 감시 프로세스 사라짐
+  // 감시가 없는 동안 세션이 즉시 수신·ACK·도구·DONE
+  step(w); w.run(w.sent[0]); step(w); w.finish(ID1, 'PASS')
+  step(w, 20 * 60 * 1000) // 늦은 감시(20분 뒤, 시간 초과 30분 안)
+  const s2 = w.server() // 재시작
+  assert.equal((await s2.tick()).status, 'handed-off')
+  const t2 = await s2.tick(); assert.equal(t2.status, 'sent'); assert.equal(t2.request_id, ID2) // 1 완료 판정 → 세션이 이미 조용 → 2 발송
+  const c1 = compOf(w, ID1); assert.equal(c1.verdict, 'PASS'); assert.equal(c1.session_id, SID); assert.equal(c1.nonce, a1.nonce); assert.equal(c1.anchor_sha, C.anchorSha(a1))
+  s2.end(); const s3 = w.server() // 또 재시작: 완료 기록 불변·재발송 0
+  w.tick(C.LIMITS.QUIET_MS + 1000); assert.match((await s3.tick()).reason, /^awaiting-start/)
+  assert.deepEqual(compOf(w, ID1), c1)
+  assert.equal(anchorOf(w, ID2).prev_completion_sha, c1.completion_sha); assert.equal(anchorOf(w, ID2).seq, 2)
+  assert.equal(w.sent.length, 2); s3.end()
+})
+
+test('OPS 단계 시각: 수신(채널 레코드)·첫 도구·첫 출력·착수 기록·DONE·감지가 따로 기록되고 순서가 맞다', async () => {
+  const w = world(); w.approve(w.request(ID1))
+  const s = w.server(); await s.tick()
+  step(w, 2000); w.inject(w.sent[0]); step(w, 2000); w.tool('Glob'); step(w, 2000); w.say(`MAIA-ACK ${ID1}`)
+  step(w, 1000); assert.equal((await s.tick()).status, 'handed-off')
+  step(w, 2000); w.tool('Read'); step(w, 2000); w.say(C.doneLine(ID1, w.nonce(ID1), 'PASS'))
+  step(w, 3000); const r = await s.tick(); assert.equal(r.status, 'completed')
+  const c = compOf(w, ID1); const T = (k) => Date.parse(c[k])
+  for (const k of ['ready_at', 'sent_at', 'received_at', 'first_tool_at', 'first_output_at', 'start_recorded_at', 'done_at', 'detected_at']) assert.ok(Number.isFinite(T(k)), k)
+  assert.ok(T('ready_at') <= T('sent_at') && T('sent_at') < T('received_at')); assert.ok(T('received_at') < T('first_tool_at')); assert.ok(T('first_tool_at') < T('first_output_at'))
+  assert.ok(T('first_output_at') < T('start_recorded_at') && T('start_recorded_at') < T('done_at') && T('done_at') < T('detected_at'))
+  assert.notEqual(c.received_at, c.first_output_at) // 시작(수신) ≠ 실제 첫 출력
+  assert.deepEqual(c.tools, ['Glob', 'Read']); s.end()
+})
+
+test('OPS 잘린·교체·다시 쓴 로그: 앵커 뒤 판정 불가 → LOG-* 완료 기록·정지, 다음 ID 발송 0', async () => {
+  const cases = [
+    ['LOG-TRUNCATED', (w) => { const f = TXF(w); fs.truncateSync(f, anchorOf(w, ID1).offset - 10) }],
+    ['LOG-ROTATED', (w) => { const f = TXF(w); fs.renameSync(f, f + '.1'); fs.copyFileSync(f + '.1', f) }], // 이름 바꾸기 회전(다른 inode)
+    ['LOG-ROTATED', (w) => { const f = TXF(w); const raw = fs.readFileSync(f); fs.unlinkSync(f); fs.writeFileSync(f, raw) }], // 지우고 재생성(inode 재사용 가능 → 생성 시각으로 검출)
+    ['LOG-REWRITTEN', (w) => { w.entries[1].message.content[0].text = '이전 답변(수정됨)'; w.add({ type: 'system', content: 'x' }) }],
+  ]
+  for (const [want, damage] of cases) {
+    const w = world(); two(w); const s = w.server(); await s.tick()
+    step(w); w.run(w.sent[0]); step(w); assert.equal((await s.tick()).status, 'handed-off'); w.finish(ID1, 'PASS')
+    damage(w); step(w, C.LIMITS.QUIET_MS + 1000)
+    const r = await s.tick(); assert.equal(r.status, 'stopped', want); assert.equal(r.reason, 'completed-not-pass')
+    assert.equal(compOf(w, ID1).verdict, want)
+    step(w, 60000); await s.tick(); assert.equal(w.sent.length, 1, want + ': 다음 발송 0'); assert.equal(w.claim(ID2), null); s.end()
+  }
+})
+
+test('OPS 재생·다른 세션·수동 입력: 앵커 이전/다른 세션 기록은 증거 아님, 대표님 입력 = 정지, 재생된 DONE 은 판정을 바꾸지 않음', async () => {
+  // (a) 다른 세션의 같은 표지·DONE 은 무시 → 시간 초과 전까지 대기
+  const a = world(); two(a); const sa = a.server(); await sa.tick()
+  step(a); a.run(a.sent[0]); step(a); assert.equal((await sa.tick()).status, 'handed-off')
+  a.add({ type: 'assistant', sessionId: OTHER_SID, message: { content: [{ type: 'text', text: C.doneLine(ID1, a.nonce(ID1), 'PASS') }] } })
+  step(a, C.LIMITS.QUIET_MS + 1000); assert.equal((await sa.tick()).reason, 'awaiting-completion'); assert.equal(compOf(a, ID1), undefined); sa.end()
+  // (b) 대표님 수동 입력 뒤 DONE → OWNER-INTERRUPTED, 다음 0
+  const b = world(); two(b); const sb = b.server(); await sb.tick()
+  step(b); b.run(b.sent[0]); step(b); await sb.tick(); b.owner('잠깐, 다른 거 먼저'); step(b); b.finish(ID1, 'PASS')
+  step(b, C.LIMITS.QUIET_MS + 1000); const rb = await sb.tick(); assert.equal(rb.status, 'stopped'); assert.equal(compOf(b, ID1).verdict, 'OWNER-INTERRUPTED')
+  step(b, 60000); await sb.tick(); assert.equal(b.sent.length, 1); sb.end()
+  // (c) 재생: 완료 기록 뒤 같은 채널 레코드·DONE 을 다시 써도 기록·발송 불변
+  const c = world(); c.approve(c.request(ID1)); const sc = c.server(); await sc.tick()
+  step(c); c.run(c.sent[0]); step(c); await sc.tick(); c.finish(ID1, 'PASS'); step(c, C.LIMITS.QUIET_MS + 1000)
+  assert.equal((await sc.tick()).status, 'completed'); const before = compOf(c, ID1)
+  c.inject(c.sent[0]); c.say(C.doneLine(ID1, c.nonce(ID1), 'FAIL')); step(c, 60000); await sc.tick()
+  assert.deepEqual(compOf(c, ID1), before); assert.equal(c.sent.length, 1); sc.end()
+  // (d) 앵커 이전 기록: 발송 전에 이미 있던 ACK·DONE 모양 줄은 착수 증거가 아니다
+  const d = world(); d.approve(d.request(ID1)); d.say(`MAIA-ACK ${ID1}`); step(d, C.LIMITS.QUIET_MS + 1000)
+  const sd = d.server(); await sd.tick(); const ad = C.readAnchored(anchorOf(d, ID1)); assert.equal(ad.entries.length, 0)
+  step(d, 60000); assert.match((await sd.tick()).reason, /^awaiting-start:handoff-not-received/); sd.end()
+})
+
+test('OPS 훅 중복·전송 여부 불명확: 같은 ID 두 번째 전송 거부(앵커 배타), 앵커 기록 실패 = 전송 0·보류, 앵커 뒤 전송 불명 = 재발송 0', async () => {
+  // (a) 같은 선점으로 deliver 두 번(훅·인스턴스 중복)
+  const w = world(); w.approve(w.request(ID1)); const s = w.server(); await s.tick(); assert.equal(w.sent.length, 1)
+  const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
+  const plan = fs.readdirSync(C.vpaths(w.base).plans)[0].slice(0, -5)
+  const pl = JSON.parse(fs.readFileSync(path.join(C.vpaths(w.base).plans, plan + '.json'), 'utf8'))
+  const extra = []
+  const deps = C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: (p) => extra.push(p), initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr,
+    bound: { [ID1]: { request_sha: pl.jobs[0].request_sha, approval_sha: pl.jobs[0].approval_sha, seq: 1, prev: null } }, planSha: plan, now: () => w.nowMs() })
+  const dr = await deps.adapter.deliver({ target: { route: 'MC_DESKTOP', session_id: SID }, request_id: ID1, nonce: w.nonce(ID1), text: 'x' })
+  assert.equal(dr.ok, false); assert.equal(dr.reason, 'anchor-exists'); assert.equal(extra.length, 0); s.end()
+  // (b) 앵커를 쓸 수 없으면 전송 0 → 전송 불명 보류, 재발송 0
+  const b = world(); b.approve(b.request(ID1)); fs.mkdirSync(path.join(b.base, 'visible'), { recursive: true }); fs.writeFileSync(C.vpaths(b.base).anchors, 'not-a-dir')
+  const sb = b.server(); const rb = await sb.tick(); assert.equal(rb.reason, 'delivery-unconfirmed-hold'); assert.equal(b.sent.length, 0)
+  step(b, 60000); await sb.tick(); assert.equal(b.sent.length, 0); sb.end()
+  // (c) 앵커 뒤 전송이 실제로 안 갔는지 모름(채널 레코드 없음) → 착수 창 지나면 보류, 재발송 0
+  const c = world(); two(c); const sc = c.server(); await sc.tick(); assert.ok(anchorOf(c, ID1))
+  step(c, 16 * 60 * 1000); assert.equal((await sc.tick()).reason, 'start-unconfirmed-hold')
+  step(c, 60000); await sc.tick(); assert.equal(c.sent.length, 1); assert.equal(c.claim(ID2), null); sc.end()
+})
+
+test('OPS 시간 초과: 착수 뒤 COMPLETION_TIMEOUT_MS 안에 DONE 없음 → TIMEOUT 기록·정지, 다음 0 / 그 전에는 대기', async () => {
+  const w = world(); two(w); const s = w.server(); await s.tick()
+  step(w); w.run(w.sent[0]); step(w); await s.tick()
+  step(w, C.LIMITS.COMPLETION_TIMEOUT_MS - 60000); assert.equal((await s.tick()).reason, 'awaiting-completion')
+  step(w, 61000); const r = await s.tick(); assert.equal(r.status, 'stopped'); assert.equal(compOf(w, ID1).verdict, 'TIMEOUT')
+  w.finish(ID1, 'PASS'); step(w, C.LIMITS.QUIET_MS + 1000); await s.tick() // 늦게 온 DONE 은 판정을 바꾸지 않는다
+  assert.equal(compOf(w, ID1).verdict, 'TIMEOUT'); assert.equal(w.sent.length, 1); s.end()
+})
+
+test('OPS 앵커 조각 줄: 앵커 시점에 쓰는 중이던 줄과 아직 안 끝난 끝 줄은 판정에서 제외', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-anc-')); const f = path.join(d, 'tx.jsonl')
+  fs.writeFileSync(f, '{"a":1}\n{"b":', { mode: 0o600 }); const st = C.txState(f)
+  const an = { schema: C.ANCHOR_SCHEMA, request_id: ID1, seq: 1, plan_sha: 'x', session_id: SID, nonce: 'n', tx: f, dev: st.dev, ino: st.ino, btime: st.btime, offset: st.size, tail_sha: st.tail_sha, prev_completion_sha: 'none', at: iso(0) }
+  fs.appendFileSync(f, '2}\n{"c":3}\n{"d":'); const r = C.readAnchored(an); assert.deepEqual(r.entries, [{ c: 3 }])
+  fs.appendFileSync(f, '4}\n'); assert.deepEqual(C.readAnchored(an).entries, [{ c: 3 }, { d: 4 }])
+})
+
+test('OPS L2: require-l2 계획은 앞 PASS 완료 기록에 결속된 독립 워렌 PASS 영수증이 있어야 다음 ID 발송, 워렌 깨우기 경로 없음 = 대기(흉내 없음)', async () => {
+  assert.equal(C.WARREN_WAKE.supported, false)
+  assert.equal(C.planPolicyFor([KIND]), H.POLICY_OFFLINE); assert.equal(C.planPolicyFor(['unknown-kind']), H.POLICY_L2); assert.equal(C.planPolicyFor([]), H.POLICY_L2)
+  const w = world(); two(w)
+  const l2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-l2-'))
+  const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
+  const target = { route: 'MC_DESKTOP', session_id: SID }
+  const bound = {}; for (const [i, id] of [ID1, ID2].entries()) { const e = C.eligible({ base: w.base, approvalDir: w.appr, trust: tr }, id, target, w.nowMs()); bound[id] = { request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha, seq: i + 1, prev: i ? ID1 : null } }
+  const planSha = crypto.createHash('sha256').update('l2-plan').digest('hex')
+  const plan = { plan_sha: planSha, policy: H.POLICY_L2, jobs: [{ seq: 1, request_id: ID1 }, { seq: 2, request_id: ID2 }] }
+  const notes = []
+  const mk = (l2Dir) => C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: (p) => notes.push(p), initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr, l2Dir, bound, planSha, now: () => w.nowMs() })
+  const run = (l2Dir) => H.step({ base: w.base, plan, now: () => w.nowMs(), transcriptsDir: w.tx, deps: mk(l2Dir) })
+  assert.equal((await run(null)).status, 'sent'); const p1 = notes[0]
+  step(w); w.add({ ...REAL_CH, sessionId: SID, cwd: MC, timestamp: iso(w.nowMs()), uuid: 'ch-l2', origin: { kind: 'channel', server: 'mc-queue' }, message: { role: 'user', content: `<channel source="mc-queue" request="${ID1}">\n${p1.content}\n</channel>` } })
+  w.say(`MAIA-ACK ${ID1}`); step(w); assert.equal((await run(null)).status, 'handed-off'); w.finish(ID1, 'PASS'); step(w, C.LIMITS.QUIET_MS + 1000)
+  const r0 = await run(null); assert.equal(r0.reason, 'awaiting-l2'); assert.equal(notes.length, 1)
+  const c1 = compOf(w, ID1); assert.equal(c1.verdict, 'PASS')
+  const x = { plan_sha: planSha, predecessor_id: ID1, successor_id: ID2 }
+  assert.match((await mk(null).l2Receipt(x)).reason, /no-sustainable-warren-wake-path/)
+  assert.match((await mk(l2).l2Receipt(x)).reason, /^l2-receipt-missing:no-sustainable-warren-wake-path/)
+  const receipt = (o) => { const r = { schema: C.L2R_SCHEMA, project: 'MC', reviewer: 'warren', author: 'claude-mc-desktop', independent: true, verdict: 'PASS', plan_sha: planSha, predecessor_id: ID1, successor_id: ID2, completion_sha: c1.completion_sha, session_id: SID, issued_at: iso(w.nowMs()), valid_until: iso(w.nowMs() + 10 * 60 * 1000), ...(o || {}) }; if (!('receipt_sha' in (o || {}))) r.receipt_sha = C.l2rSha(r); fs.writeFileSync(path.join(l2, ID2 + '.json'), JSON.stringify(r), { mode: 0o600 }) }
+  const bad = [
+    ['l2-not-pass', { verdict: 'FAIL' }], ['l2-not-independent', { author: 'warren' }], ['l2-not-independent', { independent: false }],
+    ['l2-mismatch:completion_sha', { completion_sha: 'f'.repeat(64) }], ['l2-mismatch:successor_id', { successor_id: ID3 }], ['l2-mismatch:session_id', { session_id: OTHER_SID }],
+    ['l2-time', { issued_at: iso(Date.parse(c1.detected_at) - 1000) }], ['l2-receipt-invalid', { receipt_sha: '0'.repeat(64) }],
+  ]
+  for (const [why, o] of bad) { receipt(o); const r = await mk(l2).l2Receipt(x); assert.equal(r.ok, false, why); assert.equal(r.reason, why) }
+  receipt({ valid_until: iso(w.nowMs() + 1000) }); step(w, 2000); assert.equal((await mk(l2).l2Receipt(x)).reason, 'l2-expired')
+  receipt(); assert.equal((await mk(l2).l2Receipt(x)).ok, true)
+  const r2 = await run(l2); assert.equal(r2.status, 'sent'); assert.equal(r2.request_id, ID2); assert.equal(notes.length, 2)
+  assert.equal(anchorOf(w, ID2).prev_completion_sha, c1.completion_sha)
+})
+
+test('OPS 다음 ID 결속: 앞 작업 완료 기록이 없거나 PASS 가 아니거나 다른 세션이면 어댑터가 전송 거부(단계 우회 방어)', async () => {
+  const w = world(); two(w); const s = w.server(); await s.tick(); s.end()
+  const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
+  const planSha = fs.readdirSync(C.vpaths(w.base).plans)[0].slice(0, -5)
+  const pl = JSON.parse(fs.readFileSync(path.join(C.vpaths(w.base).plans, planSha + '.json'), 'utf8'))
+  const notes = []
+  const deps = C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: (p) => notes.push(p), initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr, planSha, now: () => w.nowMs(),
+    bound: { [ID1]: { request_sha: pl.jobs[0].request_sha, approval_sha: pl.jobs[0].approval_sha, seq: 1, prev: null }, [ID2]: { request_sha: pl.jobs[1].request_sha, approval_sha: pl.jobs[1].approval_sha, seq: 2, prev: ID1 } } })
+  // ID2 선점을 직접 만들어도(단계 우회 흉내) 앞 완료 기록이 없으면 전송 0
+  const cl = { request_id: ID2, plan_sha: planSha, route: 'MC_DESKTOP', session_id: SID, nonce: 'abcdefabcdef', at: iso(w.nowMs()) }
+  fs.mkdirSync(path.join(w.base, 'handoff', 'claims'), { recursive: true }); fs.writeFileSync(path.join(w.base, 'handoff', 'claims', ID2 + '.json'), JSON.stringify(cl), { mode: 0o600 })
+  const r = await deps.adapter.deliver({ target: { route: 'MC_DESKTOP', session_id: SID }, request_id: ID2, nonce: cl.nonce, text: 'x' })
+  assert.equal(r.ok, false); assert.equal(r.reason, 'predecessor-completion-missing'); assert.equal(notes.length, 0); assert.equal(anchorOf(w, ID2), undefined)
+  const r2 = await deps.adapter.deliver({ target: { route: 'MC_DESKTOP', session_id: SID }, request_id: ID2, nonce: 'ffffffffffff', text: 'x' })
+  assert.equal(r2.reason, 'claim-binding-mismatch'); assert.equal(notes.length, 0)
+})
+
+test('OPS 정적: 새 코드에도 프로세스 실행·네트워크·워렌 깨우기 송신 없음, 기본 꺼짐 유지', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'channel-delivery.cjs'), 'utf8')
+  for (const bad of ['child_process', "require('http", "require('https", "require('net')", 'fetch(', 'gh api', 'spawn(', 'execFile', 'MAIA-WAKE']) assert.equal(src.includes(bad), false, bad)
+  assert.match(src, /process\.env\[ENABLE_ENV\] === '1'/)
+})
+
+test('OPS 남의 완료 기록: 다른 nonce·세션으로 만든 완료 기록이 미리 있으면 완료로 세지 않고 다음 ID 0', async () => {
+  for (const o of [{ nonce: '000000000000' }, { session_id: OTHER_SID }]) {
+    const w = world(); two(w); const s = w.server(); await s.tick()
+    step(w); w.run(w.sent[0]); step(w); assert.equal((await s.tick()).status, 'handed-off')
+    const a = anchorOf(w, ID1)
+    const fake = { schema: C.COMP_SCHEMA, request_id: ID1, seq: 1, plan_sha: a.plan_sha, session_id: SID, nonce: a.nonce, anchor_sha: C.anchorSha(a), verdict: 'PASS', ready_at: a.at, sent_at: null, received_at: null, start_recorded_at: null, first_output_at: null, first_tool_at: null, done_at: null, detected_at: iso(w.nowMs()), tools: [], ...o }
+    fake.completion_sha = C.compSha(fake)
+    fs.mkdirSync(C.vpaths(w.base).completions, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(w.base).completions, ID1 + '.json'), JSON.stringify(fake), { mode: 0o600 })
+    step(w, C.LIMITS.QUIET_MS + 1000); const r = await s.tick(); assert.equal(r.reason, 'completion-unknown', JSON.stringify(o))
+    assert.equal(w.sent.length, 1); assert.equal(w.claim(ID2), null); s.end()
+  }
+})

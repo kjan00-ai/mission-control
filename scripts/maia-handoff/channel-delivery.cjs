@@ -16,7 +16,14 @@
 //   - 대표님 우선(ownerGate): 등록 상태가 정확히 'idle' 이고 트랜스크립트가 조용(마지막 대화가 도구 호출 없는 assistant, QUIET_MS 경과)일 때만. 그 밖(busy·권한 대기·입력 중·판정 불가) = 발송 0.
 //   - 시작 증거: 검증 가능한 mc-queue 채널 user 레코드 1개(uuid)에 표지 줄 + 그 뒤 첫 모델 텍스트가 ACK/작업 ID. enqueue·blob 사본 무시, 다른 출처의 표지 = 증거 아님, 사이 대표님 입력 = superseded.
 //   - 완료 증거(L2 와 분리): 같은 세션에서 "MAIA-DONE <id> <nonce> PASS|FAIL" 정확한 줄, 그 사이 읽기 전용 도구만. 대표님 개입·다른 도구 = 완료(PASS 아님) → 다음 작업 0.
-// 하지 않는 것: 프로세스 실행·네트워크·Claude 기동(headless 포함)·승인/요청/계획/포인터 생성·권한 중계·답장 도구·전역 설정 변경.
+//   - 발송 앵커(READY, MC-OPS-CAND-0724): 발송 직전(선점 뒤·전송 전) 대상 세션 트랜스크립트의 dev/inode/크기(offset)·offset 앞 꼬리 해시를 visible/anchors/<id>.json 에
+//     배타 기록한 뒤에만 전송한다. 이미 있으면 전송 0(훅·인스턴스 중복). 착수·완료 판정은 그 앵커 offset 뒤의 같은 inode 바이트만 본다 → 즉시 완료·늦은 감시·재시작에도
+//     놓치지 않고, 앵커 이전 기록(재생)은 증거가 아니다. inode 교체·크기 축소·꼬리 해시 불일치(잘린/다시 쓴 로그) = 완료 판정 LOG-* → 정지.
+//   - 완료 기록: visible/completions/<id>.json 배타 기록(한 번만 판정 — 재시작·중복 감시에도 같은 결과). 단계 시각(ready·sent·received·first_output·first_tool·done·detected) 포함.
+//     완료가 COMPLETION_TIMEOUT_MS 안에 없으면 TIMEOUT 기록 → 정지. 다음 ID 는 앞 작업의 PASS 완료 기록(같은 세션·계획·nonce)이 있고, 계획이 require-l2 면
+//     워렌 L2 영수증까지 확인된 뒤에만 같은 가시 채널 경로로 보낸다(다음 앵커에 앞 완료 기록 해시를 결속).
+//   - ★ 워렌 깨우기: 지속 가능한 지원 경로가 없다(WARREN_WAKE.supported=false). 이 모듈은 워렌을 깨우거나 흉내내지 않는다 — 영수증이 없으면 require-l2 계획은 대기(발송 0).
+// 하지 않는 것: 프로세스 실행·네트워크·Claude 기동(headless 포함)·승인/요청/계획/포인터 생성·권한 중계·답장 도구·전역 설정 변경·워렌 깨우기.
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
@@ -33,9 +40,11 @@ const ENABLE_ENV = 'MC_QUEUE_CHANNEL_ENABLE'
 const BASE_ENV = 'MC_QUEUE_BASE' // 기본값 없음: 명시해야만 돈다(운영 기준 폴더로 조용히 붙지 않게)
 const APPROVAL_ENV = 'MC_QUEUE_VISIBLE_APPROVAL_DIR' // 기본값 없음: 없으면 가시 승인 없음 = 발송 0
 const TRUST_KEY_ENV = 'MC_QUEUE_VISIBLE_TRUST_KEY' // 공개 검증키 PEM 경로(기본값 없음)
+const L2_DIR_ENV = 'MC_QUEUE_VISIBLE_L2_DIR' // 워렌 L2 영수증 폴더(기본값 없음 — 없으면 require-l2 계획은 대기)
 const TRUST_FPR_ENV = 'MC_QUEUE_VISIBLE_TRUST_FPR' // 그 키의 SPKI DER sha256(기본값 없음) — 파일이 바뀌면 지문이 어긋나 거부
 const LIMITS = Object.freeze({ QUIET_MS: 10 * 1000, POLL_MS: 5000, MAX_REG_BYTES: 8192, CLOCK_TOL_MS: 5000,
-  MAX_VFILE_BYTES: 2048, MAX_VLIST: 5000, MAX_VEVAL: 500, MAX_KEY_BYTES: 1024, MAX_APPROVAL_TTL_MS: 24 * 60 * 60 * 1000, APPROVAL_FUTURE_TOL_MS: 60 * 1000 })
+  MAX_VFILE_BYTES: 2048, MAX_VLIST: 5000, MAX_VEVAL: 500, MAX_KEY_BYTES: 1024, MAX_APPROVAL_TTL_MS: 24 * 60 * 60 * 1000, APPROVAL_FUTURE_TOL_MS: 60 * 1000,
+  COMPLETION_TIMEOUT_MS: 30 * 60 * 1000, ANCHOR_TAIL_BYTES: 4096, MAX_ANCHORED_BYTES: 16 * 1024 * 1024, L2_WINDOW_MS: 15 * 60 * 1000 })
 const READ_ONLY_TOOLS = Object.freeze(['Read', 'Grep', 'Glob'])
 // ---- 가시 세션 전용 작업 종류(headless 카탈로그와 분리) ----
 // headless live-runner CATALOG 의 kind(예: mc-verify-summary-v1 = 시험 요약)는 이 경로에서 언제나 거부한다: 그 승인을 다른 작업(파일 존재 확인)의 승인으로 쓰지 않는다.
@@ -54,6 +63,10 @@ const VISIBLE_SPECS = Object.freeze({
   }),
 })
 const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f' })
+// 가시 kind 별 L2 정책(이 표에 없는 kind = require-l2). 읽기 전용 존재 확인은 무변경 저위험 → offline.
+const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change' })
+// 워렌 깨우기 지원 경로: 없다(설계 docs/multiagent/designs/2026-12-13-warren-wake-trigger-design.md — 비공개 저장소·워렌 자동화 등록·같은 계정 발화 미실측, 승인 A·B 전).
+const WARREN_WAKE = Object.freeze({ supported: false, reason: 'no-sustainable-warren-wake-path' })
 const fillT = (t, m) => Object.keys(m).reduce((s, k) => s.split('{' + k + '}').join(m[k]), t)
 // 도메인 분리 해시: headless specSha({id,...CATALOG}) 와 같은 값이 나올 수 없다
 const visibleSpecSha = (kind) => (Object.prototype.hasOwnProperty.call(VISIBLE_SPECS, kind) ? crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-visible-spec-digest.v1', id: kind, ...VISIBLE_SPECS[kind] })).digest('hex') : null)
@@ -94,7 +107,7 @@ const vappSha = (a) => fieldsSha('maia.mc-visible-approval-digest.v1', VAPP_FIEL
 const spkiFpr = (key) => crypto.createHash('sha256').update(key.export({ type: 'spki', format: 'der' })).digest('hex')
 const vplanSha = (pl) => dsha('maia.mc-visible-plan-digest.v1', { policy: pl.policy, jobs: pl.jobs.map((j) => VJOB_FIELDS.map((k) => [k, j[k]])) })
 const keysIs = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
-const vpaths = (base) => { const v = path.join(base, 'visible'); return { queue: path.join(v, 'queue'), plans: path.join(v, 'plans'), closed: path.join(v, 'closed') } }
+const vpaths = (base) => { const v = path.join(base, 'visible'); return { queue: path.join(v, 'queue'), plans: path.join(v, 'plans'), closed: path.join(v, 'closed'), anchors: path.join(v, 'anchors'), completions: path.join(v, 'completions') } }
 const realOr = (x) => { try { return fs.realpathSync(x) } catch (e) { return null } }
 const inside = (child, parent) => !!child && !!parent && (child === parent || child.startsWith(parent + path.sep))
 const ts = (x) => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(x) ? Date.parse(x) : NaN)
@@ -176,7 +189,7 @@ function eligible(o, id, target, nowMs) {
 function readPlanRec(file) {
   const r0 = readTrusted(file, 4096); if (r0.missing || r0.err) return null
   const pl = parseObj(r0.raw)
-  if (!keysIs(pl, VPLAN_FIELDS) || pl.schema !== VPLAN_SCHEMA || pl.policy !== H.POLICY_OFFLINE || !Array.isArray(pl.jobs) || pl.jobs.length < 1 || pl.jobs.length > 2) return null
+  if (!keysIs(pl, VPLAN_FIELDS) || pl.schema !== VPLAN_SCHEMA || (pl.policy !== H.POLICY_OFFLINE && pl.policy !== H.POLICY_L2) || !Array.isArray(pl.jobs) || pl.jobs.length < 1 || pl.jobs.length > 2) return null
   if (!pl.jobs.every((j, i) => keysIs(j, VJOB_FIELDS) && j.seq === i + 1 && L.REQ_RE.test(j.request_id) && HEX64.test(j.request_sha) && HEX64.test(j.approval_sha))) return null
   if (pl.plan_sha !== vplanSha(pl) || path.basename(file) !== pl.plan_sha + '.json') return null
   return pl
@@ -202,7 +215,7 @@ function selectFresh(o, target, nowMs) {
   const p = H.hpaths(o.base); let names
   try { names = fs.readdirSync(vpaths(o.base).queue).filter((n) => /\.json$/.test(n)).sort() } catch (e) { return e.code === 'ENOENT' ? { jobs: [], skipped: [], skipped_total: 0 } : { reason: 'visible-queue-unreadable' } }
   if (names.length > LIMITS.MAX_VLIST) return { reason: 'visible-queue-overfull' }
-  const jobs = []; const skipped = []; let evaluated = 0; let skippedTotal = 0
+  const jobs = []; const kinds = []; const skipped = []; let evaluated = 0; let skippedTotal = 0
   for (const n of names) {
     const id = n.slice(0, -5)
     let touched = false
@@ -211,11 +224,13 @@ function selectFresh(o, target, nowMs) {
     if (++evaluated > LIMITS.MAX_VEVAL) return { reason: 'visible-queue-overfull' }
     const e = eligible(o, id, target, nowMs)
     if (e.reason) { skippedTotal++; if (skipped.length < 10) skipped.push({ request_id: L.REQ_RE.test(id) ? id : '(invalid-name)', reason: e.reason }); continue }
-    jobs.push({ seq: jobs.length + 1, request_id: id, request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha })
+    jobs.push({ seq: jobs.length + 1, request_id: id, request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha }); kinds.push(e.req.kind)
     if (jobs.length === 2) break
   }
-  return { jobs, skipped, skipped_total: skippedTotal }
+  return { jobs, policy: planPolicyFor(kinds), skipped, skipped_total: skippedTotal }
 }
+// 계획 정책: 모든 작업 kind 가 offline 으로 고정된 경우만 offline, 그 밖(표에 없음 포함) = require-l2
+const planPolicyFor = (kinds) => (kinds.length && kinds.every((k) => VISIBLE_L2_POLICY[k] === H.POLICY_OFFLINE) ? H.POLICY_OFFLINE : H.POLICY_L2)
 
 // ---- 세션 등록(부모 프로세스 = 대상 세션 확인) ----
 function procStart(procDir, pid) {
@@ -267,10 +282,11 @@ function verifyTargetFresh(entries, t) {
   if (name !== t.route) return 'target-name-mismatch'
   return cwd === MC_CWD ? null : 'target-cwd-not-current'
 }
-function startEvidence(entries, t, id, nonce, sinceMs) {
+// scope: 이름·cwd 확인용 전체 기록(앵커 이전 custom-title 포함). entries: 판정 대상(앵커 뒤 기록). 생략 시 같은 배열.
+function startEvidence(entries, t, id, nonce, sinceMs, scope) {
   const es = entries.filter((e) => e.sessionId === t.session_id)
   const h = findHandoff(es, t.session_id, H.marker(id, nonce), sinceMs); if (h.reason) return h
-  const vs = PX.verifyTargetScoped(es, sinceMs); if (vs) return { reason: vs }
+  const vs = PX.verifyTargetScoped((scope || entries).filter((e) => e.sessionId === t.session_id), sinceMs); if (vs) return { reason: vs }
   for (let j = h.idx + 1; j < es.length; j++) {
     const e = es[j]; if (e.isSidechain) continue
     if (PX.isOwnerPrompt(e)) return { reason: 'superseded-before-start' }
@@ -283,20 +299,93 @@ function startEvidence(entries, t, id, nonce, sinceMs) {
   return { reason: 'start-not-observed' }
 }
 // 완료(L2 와 분리): { done:false } | { done:true, verdict: PASS|FAIL|OWNER-INTERRUPTED|NOT-READ-ONLY }
-function completionOf(entries, sid, id, nonce, sinceMs) {
+// 반환에 단계 시각을 함께 싣는다: received_at(채널 레코드) · first_output_at(첫 모델 텍스트) · first_tool_at(첫 도구 호출) · at(DONE 줄) — 시작(수신)과 실제 첫 출력·도구를 구분
+function completionOf(entries, sid, id, nonce, sinceMs, scope) {
   const es = entries.filter((e) => e.sessionId === sid)
   const h = findHandoff(es, sid, H.marker(id, nonce), sinceMs); if (h.reason) return { done: false, reason: h.reason }
-  const vs = PX.verifyTargetScoped(es, sinceMs); if (vs) return { done: true, verdict: 'TARGET-CHANGED', reason: vs }
+  const tl = { received_at: h.at, handoff_uuid: h.uuid, first_output_at: null, first_tool_at: null }
+  const vs = PX.verifyTargetScoped((scope || entries).filter((e) => e.sessionId === sid), sinceMs); if (vs) return { done: true, verdict: 'TARGET-CHANGED', reason: vs, ...tl }
   const tools = []
   for (let j = h.idx + 1; j < es.length; j++) {
     const e = es[j]; if (e.isSidechain) continue
-    if (PX.isOwnerPrompt(e)) return { done: true, verdict: 'OWNER-INTERRUPTED' }
+    if (PX.isOwnerPrompt(e)) return { done: true, verdict: 'OWNER-INTERRUPTED', at: e.timestamp, tools, ...tl }
     if (e.type !== 'assistant' || !isObj(e.message)) continue
-    for (const u of toolUses(e)) { tools.push(u.name); if (!READ_ONLY_TOOLS.includes(u.name)) return { done: true, verdict: 'NOT-READ-ONLY', tool: String(u.name).slice(0, 40) } }
-    const lines = textOf(e.message.content).split('\n').map((l) => l.trim())
-    for (const v of ['PASS', 'FAIL']) if (lines.includes(doneLine(id, nonce, v))) return { done: true, verdict: v, at: e.timestamp, tools }
+    const tu = toolUses(e); if (tu.length && !tl.first_tool_at) tl.first_tool_at = e.timestamp
+    for (const u of tu) { tools.push(u.name); if (!READ_ONLY_TOOLS.includes(u.name)) return { done: true, verdict: 'NOT-READ-ONLY', tool: String(u.name).slice(0, 40), at: e.timestamp, tools, ...tl } }
+    const txt = textOf(e.message.content); if (txt.trim() && !tl.first_output_at) tl.first_output_at = e.timestamp
+    const lines = txt.split('\n').map((l) => l.trim())
+    for (const v of ['PASS', 'FAIL']) if (lines.includes(doneLine(id, nonce, v))) return { done: true, verdict: v, at: e.timestamp, done_uuid: e.uuid, tools, ...tl }
   }
-  return { done: false, reason: 'not-done-yet' }
+  return { done: false, reason: 'not-done-yet', ...tl }
+}
+
+// ---- 발송 앵커(READY) · 앵커 뒤 기록 읽기 · 완료 기록 ----
+const ANCHOR_SCHEMA = 'maia.mc-visible-anchor.v1'
+const ANCHOR_FIELDS = Object.freeze(['at', 'btime', 'dev', 'ino', 'nonce', 'offset', 'plan_sha', 'prev_completion_sha', 'request_id', 'schema', 'seq', 'session_id', 'tail_sha', 'tx'])
+const COMP_SCHEMA = 'maia.mc-visible-completion.v1'
+const COMP_FIELDS = Object.freeze(['anchor_sha', 'completion_sha', 'detected_at', 'done_at', 'first_output_at', 'first_tool_at', 'nonce', 'plan_sha', 'ready_at', 'received_at', 'request_id', 'schema', 'sent_at', 'seq', 'session_id', 'start_recorded_at', 'tools', 'verdict'])
+const anchorSha = (a) => fieldsSha('maia.mc-visible-anchor-digest.v1', ANCHOR_FIELDS, null, a)
+const compSha = (c) => fieldsSha('maia.mc-visible-completion-digest.v1', COMP_FIELDS, 'completion_sha', c)
+const tailShaOf = (fd, offset) => { const n = Math.min(offset, LIMITS.ANCHOR_TAIL_BYTES); const b = Buffer.alloc(n); if (n) fs.readSync(fd, b, 0, n, offset - n); return crypto.createHash('sha256').update(b).digest('hex') }
+// 트랜스크립트 현재 상태(같은 uid·정규 파일·심링크 아님): { dev, ino, size, tail_sha } | { err }
+function txState(file) {
+  let fd = null
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); const st = fs.fstatSync(fd); const bt = fs.fstatSync(fd, { bigint: true }).birthtimeNs
+    if (!st.isFile() || st.uid !== uid()) return { err: 'tx-untrusted' }
+    // inode 번호는 지운 뒤 새로 만들면 재사용될 수 있다(실측) → 생성 시각(ns)까지 묶는다
+    return { dev: String(st.dev), ino: String(st.ino), btime: String(bt), size: st.size, tail_sha: tailShaOf(fd, st.size) }
+  } catch (e) { return { err: e.code === 'ENOENT' ? 'tx-missing' : 'tx-unreadable' } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+}
+function readAnchor(base, id) {
+  const r0 = readTrusted(path.join(vpaths(base).anchors, id + '.json'), 4096); if (r0.missing) return { missing: true }; if (r0.err) return { err: 'anchor-untrusted' }
+  const a = parseObj(r0.raw)
+  if (!keysIs(a, ANCHOR_FIELDS) || a.schema !== ANCHOR_SCHEMA || a.request_id !== id || !Number.isSafeInteger(a.offset) || a.offset < 0 || !HEX64.test(a.tail_sha)) return { err: 'anchor-invalid' }
+  return { anchor: a }
+}
+// 앵커 뒤 기록: 같은 dev/inode · 크기 ≥ offset · offset 앞 꼬리 해시 동일일 때만. 완성된 줄만(앵커 시점에 쓰는 중이던 첫 조각·아직 안 끝난 끝 줄 제외).
+function readAnchored(a) {
+  let fd = null
+  try {
+    fd = fs.openSync(a.tx, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); const st = fs.fstatSync(fd)
+    if (!st.isFile() || st.uid !== uid()) return { err: 'log-untrusted' }
+    if (String(st.dev) !== a.dev || String(st.ino) !== a.ino || String(fs.fstatSync(fd, { bigint: true }).birthtimeNs) !== a.btime) return { err: 'log-rotated' }
+    if (st.size < a.offset) return { err: 'log-truncated' }
+    if (tailShaOf(fd, a.offset) !== a.tail_sha) return { err: 'log-rewritten' }
+    const n = st.size - a.offset; if (n > LIMITS.MAX_ANCHORED_BYTES) return { err: 'log-too-large' }
+    const b = Buffer.alloc(n); if (n) fs.readSync(fd, b, 0, n, a.offset)
+    let txt = b.toString('utf8')
+    if (a.offset > 0) { const pb = Buffer.alloc(1); fs.readSync(fd, pb, 0, 1, a.offset - 1); if (pb[0] !== 0x0a) { const i = txt.indexOf('\n'); txt = i < 0 ? '' : txt.slice(i + 1) } }
+    const lines = txt.split('\n'); lines.pop() // 마지막 조각은 줄바꿈 전(쓰는 중) → 제외
+    const out = []; for (const l of lines) { if (!l) continue; try { const j = JSON.parse(l); if (isObj(j)) out.push(j) } catch (e) {} }
+    return { entries: out }
+  } catch (e) { return { err: e.code === 'ENOENT' ? 'log-missing' : 'log-unreadable' } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+}
+function readCompletion(base, id) {
+  const r0 = readTrusted(path.join(vpaths(base).completions, id + '.json'), 4096); if (r0.missing) return { missing: true }; if (r0.err) return { err: 'completion-untrusted' }
+  const c = parseObj(r0.raw)
+  if (!keysIs(c, COMP_FIELDS) || c.schema !== COMP_SCHEMA || c.request_id !== id || c.completion_sha !== compSha(c)) return { err: 'completion-invalid' }
+  return { rec: c }
+}
+const recAt = (f) => { const r = readTrusted(f, 4096); const j = r.raw ? parseObj(r.raw) : null; return j && typeof j.at === 'string' ? j.at : null }
+// 워렌 L2 영수증(require-l2 계획 전용). 깨우지 않는다 — 워렌이 둔 영수증을 읽기만 한다.
+const L2R_SCHEMA = 'maia.mc-visible-l2-receipt.v1'
+const L2R_FIELDS = Object.freeze(['author', 'completion_sha', 'independent', 'issued_at', 'plan_sha', 'predecessor_id', 'project', 'receipt_sha', 'reviewer', 'schema', 'session_id', 'successor_id', 'valid_until', 'verdict'])
+const l2rSha = (r) => fieldsSha('maia.mc-visible-l2-receipt-digest.v1', L2R_FIELDS, 'receipt_sha', r)
+function checkL2Receipt(dir, base, x, nowMs) {
+  if (!dir) return { ok: false, reason: 'l2-receipt-dir-missing:' + WARREN_WAKE.reason }
+  const de = approvalDirErr(dir, base); if (de) return { ok: false, reason: 'l2-' + de }
+  const r0 = readTrusted(path.join(dir, x.successor_id + '.json'), LIMITS.MAX_VFILE_BYTES)
+  if (r0.missing) return { ok: false, reason: 'l2-receipt-missing:' + WARREN_WAKE.reason }
+  const r = r0.err ? null : parseObj(r0.raw)
+  if (!keysIs(r, L2R_FIELDS) || r.schema !== L2R_SCHEMA || r.receipt_sha !== l2rSha(r)) return { ok: false, reason: 'l2-receipt-invalid' }
+  if (r.verdict !== 'PASS') return { ok: false, reason: 'l2-not-pass' }
+  if (r.reviewer !== 'warren' || r.independent !== true || typeof r.author !== 'string' || !r.author || r.author === r.reviewer) return { ok: false, reason: 'l2-not-independent' }
+  for (const [k, v] of [['project', 'MC'], ['plan_sha', x.plan_sha], ['predecessor_id', x.predecessor_id], ['successor_id', x.successor_id], ['completion_sha', x.completion_sha], ['session_id', x.session_id]]) if (r[k] !== v) return { ok: false, reason: 'l2-mismatch:' + k }
+  const ia = ts(r.issued_at); const va = ts(r.valid_until)
+  if (!Number.isFinite(ia) || !Number.isFinite(va) || va <= ia || va - ia > LIMITS.L2_WINDOW_MS || ia < ts(x.detected_at) || ia > nowMs + LIMITS.APPROVAL_FUTURE_TOL_MS) return { ok: false, reason: 'l2-time' }
+  if (nowMs >= va) return { ok: false, reason: 'l2-expired' }
+  return { ok: true }
 }
 
 // ---- step 에 주입하는 포트 ----
@@ -325,17 +414,42 @@ function makeDeps(ctx) {
     const k = kindOf(request_id, target); if (!k.kind) return no('task-' + k.reason)
     return { ok: true, verified: true, route: target.route, session_id: target.session_id }
   }
+  const hp = H.hpaths(ctx.base); const vp = vpaths(ctx.base)
+  const txFile = (sid) => path.join(ctx.txDir, sid + '.jsonl')
+  // 앞 작업의 PASS 완료 기록(같은 세션·계획) → 그 해시. 첫 작업은 'none'.
+  const prevCompletion = (b, target) => {
+    if (!b.prev) return { sha: 'none' }
+    const c = readCompletion(ctx.base, b.prev); if (!c.rec) return { reason: 'predecessor-completion-' + (c.err || 'missing') }
+    if (c.rec.verdict !== 'PASS' || c.rec.session_id !== target.session_id || c.rec.plan_sha !== ctx.planSha) return { reason: 'predecessor-not-pass' }
+    return { sha: c.rec.completion_sha, rec: c.rec }
+  }
   const adapter = Object.freeze({
     kind: 'visible-session',
     probe,
     deliver: async ({ target, request_id, nonce, text }) => {
       const pr = await probe({ target, request_id }); if (!pr.ok) return pr // 발송 직전 재확인
       const { kind } = kindOf(request_id, target); if (!kind) return { ok: false, reason: 'task-changed-before-deliver' }
+      const b = ctx.bound[request_id]
+      // 선점 기록과 결속(이번 nonce·세션·계획)
+      const cr = readTrusted(path.join(hp.hclaims, request_id + '.json'), 4096); const cl = cr.raw ? parseObj(cr.raw) : null
+      if (!cl || cl.nonce !== nonce || cl.session_id !== target.session_id || cl.plan_sha !== ctx.planSha) return { ok: false, reason: 'claim-binding-mismatch' }
+      const pv = prevCompletion(b, target); if (pv.reason) return { ok: false, reason: pv.reason }
+      // READY: 전송 전 로그 위치를 배타 기록. 이미 있으면(훅·인스턴스 중복) 전송 0.
+      const st = txState(txFile(target.session_id)); if (st.err) return { ok: false, reason: 'anchor-' + st.err }
+      const an = { schema: ANCHOR_SCHEMA, request_id, seq: b.seq, plan_sha: ctx.planSha, session_id: target.session_id, nonce, tx: txFile(target.session_id), dev: st.dev, ino: st.ino, btime: st.btime, offset: st.size, tail_sha: st.tail_sha, prev_completion_sha: pv.sha, at: new Date(ctx.now()).toISOString() }
+      const w = L.createDurable(path.join(vp.anchors, request_id + '.json'), an)
+      if (!w.ok || !w.created) return { ok: false, reason: w.ok ? 'anchor-exists' : 'anchor-unwritable' }
       ctx.notify({ content: text + '\n' + VISIBLE_TASKS[kind](request_id, nonce), meta: { request: request_id } })
       return { ok: true }
     },
     verifyTarget: verifyTargetFresh,
-    startEvidence,
+    // 착수 증거: 앵커 뒤 기록에서만(재생 차단). 이름·cwd 확인은 전체 기록 범위.
+    startEvidence: (entries, t, id, nonce, sinceMs) => {
+      const a = readAnchor(ctx.base, id); if (!a.anchor) return { reason: a.err || 'anchor-missing' }
+      if (a.anchor.nonce !== nonce || a.anchor.session_id !== t.session_id) return { reason: 'anchor-binding-mismatch' }
+      const r = readAnchored(a.anchor); if (r.err) return { reason: r.err }
+      return startEvidence(r.entries, t, id, nonce, sinceMs, entries)
+    },
   })
   const ownerGate = async ({ target }) => {
     const b = readRegistry(ctx.sessionsDir, ctx.procDir, ctx.ppid); if (b.err) return { ok: false, reason: b.err }
@@ -344,11 +458,34 @@ function makeDeps(ctx) {
     const es = txOf(target.session_id); if (!es) return { ok: false, reason: 'transcript-unreadable' }
     return PX.quiet(es.filter((e) => e.sessionId === target.session_id), ctx.now()) ? { ok: true } : { ok: false, reason: 'session-not-quiet' }
   }
+  // 완료: 한 번 판정하면 배타 기록(재시작·중복 감시에도 같은 결과). 앵커 뒤 같은 inode 바이트만 본다.
   const completion = async ({ request_id, claim }) => {
-    const es = txOf(claim.session_id); if (!es) return null
-    return completionOf(es, claim.session_id, request_id, claim.nonce, Date.parse(claim.at))
+    const prev = readCompletion(ctx.base, request_id)
+    if (prev.rec) return prev.rec.nonce === claim.nonce && prev.rec.session_id === claim.session_id ? { done: true, verdict: prev.rec.verdict } : null
+    if (prev.err) return null
+    const a = readAnchor(ctx.base, request_id); if (!a.anchor) return null
+    const an = a.anchor
+    if (an.nonce !== claim.nonce || an.session_id !== claim.session_id || an.plan_sha !== ctx.planSha) return null
+    const scope = txOf(claim.session_id); if (!scope) return null
+    const nowMs = ctx.now()
+    const r = readAnchored(an)
+    let cp = r.err ? { done: true, verdict: 'LOG-' + r.err.replace(/^log-/, '').toUpperCase() } : completionOf(r.entries, claim.session_id, request_id, claim.nonce, Date.parse(an.at), scope)
+    if (!cp.done) { if (nowMs - Date.parse(an.at) < LIMITS.COMPLETION_TIMEOUT_MS) return { done: false }; cp = { ...cp, done: true, verdict: 'TIMEOUT' } }
+    const rec = { schema: COMP_SCHEMA, request_id, seq: an.seq, plan_sha: an.plan_sha, session_id: an.session_id, nonce: an.nonce, anchor_sha: anchorSha(an), verdict: cp.verdict,
+      ready_at: an.at, sent_at: recAt(path.join(hp.hsent, request_id + '.json')), received_at: cp.received_at || null, start_recorded_at: recAt(path.join(hp.hstarts, request_id + '.json')),
+      first_output_at: cp.first_output_at || null, first_tool_at: cp.first_tool_at || null, done_at: cp.at || null, detected_at: new Date(nowMs).toISOString(), tools: (cp.tools || []).map((x) => String(x).slice(0, 40)).slice(0, 50) }
+    rec.completion_sha = compSha(rec)
+    const w = L.createDurable(path.join(vp.completions, request_id + '.json'), rec); if (!w.ok) return null
+    if (!w.created) { const again = readCompletion(ctx.base, request_id); return again.rec && again.rec.nonce === claim.nonce ? { done: true, verdict: again.rec.verdict } : null }
+    return { done: true, verdict: rec.verdict }
   }
-  return { adapter, ownerGate, completion }
+  // require-l2: 앞 작업 PASS 완료 기록에 결속된 워렌 영수증이 있을 때만(깨우지 않는다)
+  const l2Receipt = async ({ plan_sha, predecessor_id, successor_id }) => {
+    if (plan_sha !== ctx.planSha) return { ok: false, reason: 'l2-plan-mismatch' }
+    const c = readCompletion(ctx.base, predecessor_id); if (!c.rec || c.rec.verdict !== 'PASS') return { ok: false, reason: 'l2-predecessor-not-pass' }
+    return checkL2Receipt(ctx.l2Dir, ctx.base, { plan_sha, predecessor_id, successor_id, completion_sha: c.rec.completion_sha, session_id: c.rec.session_id, detected_at: c.rec.detected_at }, ctx.now())
+  }
+  return { adapter, ownerGate, completion, l2Receipt }
 }
 
 // ---- 한 바퀴(서버 진입점이 부른다): 진행 중 계획이 있으면 그것을, 없으면 새로 고른 계획을 step 에 넘긴다 ----
@@ -367,15 +504,15 @@ async function visibleTick(o) {
     const sel = selectFresh(o, tg.target, nowFn()); if (sel.reason) return { status: 'held', reason: sel.reason }
     skipped = sel.skipped
     if (!sel.jobs.length) return { status: 'idle', reason: 'no-approved-visible-request', skipped, skipped_total: sel.skipped_total }
-    const rec = { schema: VPLAN_SCHEMA, policy: H.POLICY_OFFLINE, jobs: sel.jobs, at: new Date(nowFn()).toISOString() }
+    const rec = { schema: VPLAN_SCHEMA, policy: sel.policy, jobs: sel.jobs, at: new Date(nowFn()).toISOString() }
     rec.plan_sha = vplanSha(rec)
     const w = L.createDurable(path.join(vpaths(o.base).plans, rec.plan_sha + '.json'), rec)
     if (!w.ok) return { status: 'held', reason: 'visible-plan-unwritable' }
     const again = activePlan(o.base); if (again.reason || !again.plan || again.plan.plan_sha !== rec.plan_sha) return { status: 'held', reason: again.reason || 'visible-plan-race' }
     plan = again.plan
   }
-  const bound = Object.fromEntries(plan.jobs.map((j) => [j.request_id, { request_sha: j.request_sha, approval_sha: j.approval_sha }]))
-  const deps = makeDeps({ ...o.ctx, base: o.base, approvalDir: o.approvalDir, trust: o.trust, bound, txDir: o.txDir, now: nowFn })
+  const bound = Object.fromEntries(plan.jobs.map((j, i) => [j.request_id, { request_sha: j.request_sha, approval_sha: j.approval_sha, seq: j.seq, prev: i ? plan.jobs[i - 1].request_id : null }]))
+  const deps = makeDeps({ ...o.ctx, base: o.base, approvalDir: o.approvalDir, trust: o.trust, l2Dir: o.l2Dir || null, bound, planSha: plan.plan_sha, txDir: o.txDir, now: nowFn })
   let r; try { r = await H.step({ base: o.base, plan: { plan_sha: plan.plan_sha, policy: plan.policy, jobs: plan.jobs.map((j) => ({ seq: j.seq, request_id: j.request_id })) }, now: nowFn, transcriptsDir: o.txDir, deps }) } catch (e) { r = { status: 'held', reason: 'step-error' } }
   if (r.status === 'completed' || r.status === 'stopped') {
     const c = L.createDurable(path.join(vpaths(o.base).closed, plan.plan_sha + '.json'), { plan_sha: plan.plan_sha, status: r.status, reason: String(r.reason || '').slice(0, 64), at: new Date(nowFn()).toISOString() })
@@ -400,7 +537,7 @@ function serve(o) {
     if (o.enabled !== true || !initialized) return { status: 'disabled', reason: o.enabled !== true ? 'not-enabled' : 'not-initialized' }
     if (busy) return { status: 'held', reason: 'tick-busy' }
     busy = true
-    let r; try { r = await (o.fire || visibleTick)({ base: o.base, approvalDir: o.approvalDir, trust: tr.trust || null, trustErr: tr.err, now: o.now, txDir: o.txDir, ctx }) } catch (e) { r = { status: 'error', reason: String(e && e.message).slice(0, 80) } }
+    let r; try { r = await (o.fire || visibleTick)({ base: o.base, approvalDir: o.approvalDir, l2Dir: o.l2Dir || null, trust: tr.trust || null, trustErr: tr.err, now: o.now, txDir: o.txDir, ctx }) } catch (e) { r = { status: 'error', reason: String(e && e.message).slice(0, 80) } }
     busy = false
     const k = r.status + ':' + (r.reason || ''); if (k !== last) { last = k; log({ ev: 'tick', status: r.status, reason: r.reason, request_id: r.request_id, stage: r.stage }) }
     return r
@@ -425,12 +562,12 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
   const approvalDir = enabled && typeof process.env[APPROVAL_ENV] === 'string' && path.isAbsolute(process.env[APPROVAL_ENV]) ? process.env[APPROVAL_ENV] : null
   const env = (k) => (enabled && typeof process.env[k] === 'string' ? process.env[k] : null)
-  serve({ enabled, base, approvalDir, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
+  serve({ enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
     logFile: enabled ? path.join(base, 'mc-queue-channel.log') : null })
 }
