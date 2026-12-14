@@ -124,7 +124,7 @@ function realCtx() {
   const w = (n, o) => fs.writeFileSync(path.join(root, n), typeof o === 'string' ? o : JSON.stringify(o), { mode: 0o600 })
   w('ARM', { schema: P.ARM_SCHEMA, run_id: run, armed_at: '2026-12-14T19:44:50.000Z' })
   w('fixtures/proof-1.txt', `RUN=${run}\nTOKEN=b8b2058584be4865\n`); w('fixtures/proof-2.txt', `RUN=${run}\nTOKEN=0123456789abcdef\n`)
-  w('sent-1.json', { run_id: run, n: 1, nonce: '643d81680a15', at: '2026-12-14T19:45:08.200Z' })
+  w('sent-1.json', { run_id: run, n: 1, nonce: '643d81680a15', at: '2026-12-14T19:45:08.200Z', session_id: sid }) // 새 어댑터는 sent-1 에 지정 세션을 고정한다
   const tx = path.join(txDir, sid + '.jsonl'); fs.copyFileSync(path.join(__dirname, 'fixtures', 'real-proof1-20261215.jsonl'), tx)
   const sent = []; let now = Date.parse('2026-12-14T19:46:30.000Z')
   return { root, tx, sid, sent, step: () => P.step({ root, txDir, now: () => now, log: () => {}, notify: (p) => sent.push(p) }) }
@@ -168,4 +168,69 @@ test('enqueue·blob 사본만 있고 채널 user 레코드가 없으면 증거 �
   const owner = { ...JSON.parse(all[iDone]), type: 'user', uuid: 'bbbbbbbb-0000-4000-8000-000000000000', message: { role: 'user', content: '대표님 입력' } }
   fs.writeFileSync(x.tx, [...all.slice(0, iDone), JSON.stringify(owner), ...all.slice(iDone)].join('\n') + '\n')
   assert.equal(x.step().reason, '1:superseded-by-owner')
+})
+
+// ---- MC-CHANNELS-CWD-FIX: 지정 세션 범위(과거 cwd 제외) 실측 재현 ----
+const H = require('../maia-handoff/visible-handoff.cjs')
+const REAL_SID = 'f838a308-836d-4cb6-97eb-7b9018fb27d2'
+function cwdCtx(mutate) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mcproof-cwd-'))
+  const root = path.join(d, 'run'); const txDir = path.join(d, 'tx'); fs.mkdirSync(txDir); fs.mkdirSync(path.join(root, 'fixtures'), { recursive: true, mode: 0o700 }); fs.chmodSync(root, 0o700)
+  const run = 'e60281aca7af'
+  const w = (n, o) => fs.writeFileSync(path.join(root, n), typeof o === 'string' ? o : JSON.stringify(o), { mode: 0o600 })
+  w('ARM', { schema: P.ARM_SCHEMA, run_id: run, armed_at: '2026-12-14T19:57:08.882Z' })
+  w('fixtures/proof-1.txt', `RUN=${run}\nTOKEN=1f86454de8b8a1df\n`); w('fixtures/proof-2.txt', `RUN=${run}\nTOKEN=0123456789abcdef\n`)
+  w('sent-1.json', { run_id: run, n: 1, nonce: '819602036ebf', at: '2026-12-14T19:57:09.964Z', session_id: REAL_SID })
+  let lines = fs.readFileSync(path.join(__dirname, 'fixtures', 'real-proof1-cwd-20261215.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  if (mutate) lines = mutate(lines)
+  const tx = path.join(txDir, REAL_SID + '.jsonl'); fs.writeFileSync(tx, lines.map((x) => JSON.stringify(x)).join('\n') + '\n')
+  const sent = []; const now = Date.parse('2026-12-14T19:58:30.000Z')
+  return { root, lines, sent, step: () => P.step({ root, txDir, now: () => now, log: () => {}, notify: (p) => sent.push(p) }) }
+}
+const OTHER_CWD = '/home/bestconsulting/mc-channels-proof-20261215/scripts/mc-channel-proof'
+
+test('실측 재현(cwd): 장전 전 과거 격리 cwd 기록이 있어도 장전 이후 채널·Read·DONE 이 mission-control 이면 1 완료 → 2 를 1회 발송', () => {
+  const c = cwdCtx()
+  assert.ok(c.lines.some((e) => e.type === 'user' && e.cwd === OTHER_CWD), '실측: 과거 cwd 기록 포함')
+  assert.equal(H.verifyTarget(c.lines, { route: 'MC_DESKTOP', session_id: REAL_SID }), 'target-cwd-mismatch', '공용 검사로는 막힘(이번 HELD 재현)')
+  assert.equal(P.verifyTargetScoped(c.lines, Date.parse('2026-12-14T19:57:08.882Z')), null)
+  const r = c.step(); assert.equal(r.state, 'done', JSON.stringify(r))
+  assert.equal(c.step().state, 'sent'); assert.equal(c.sent.length, 1); assert.equal(c.sent[0].meta.task, 'MC_CHANNEL_PROOF_2')
+})
+
+test('이번 건의 다른 cwd 는 계속 차단: 장전 이후 대화 레코드 하나라도 다른 cwd → target-cwd-mismatch, 2 미발송', () => {
+  const at = (lines, pred) => lines.findIndex(pred)
+  const variants = [
+    (L) => { const i = at(L, (e) => e.type === 'assistant' && e.cwd === P.MC_CWD); L[i] = { ...L[i], cwd: OTHER_CWD }; return L }, // 현재 작업 레코드
+    (L) => { const i = at(L, (e) => P.isChannelRecord(e)); L[i] = { ...L[i], cwd: OTHER_CWD }; return L }, // 채널 레코드 자체
+    (L) => { const i = at(L, (e) => P.isChannelRecord(e)); const p = L.find((e) => e.type === 'assistant' && e.cwd === OTHER_CWD); L.splice(i + 1, 0, { ...p, uuid: 'cccccccc-0000-4000-8000-000000000000', timestamp: '2026-12-14T19:57:20.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '...' }] } }); return L },
+  ]
+  for (const v of variants) { const c = cwdCtx(v); const r = c.step(); assert.equal(r.reason, '1:target-cwd-mismatch'); assert.equal(r.verdict, 'HELD'); assert.equal(c.sent.length, 0) }
+  const n = cwdCtx((L) => { for (const e of L) if (e.type === 'custom-title' || e.type === 'agent-name') { e.customTitle = e.customTitle && 'OTHER'; e.agentName = e.agentName && 'OTHER' } return L })
+  assert.equal(n.step().reason, '1:target-name-mismatch')
+})
+
+test('첫 주입 전 지정 세션: 없음=대기, 둘=HELD, 이름이 바뀐 세션·오래된 세션 제외, 마지막 cwd 다르면 대기 — 모두 발송 0, 하나면 sent-1 에 세션 고정', () => {
+  const mk = (sessions) => {
+    const c = ctx(); fs.rmSync(path.join(c.txDir, SID + '.jsonl'))
+    for (const s of sessions) fs.writeFileSync(path.join(c.txDir, s.sid + '.jsonl'), s.recs.map((x) => JSON.stringify({ sessionId: s.sid, ...x })).join('\n') + '\n')
+    return c
+  }
+  const iso = (ms) => new Date(ms).toISOString(); const nowish = Date.now() - 4 * 60 * 1000
+  const live = (sid, name, cwd, ts) => ({ sid, recs: [{ type: 'custom-title', customTitle: name }, { type: 'user', cwd: cwd || P.MC_CWD, timestamp: iso(ts || nowish), message: { content: 'x' } }] })
+  const S2 = '22222222-2222-4333-8444-555555555555'
+  const none = mk([]); assert.equal(none.step().reason, '1:target-none')
+  const two = mk([live(SID, 'MC_DESKTOP'), live(S2, 'MC_DESKTOP')]); const r2 = two.step(); assert.equal(r2.verdict, 'HELD'); assert.equal(r2.reason, '1:target-ambiguous')
+  const renamed = mk([{ sid: SID, recs: [...live(SID, 'MC_DESKTOP').recs, { type: 'custom-title', customTitle: 'OTHER' }] }]); assert.equal(renamed.step().reason, '1:target-none')
+  const stale = mk([live(SID, 'MC_DESKTOP', null, nowish - 2 * P.LIMITS.TARGET_RECENT_MS)]); assert.equal(stale.step().reason, '1:target-none')
+  const elsewhere = mk([live(SID, 'MC_DESKTOP', OTHER_CWD)]); assert.equal(elsewhere.step().reason, '1:target-cwd-not-current')
+  for (const c of [none, two, renamed, stale, elsewhere]) { assert.equal(c.sent.length, 0); assert.ok(!fs.existsSync(path.join(c.root, 'sent-1.json'))) }
+  const one = mk([live(SID, 'MC_DESKTOP'), live(S2, 'OTHER')]); assert.equal(one.step().state, 'sent')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(one.root, 'sent-1.json'), 'utf8')).session_id, SID)
+})
+
+test('지정 세션 고정: 고정된 세션이 아닌 다른 MC_DESKTOP 세션에 주입·완료되면 session-changed HELD', () => {
+  const c = ctx(); c.step(); const o = '99999999-2222-4333-8444-555555555555'
+  c.add({ type: 'custom-title', customTitle: 'MC_DESKTOP' }, o); c.inject(1, o); c.read(); c.say(P.doneLine(1, c.token(1)), o)
+  const r = c.step(); assert.equal(r.verdict, 'HELD'); assert.equal(r.reason, '1:session-changed'); assert.equal(c.sent.length, 1)
 })

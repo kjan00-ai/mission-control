@@ -20,7 +20,7 @@ const DEFAULT_ROOT = path.join(__dirname, '..', '..', 'run')
 const ARM_SCHEMA = 'mc.channel-proof.arm.v1'
 const RUN_RE = /^[0-9a-f]{12}$/
 const TOKEN_RE = /^[0-9a-f]{16}$/
-const LIMITS = Object.freeze({ ARM_MAX_AGE_MS: 30 * 60 * 1000, TASK_WINDOW_MS: 15 * 60 * 1000, QUIET_MS: 10 * 1000, CLOCK_TOL_MS: 5 * 1000, POLL_MS: 2000, MAX_SMALL: 4096 })
+const LIMITS = Object.freeze({ ARM_MAX_AGE_MS: 30 * 60 * 1000, TASK_WINDOW_MS: 15 * 60 * 1000, QUIET_MS: 10 * 1000, TARGET_RECENT_MS: 30 * 60 * 1000, CLOCK_TOL_MS: 5 * 1000, POLL_MS: 2000, MAX_SMALL: 4096 })
 const READ_ONLY_TOOLS = Object.freeze(['Read', 'Grep', 'Glob'])
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'] // 2026-07-28 은 채널 미등록(공식 문서) → 쓰지 않는다
 const taskId = (n) => `MC-CHANNEL-PROOF-${n}`
@@ -78,6 +78,39 @@ function isOwnerPrompt(e) {
   if (e.type !== 'user' || e.isMeta || e.isSidechain || !isObj(e.message)) return false
   if (isObj(e.origin) && e.origin.kind === 'channel') return false
   return textOf(e.message.content).trim() !== ''
+}
+// ---- 지정 세션(proof 전용 — 공용 visible-handoff.verifyTarget 은 바꾸지 않는다) ----
+const lastName = (entries) => { let name = null; for (const e of entries) { if (e.type === 'custom-title' && typeof e.customTitle === 'string') name = e.customTitle; else if (e.type === 'agent-name' && typeof e.agentName === 'string') name = e.agentName } return name }
+// 첫 주입 전: 최근 이름이 MC_DESKTOP 이고 TARGET_RECENT_MS 안에 기록이 있는 세션이 정확히 하나, 그 세션의 마지막 cwd 가 mission-control
+function pickTarget(txDir, nowMs) {
+  let names; try { names = fs.readdirSync(txDir).filter((n) => n.endsWith('.jsonl')) } catch (e) { return { reason: 'tx-dir-unreadable' } }
+  const cands = []
+  for (const n of names) {
+    const f = path.join(txDir, n); const sid = n.slice(0, -6)
+    try { if (fs.statSync(f).mtimeMs < nowMs - LIMITS.TARGET_RECENT_MS) continue } catch (e) { continue }
+    const r = H.readTranscript(f); if (r.err) continue
+    const es = r.entries.filter((e) => e.sessionId === sid)
+    if (lastName(es) !== ROUTE) continue
+    let lastTs = -Infinity; let cwd = null
+    for (const e of es) { const t = Date.parse(e.timestamp); if (Number.isFinite(t) && t > lastTs) lastTs = t; if (typeof e.cwd === 'string') cwd = e.cwd }
+    if (nowMs - lastTs > LIMITS.TARGET_RECENT_MS) continue
+    cands.push({ sid, cwd })
+  }
+  if (cands.length === 0) return { reason: 'target-none' }
+  if (cands.length > 1) return { reason: 'target-ambiguous' }
+  if (cands[0].cwd !== MC_CWD) return { reason: 'target-cwd-not-current' }
+  return { sid: cands[0].sid }
+}
+// 주입 뒤 확인: 최근 이름 MC_DESKTOP, 장전(fromMs) 이후의 대화 레코드(채널 레코드·현재 작업)는 모두 mission-control. 장전 이전의 과거 cwd 기록만 제외한다.
+function verifyTargetScoped(entries, fromMs) {
+  if (lastName(entries) !== ROUTE) return 'target-name-mismatch'
+  let seen = 0
+  for (const e of entries) {
+    if (e.type !== 'user' && e.type !== 'assistant') continue
+    const t = Date.parse(e.timestamp); if (!Number.isFinite(t) || t < fromMs - LIMITS.CLOCK_TOL_MS) continue
+    seen++; if (e.cwd !== MC_CWD) return 'target-cwd-mismatch'
+  }
+  return seen ? null : 'target-cwd-unobserved'
 }
 function loadSession(txDir, sid) {
   const r = H.readTranscript(path.join(txDir, sid + '.jsonl'))
@@ -151,17 +184,17 @@ function step(d) {
     d.notify({ content: taskText(d.root, n, nonce), meta: { task: `MC_CHANNEL_PROOF_${n}`, run: runId } })
     d.log({ ev: 'sent', n, nonce }); return { state: 'sent', n }
   }
-  const check = (n, s, knownSid) => {
+  const check = (n, s, knownSid, target) => {
     if (s === 'bad') return finish('HELD', `sent-${n}-record-invalid`)
+    if (typeof target !== 'string') return finish('HELD', `${n}:no-pinned-target`)
     const sentMs = Date.parse(s.at)
     const token = readToken(d.root, n, runId); if (!token) return finish('HELD', `fixture-${n}-invalid`)
     const inj = findInjection(d.txDir, markerOf(n, s.nonce), sentMs, knownSid)
     const late = nowMs - sentMs > LIMITS.TASK_WINDOW_MS
     if (inj.reason) return inj.reason === 'not-injected-yet' && !late ? { state: 'waiting', reason: `${n}:${inj.reason}` } : finish('HELD', `${n}:${late ? 'timeout-' : ''}${inj.reason}`)
-    const tgt = { route: ROUTE, session_id: inj.sid }
     const ls = loadSession(d.txDir, inj.sid); if (ls.reason) return finish('HELD', `${n}:${ls.reason}`)
-    const vt = H.verifyTarget(ls.entries, tgt); if (vt) return finish('HELD', `${n}:${vt}`)
-    if (knownSid && inj.sid !== knownSid) return finish('HELD', `${n}:session-changed`)
+    const vt = verifyTargetScoped(ls.entries, ar.armedMs); if (vt) return finish('HELD', `${n}:${vt}`)
+    if (inj.sid !== target) return finish('HELD', `${n}:session-changed`)
     const ev = doneEvidence(ls.entries, inj, n, token)
     if (ev.fail) return finish(ev.fail === 'superseded-by-owner' ? 'HELD' : 'FAIL', `${n}:${ev.fail}`, { session_id: inj.sid })
     if (!ev.done) return late ? finish('HELD', `${n}:timeout-${ev.pending}`, { session_id: inj.sid }) : { state: 'waiting', reason: `${n}:${ev.pending}` }
@@ -169,10 +202,15 @@ function step(d) {
     d.log({ ev: 'done', n, session_id: inj.sid }); return { state: 'done', n, session_id: inj.sid }
   }
   const s1 = sent(1)
-  if (!s1) { if (nowMs - ar.armedMs > LIMITS.ARM_MAX_AGE_MS) return { state: 'idle', reason: 'arm-stale' }; return send(1) }
+  if (!s1) {
+    if (nowMs - ar.armedMs > LIMITS.ARM_MAX_AGE_MS) return { state: 'idle', reason: 'arm-stale' }
+    const tg = pickTarget(d.txDir, nowMs) // 첫 주입 전 지정 세션이 정확히 하나인지
+    if (tg.reason) return tg.reason === 'target-ambiguous' ? finish('HELD', '1:target-ambiguous') : { state: 'waiting', reason: '1:' + tg.reason }
+    return send(1, tg.sid)
+  }
   const d1 = done(1)
   if (d1 === 'bad') return finish('HELD', 'done-1-record-invalid')
-  if (!d1) return check(1, s1, null)
+  if (!d1) return check(1, s1, null, s1 === 'bad' ? null : s1.session_id)
   const s2 = sent(2)
   if (!s2) {
     const ls = loadSession(d.txDir, d1.session_id); if (ls.reason) return finish('HELD', `2:${ls.reason}`)
@@ -182,7 +220,7 @@ function step(d) {
   }
   const d2 = done(2)
   if (d2 === 'bad') return finish('HELD', 'done-2-record-invalid')
-  if (!d2) return check(2, s2, d1.session_id)
+  if (!d2) return check(2, s2, d1.session_id, d1.session_id)
   return finish('PASS', 'both-done-same-session', { session_id: d1.session_id, done_1_at: d1.done_at, done_2_at: d2.done_at })
 }
 
@@ -219,7 +257,7 @@ function serve(o) {
   return { tick }
 }
 
-module.exports = { step, serve, findInjection, isChannelRecord, doneEvidence, quiet, isOwnerPrompt, taskText, markerOf, doneLine, taskId, readArm, files, fixtureOf, ARM_SCHEMA, LIMITS, INSTRUCTIONS, MC_CWD, DEFAULT_ROOT }
+module.exports = { step, serve, findInjection, isChannelRecord, pickTarget, verifyTargetScoped, doneEvidence, quiet, isOwnerPrompt, taskText, markerOf, doneLine, taskId, readArm, files, fixtureOf, ARM_SCHEMA, LIMITS, INSTRUCTIONS, MC_CWD, DEFAULT_ROOT }
 if (require.main === module) {
   // 시험 전용 덮어쓰기는 MC_PROOF_TEST=1 일 때만(운영 설정 파일은 이 값을 두지 않는다)
   const test = process.env.MC_PROOF_TEST === '1'
