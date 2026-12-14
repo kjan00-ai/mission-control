@@ -6,6 +6,8 @@
 //   chain-timer/standing-batch(시험 요약 승인 사슬)는 쓰지 않는다: 그 사슬은 plan.kind=mc-verify-summary-v1 만 통과시키므로 가시 작업의 승인이 될 수 없다(기존 승인 재사용 0).
 //   가시 요청을 공용 큐(<base>/queue)에 두지 않는다: 일반 tick 이 예약 전의 요청을 kind-not-allowed 로 'rejected' 결과를 써서 소비하기 때문이다.
 //   가시 승인 증거 = 대표님이 따로 두는 폴더(MC_QUEUE_VISIBLE_APPROVAL_DIR, 기본값 없음)의 <요청ID>.json. 이 모듈은 승인을 만들거나 고치지 않는다(읽기만).
+//   승인 출처 = Ed25519 서명. 검증키는 서버 시작 시 별도 신뢰 경로(MC_QUEUE_VISIBLE_TRUST_KEY = 공개키 PEM 경로 + MC_QUEUE_VISIBLE_TRUST_FPR = 그 키의 SPKI sha256)에서
+//   한 번만 읽어 고정한다. 승인·요청·큐·로그·메시지에 든 키는 쓰지 않는다. 신뢰 설정이 없거나 어긋나면 발송 0. ★운영 신뢰 설정(키 등록·env)은 별도 대표님 승인 사항.
 //   step 포트: adapter(probe/deliver/verifyTarget/startEvidence), ownerGate, completion. l2Receipt 없음 → 계획 정책은 offline 고정(읽기 전용 존재 확인).
 // 지키는 것:
 //   - 발송 내용 = visible-handoff.handoffText(표지·ACK) + 소스에 고정된 읽기 전용 작업 문구(요청 kind 로 고름). 요청·로그·메시지의 내용은 문구에 들어가지 않는다(작업 ID·nonce 만).
@@ -30,8 +32,10 @@ const MC_CWD = H.ROUTES.MC_DESKTOP.cwd
 const ENABLE_ENV = 'MC_QUEUE_CHANNEL_ENABLE'
 const BASE_ENV = 'MC_QUEUE_BASE' // 기본값 없음: 명시해야만 돈다(운영 기준 폴더로 조용히 붙지 않게)
 const APPROVAL_ENV = 'MC_QUEUE_VISIBLE_APPROVAL_DIR' // 기본값 없음: 없으면 가시 승인 없음 = 발송 0
+const TRUST_KEY_ENV = 'MC_QUEUE_VISIBLE_TRUST_KEY' // 공개 검증키 PEM 경로(기본값 없음)
+const TRUST_FPR_ENV = 'MC_QUEUE_VISIBLE_TRUST_FPR' // 그 키의 SPKI DER sha256(기본값 없음) — 파일이 바뀌면 지문이 어긋나 거부
 const LIMITS = Object.freeze({ QUIET_MS: 10 * 1000, POLL_MS: 5000, MAX_REG_BYTES: 8192, CLOCK_TOL_MS: 5000,
-  MAX_VFILE_BYTES: 2048, MAX_VSCAN: 20, MAX_APPROVAL_TTL_MS: 24 * 60 * 60 * 1000, APPROVAL_FUTURE_TOL_MS: 60 * 1000 })
+  MAX_VFILE_BYTES: 2048, MAX_VLIST: 5000, MAX_VEVAL: 500, MAX_KEY_BYTES: 1024, MAX_APPROVAL_TTL_MS: 24 * 60 * 60 * 1000, APPROVAL_FUTURE_TOL_MS: 60 * 1000 })
 const READ_ONLY_TOOLS = Object.freeze(['Read', 'Grep', 'Glob'])
 // ---- 가시 세션 전용 작업 종류(headless 카탈로그와 분리) ----
 // headless live-runner CATALOG 의 kind(예: mc-verify-summary-v1 = 시험 요약)는 이 경로에서 언제나 거부한다: 그 승인을 다른 작업(파일 존재 확인)의 승인으로 쓰지 않는다.
@@ -75,7 +79,7 @@ const toolUses = (e) => (isObj(e.message) && Array.isArray(e.message.content) ? 
 const VREQ_SCHEMA = 'maia.mc-visible-request.v1'
 const VREQ_FIELDS = Object.freeze(['created_at', 'expires_at', 'kind', 'project', 'request_id', 'request_sha', 'schema', 'spec_sha'])
 const VAPP_SCHEMA = 'maia.mc-visible-approval.v1'
-const VAPP_FIELDS = Object.freeze(['approval_sha', 'approved_at', 'expires_at', 'kind', 'project', 'request_id', 'request_sha', 'route', 'schema', 'session_id', 'spec_sha'])
+const VAPP_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'kind', 'project', 'request_id', 'request_sha', 'route', 'schema', 'session_id', 'sig', 'spec_sha'])
 const VPLAN_SCHEMA = 'maia.mc-visible-plan.v1'
 const VPLAN_FIELDS = Object.freeze(['at', 'jobs', 'plan_sha', 'policy', 'schema'])
 const VJOB_FIELDS = Object.freeze(['approval_sha', 'request_id', 'request_sha', 'seq'])
@@ -83,7 +87,11 @@ const HEX64 = /^[0-9a-f]{64}$/
 const dsha = (domain, v) => crypto.createHash('sha256').update(JSON.stringify({ domain, v })).digest('hex')
 const fieldsSha = (domain, fields, selfKey, r) => dsha(domain, fields.filter((k) => k !== selfKey).map((k) => [k, r[k]]))
 const vreqSha = (r) => fieldsSha('maia.mc-visible-request-digest.v1', VREQ_FIELDS, 'request_sha', r)
-const vappSha = (a) => fieldsSha('maia.mc-visible-approval-digest.v1', VAPP_FIELDS, 'approval_sha', a)
+// 서명 대상: sig 를 뺀 모든 필드(요청 ID·종류·사양/요청 해시·프로젝트·경로·세션·기간·키 지문) — 도메인 분리
+const vappPayload = (a) => Buffer.from(JSON.stringify({ domain: 'maia.mc-visible-approval-sig.v1', v: VAPP_FIELDS.filter((k) => k !== 'sig').map((k) => [k, a[k]]) }), 'utf8')
+// 계획 결속용 승인 지문(서명 포함 전체)
+const vappSha = (a) => fieldsSha('maia.mc-visible-approval-digest.v1', VAPP_FIELDS, null, a)
+const spkiFpr = (key) => crypto.createHash('sha256').update(key.export({ type: 'spki', format: 'der' })).digest('hex')
 const vplanSha = (pl) => dsha('maia.mc-visible-plan-digest.v1', { policy: pl.policy, jobs: pl.jobs.map((j) => VJOB_FIELDS.map((k) => [k, j[k]])) })
 const keysIs = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
 const vpaths = (base) => { const v = path.join(base, 'visible'); return { queue: path.join(v, 'queue'), plans: path.join(v, 'plans'), closed: path.join(v, 'closed') } }
@@ -111,6 +119,19 @@ function approvalDirErr(dir, base) {
   if (inside(rd, realOr(base)) || inside(rd, realOr(MC_CWD))) return 'approval-dir-in-writable-scope'
   return null
 }
+// 신뢰 검증키(서버 시작 시 1회): { trust:{ key, fpr } } | { err }. 경로는 절대·정규 파일·심링크 아님·같은 uid·g/o 쓰기 금지·
+// 기준 폴더·MC 작업 폴더·승인 폴더 밖. 지문은 호출자(env)가 따로 준 값과 정확히 같아야 한다.
+function loadTrust(keyPath, fpr, base, approvalDir) {
+  if (typeof keyPath !== 'string' || !keyPath || typeof fpr !== 'string' || !fpr) return { err: 'visible-trust-missing' }
+  if (!path.isAbsolute(keyPath) || !HEX64.test(fpr)) return { err: 'trust-config-invalid' }
+  const rk = realOr(path.dirname(keyPath))
+  if (inside(rk, realOr(base)) || inside(rk, realOr(MC_CWD)) || (approvalDir && inside(rk, realOr(approvalDir)))) return { err: 'trust-key-in-writable-scope' }
+  const r = readTrusted(keyPath, LIMITS.MAX_KEY_BYTES); if (r.missing) return { err: 'trust-key-missing' }; if (r.err) return { err: 'trust-key-untrusted' }
+  let key; try { key = crypto.createPublicKey(r.raw) } catch (e) { return { err: 'trust-key-invalid' } }
+  if (key.asymmetricKeyType !== 'ed25519') return { err: 'trust-key-invalid' }
+  if (spkiFpr(key) !== fpr) return { err: 'trust-fpr-mismatch' }
+  return { trust: Object.freeze({ key, fpr }) }
+}
 // 가시 요청: { req } | { reason }
 function readVisibleRequest(base, id, nowMs) {
   if (!L.REQ_RE.test(String(id))) return { reason: 'request-id' }
@@ -127,25 +148,29 @@ function readVisibleRequest(base, id, nowMs) {
   return { req: r }
 }
 // 별도 가시 승인 증거: { approval } | { reason } — 요청 ID·종류·고정 사양 해시·요청 해시·프로젝트·경로·세션·만료 범위가 모두 맞아야 한다
-function readVisibleApproval(dir, base, req, target, nowMs) {
+function readVisibleApproval(dir, base, req, target, nowMs, trust) {
   const de = approvalDirErr(dir, base); if (de) return { reason: de }
+  if (!isObj(trust) || !trust.key || !HEX64.test(String(trust.fpr))) return { reason: 'visible-trust-missing' }
   const a0 = readTrusted(path.join(dir, req.request_id + '.json'), LIMITS.MAX_VFILE_BYTES)
   if (a0.missing) return { reason: 'visible-approval-missing' }
   const a = a0.err ? null : parseObj(a0.raw)
-  if (!keysIs(a, VAPP_FIELDS) || a.schema !== VAPP_SCHEMA || a.approval_sha !== vappSha(a)) return { reason: 'visible-approval-invalid' }
+  if (!keysIs(a, VAPP_FIELDS) || a.schema !== VAPP_SCHEMA || typeof a.sig !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(a.sig)) return { reason: 'visible-approval-invalid' }
+  if (a.key_fpr !== trust.fpr) return { reason: 'visible-approval-key-untrusted' } // 다른 키로 서명했다고 밝힌 승인(키 바꿔치기)
+  let ok = false; try { ok = crypto.verify(null, vappPayload(a), trust.key, Buffer.from(a.sig, 'base64')) } catch (e) { ok = false }
+  if (!ok) return { reason: 'visible-approval-sig-invalid' }
   if (a.request_id !== req.request_id || a.kind !== req.kind || a.spec_sha !== req.spec_sha || a.spec_sha !== VISIBLE_SPEC_PINNED[req.kind] || a.request_sha !== req.request_sha) return { reason: 'visible-approval-mismatch' }
   if (a.project !== 'MC' || a.route !== ROUTE || !isObj(target) || a.session_id !== target.session_id) return { reason: 'visible-approval-scope' }
   const ap = ts(a.approved_at); const ex = ts(a.expires_at)
   if (!Number.isFinite(ap) || !Number.isFinite(ex) || ex <= ap || ex - ap > LIMITS.MAX_APPROVAL_TTL_MS || ap > nowMs + LIMITS.APPROVAL_FUTURE_TOL_MS || ex > ts(req.expires_at)) return { reason: 'visible-approval-time' }
   if (nowMs >= ex) return { reason: 'visible-approval-expired' }
-  return { approval: a }
+  return { approval: { ...a, approval_sha: vappSha(a) } }
 }
 // 요청 1건의 가시 발송 자격(공용 큐 충돌·요청·승인): { req, approval } | { reason }
 function eligible(o, id, target, nowMs) {
   const p = L.paths(o.base)
   for (const f of [path.join(p.queue, id + '.json'), path.join(p.claims, id + '.json'), path.join(p.outcomes, id + '.json')]) { const pr = L.probe(f); if (pr === null) return { reason: 'state-unprobeable' }; if (pr) return { reason: 'id-collides-headless' } }
   const rq = readVisibleRequest(o.base, id, nowMs); if (rq.reason) return rq
-  const ap = readVisibleApproval(o.approvalDir, o.base, rq.req, target, nowMs); if (ap.reason) return ap
+  const ap = readVisibleApproval(o.approvalDir, o.base, rq.req, target, nowMs, o.trust); if (ap.reason) return ap
   return { req: rq.req, approval: ap.approval }
 }
 function readPlanRec(file) {
@@ -170,22 +195,26 @@ function activePlan(base) {
   if (open.length > 1) return { reason: 'visible-plan-ambiguous' }
   return open.length ? { plan: open[0] } : { none: true }
 }
-// 새 계획 선택: 가시 큐에서 이름순 최대 MAX_VSCAN 개를 보고, 아직 손대지 않은(예약·인계 기록 없음) 자격 있는 요청 최대 2건. 아무것도 쓰지 않고 고른다.
+// 새 계획 선택: 가시 큐 전체(상한 MAX_VLIST)를 이름순으로 보되, 이미 손댄(예약·인계 기록) 요청은 검증 없이 건너뛰고(완료분이 앞을 막지 않게)
+// 손대지 않은 요청만 최대 MAX_VEVAL 개 검증한다(무효분이 앞을 막지 않게). 자격 있는 요청 최대 2건. 아무것도 쓰지 않고 고른다.
+// 상한을 넘으면 일부를 안 본 채 고르지 않고 멈춘다(fail-closed, 큐 정리 필요).
 function selectFresh(o, target, nowMs) {
   const p = H.hpaths(o.base); let names
-  try { names = fs.readdirSync(vpaths(o.base).queue).filter((n) => /\.json$/.test(n)).sort().slice(0, LIMITS.MAX_VSCAN) } catch (e) { return e.code === 'ENOENT' ? { jobs: [], skipped: [] } : { reason: 'visible-queue-unreadable' } }
-  const jobs = []; const skipped = []
+  try { names = fs.readdirSync(vpaths(o.base).queue).filter((n) => /\.json$/.test(n)).sort() } catch (e) { return e.code === 'ENOENT' ? { jobs: [], skipped: [], skipped_total: 0 } : { reason: 'visible-queue-unreadable' } }
+  if (names.length > LIMITS.MAX_VLIST) return { reason: 'visible-queue-overfull' }
+  const jobs = []; const skipped = []; let evaluated = 0; let skippedTotal = 0
   for (const n of names) {
     const id = n.slice(0, -5)
     let touched = false
     for (const f of [path.join(p.reserved, n), path.join(p.hclaims, n), path.join(p.hsent, n), path.join(p.hstarts, n), path.join(p.hholds, n)]) { const pr = L.probe(f); if (pr === null) return { reason: 'state-unprobeable' }; if (pr) touched = true }
-    if (touched) continue // 이전 계획이 쓴 요청은 다시 고르지 않는다(중복 발송 0)
+    if (touched) continue // 이전 계획이 쓴 요청은 다시 고르지 않는다(중복 발송 0) — 검증 예산도 쓰지 않는다
+    if (++evaluated > LIMITS.MAX_VEVAL) return { reason: 'visible-queue-overfull' }
     const e = eligible(o, id, target, nowMs)
-    if (e.reason) { skipped.push({ request_id: L.REQ_RE.test(id) ? id : '(invalid-name)', reason: e.reason }); continue }
+    if (e.reason) { skippedTotal++; if (skipped.length < 10) skipped.push({ request_id: L.REQ_RE.test(id) ? id : '(invalid-name)', reason: e.reason }); continue }
     jobs.push({ seq: jobs.length + 1, request_id: id, request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha })
     if (jobs.length === 2) break
   }
-  return { jobs, skipped }
+  return { jobs, skipped, skipped_total: skippedTotal }
 }
 
 // ---- 세션 등록(부모 프로세스 = 대상 세션 확인) ----
@@ -279,7 +308,7 @@ function makeDeps(ctx) {
   const kindOf = (id, target) => {
     const b = isObj(ctx.bound) && own(ctx.bound, id) ? ctx.bound[id] : null
     if (!b) return { reason: 'not-in-visible-plan' }
-    const e = eligible({ base: ctx.base, approvalDir: ctx.approvalDir }, id, target, ctx.now()); if (e.reason) return e
+    const e = eligible({ base: ctx.base, approvalDir: ctx.approvalDir, trust: ctx.trust }, id, target, ctx.now()); if (e.reason) return e
     if (e.req.request_sha !== b.request_sha || e.approval.approval_sha !== b.approval_sha) return { reason: 'plan-binding-mismatch' }
     return { kind: e.req.kind }
   }
@@ -334,9 +363,10 @@ async function visibleTick(o) {
   let plan = ap.plan; let skipped
   if (!plan) {
     const ad = approvalDirErr(o.approvalDir, o.base); if (ad) return { status: 'held', reason: ad } // 승인 폴더 없음 = 고르지도 않는다
+    if (!isObj(o.trust) || !o.trust.key) return { status: 'held', reason: o.trustErr || 'visible-trust-missing' } // 신뢰 검증키 없음 = 발송 0
     const sel = selectFresh(o, tg.target, nowFn()); if (sel.reason) return { status: 'held', reason: sel.reason }
     skipped = sel.skipped
-    if (!sel.jobs.length) return { status: 'idle', reason: 'no-approved-visible-request', skipped }
+    if (!sel.jobs.length) return { status: 'idle', reason: 'no-approved-visible-request', skipped, skipped_total: sel.skipped_total }
     const rec = { schema: VPLAN_SCHEMA, policy: H.POLICY_OFFLINE, jobs: sel.jobs, at: new Date(nowFn()).toISOString() }
     rec.plan_sha = vplanSha(rec)
     const w = L.createDurable(path.join(vpaths(o.base).plans, rec.plan_sha + '.json'), rec)
@@ -345,7 +375,7 @@ async function visibleTick(o) {
     plan = again.plan
   }
   const bound = Object.fromEntries(plan.jobs.map((j) => [j.request_id, { request_sha: j.request_sha, approval_sha: j.approval_sha }]))
-  const deps = makeDeps({ ...o.ctx, base: o.base, approvalDir: o.approvalDir, bound, txDir: o.txDir, now: nowFn })
+  const deps = makeDeps({ ...o.ctx, base: o.base, approvalDir: o.approvalDir, trust: o.trust, bound, txDir: o.txDir, now: nowFn })
   let r; try { r = await H.step({ base: o.base, plan: { plan_sha: plan.plan_sha, policy: plan.policy, jobs: plan.jobs.map((j) => ({ seq: j.seq, request_id: j.request_id })) }, now: nowFn, transcriptsDir: o.txDir, deps }) } catch (e) { r = { status: 'held', reason: 'step-error' } }
   if (r.status === 'completed' || r.status === 'stopped') {
     const c = L.createDurable(path.join(vpaths(o.base).closed, plan.plan_sha + '.json'), { plan_sha: plan.plan_sha, status: r.status, reason: String(r.reason || '').slice(0, 64), at: new Date(nowFn()).toISOString() })
@@ -364,12 +394,13 @@ function serve(o) {
   const log = (x) => { if (!o.logFile) return; try { fs.appendFileSync(o.logFile, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...x }) + '\n', { mode: 0o600 }) } catch (e) {} }
   const ctx = { ppid: o.ppid, sessionsDir: o.sessionsDir, procDir: o.procDir, initialized: () => initialized,
     notify: (params) => send({ jsonrpc: '2.0', method: 'notifications/claude/channel', params }) }
-  // 승인 폴더는 서버 시작 인자(o.approvalDir = 환경 변수)로만 정한다. 메시지·요청·로그에서 받지 않는다.
+  // 승인 폴더·신뢰 검증키는 서버 시작 인자(환경 변수)로만 정하고, 키는 여기서 한 번 읽어 고정한다(이후 파일이 바뀌어도 무관). 메시지·요청·로그에서 받지 않는다.
+  const tr = loadTrust(o.trustKey, o.trustFpr, o.base, o.approvalDir)
   const tick = async () => {
     if (o.enabled !== true || !initialized) return { status: 'disabled', reason: o.enabled !== true ? 'not-enabled' : 'not-initialized' }
     if (busy) return { status: 'held', reason: 'tick-busy' }
     busy = true
-    let r; try { r = await (o.fire || visibleTick)({ base: o.base, approvalDir: o.approvalDir, now: o.now, txDir: o.txDir, ctx }) } catch (e) { r = { status: 'error', reason: String(e && e.message).slice(0, 80) } }
+    let r; try { r = await (o.fire || visibleTick)({ base: o.base, approvalDir: o.approvalDir, trust: tr.trust || null, trustErr: tr.err, now: o.now, txDir: o.txDir, ctx }) } catch (e) { r = { status: 'error', reason: String(e && e.message).slice(0, 80) } }
     busy = false
     const k = r.status + ':' + (r.reason || ''); if (k !== last) { last = k; log({ ev: 'tick', status: r.status, reason: r.reason, request_id: r.request_id, stage: r.stage }) }
     return r
@@ -394,11 +425,12 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { serve, makeDeps, visibleTick, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
   const approvalDir = enabled && typeof process.env[APPROVAL_ENV] === 'string' && path.isAbsolute(process.env[APPROVAL_ENV]) ? process.env[APPROVAL_ENV] : null
-  serve({ enabled, base, approvalDir, ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
+  const env = (k) => (enabled && typeof process.env[k] === 'string' ? process.env[k] : null)
+  serve({ enabled, base, approvalDir, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
     logFile: enabled ? path.join(base, 'mc-queue-channel.log') : null })
 }
