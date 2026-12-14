@@ -192,7 +192,8 @@ async function step(o) {
           // 인계 미완료(시작 증거 없음): 재발송 금지 — 기록(트랜스크립트)과 대조한다.
           const ct = { route: claim.route, session_id: claim.session_id }
           const tx = readTranscript(txFile(o, ct))
-          const ev = tx.err ? { reason: tx.err } : startEvidence(tx.entries, ct, id, claim.nonce, Date.parse(claim.at))
+          const sev = typeof adapter.startEvidence === 'function' ? adapter.startEvidence : startEvidence // 어댑터가 자기 전달 경로의 증거 규칙을 줄 수 있다(Channels: 채널 레코드). 기본값 불변
+          const ev = tx.err ? { reason: tx.err } : sev(tx.entries, ct, id, claim.nonce, Date.parse(claim.at))
           if (ev.found) {
             const rec = { request_id: id, nonce: claim.nonce, session_id: claim.session_id, route: claim.route, start_kind: ev.kind, user_at: ev.user_at, assistant_at: ev.assistant_at, sent_recorded: readRec(files.sent) != null, at: B.utcNow(nowFn()) }
             const w = L.createDurable(files.start, rec, o.durFs)
@@ -224,9 +225,9 @@ async function step(o) {
       const te = needTarget(); if (te) return out('held', te, { stage, request_id: id })
       if (adapter.kind !== 'visible-session' || typeof adapter.probe !== 'function' || typeof adapter.deliver !== 'function') return out('held', 'adapter-not-visible-session', { stage, request_id: id })
       const tx = readTranscript(txFile(o, t)); if (tx.err) return out('held', 'target-' + tx.err, { stage, request_id: id })
-      const vt = verifyTarget(tx.entries, t); if (vt) return out('held', vt, { stage, request_id: id })
+      const vt = (typeof adapter.verifyTarget === 'function' ? adapter.verifyTarget : verifyTarget)(tx.entries, t); if (vt) return out('held', vt, { stage, request_id: id })
       const owner = async () => { if (typeof deps.ownerGate !== 'function') return 'owner-gate-port-missing'; let g; try { g = await deps.ownerGate({ target: { ...t } }) } catch (e) { g = null }; return isObj(g) && g.ok === true ? null : 'owner-active:' + String((g && g.reason) || 'unknown').slice(0, 40) }
-      let pr; try { pr = await adapter.probe({ target: { ...t } }) } catch (e) { pr = null }
+      let pr; try { pr = await adapter.probe({ target: { ...t }, request_id: id }) } catch (e) { pr = null }
       if (!isObj(pr) || pr.ok !== true || pr.verified !== true || pr.route !== t.route || pr.session_id !== t.session_id) return out('held', 'adapter-unverified:' + String((pr && pr.reason) || 'no-proof').slice(0, 48), { stage, request_id: id })
       const og = await owner(); if (og) return out('held', og, { stage, request_id: id })
       // 발송 직전(잠금 안): 대표님 우선·정지 표지·상태를 한 번 더 본다
