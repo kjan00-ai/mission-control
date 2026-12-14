@@ -331,3 +331,47 @@ MAIA_STALL_RECONCILE_ENABLE=1 node scripts/maia-handoff/stall-reconcile.cjs --pr
 2. **긴 마감을 새로 만들지 않는다**. 마감을 늘리면 `turn-ended-awaiting-record` 보류가 길어질 뿐이다. 관측 공백도 그대로 남는다.
 3. **중간 신호는 완료가 아니다**. 단계 완료 기록은 그 슬롯의 완료일 뿐이다. 작업 전체의 완료는 마지막 슬롯의 완료 기록으로만 센다.
 4. **자동화 금지 유지**: arm·재전송·다음 작업 발송은 지금처럼 워렌이 직접 한다. 상주 감시나 예약 실행은 붙이지 않는다. 이 안을 구현하려면 작업 기록 형식과 시험을 먼저 별도 승인받는다.
+
+## 13. 제한된 1회 자동 연결 — 검증된 완료 → 승인된 다음 작업 1건 자동 기동 → 시작 근거 저장 (`autopilot.cjs`, MC-MAIA-AUTO-1210)
+
+§10 의 수동 mark-sent/confirm-start 와 §11 의 일회 대조 사이에 비어 있던 "실제로 보내고, 실제로 시작했는지 확인"을 한 번의 제한된 실행으로 잇는다. 상주·예약·훅 없음. 한 번 실행에 다음 작업 한 건만.
+
+### 13.1 범위·스위치·경계
+- 기본 꺼짐: 쓰기·실행(bind·seed·run)은 `MAIA_AUTOPILOT_ENABLE=1` 일 때만. `status` 는 읽기 전용.
+- 허용: 호스트 `TenBillion`, 프로젝트 `MC`, 실행 저장소 `ALLOWED_REPOS`(현재 `/home/bestconsulting/mc-maia-autopilot` 하나, 실경로 일치), 영역 `test`(승인 근거 `mock-…`). 늘리려면 코드 변경 + 승인.
+- 실행 입력: 코드에 고정된 작업 카탈로그(`CATALOG`)의 항목과 그 sha256 뿐. 바인딩 기록의 해시와 다르면 실행하지 않는다(`spec-hash-mismatch`). 프롬프트·명령을 인자·로그·트랜스크립트에서 받거나 뽑지 않는다. 현재 항목은 `mc-noop-ack-v1` 하나(도구 0개, 파일 변경 금지, `MAIA-ACK <작업 ID>` 한 줄 응답).
+- 실행 방법: 공식 Claude CLI(`@anthropic-ai/claude-code` 실경로만) `claude -p --output-format stream-json --verbose --session-id <바인딩된 새 UUID> --tools "" --strict-mcp-config --model haiku`, 프롬프트는 stdin. 권한 완화 플래그(`--dangerously-*`·`bypassPermissions`·`--bare`·`--safe-mode`)와 `--resume`·`--continue` 를 쓰지 않는다. 실행 세션 ID 의 트랜스크립트가 이미 있으면 기동하지 않는다(`exec-session-exists`) → 기존 사용자·RC 세션을 건드리지 않는다.
+
+### 13.2 절차
+```
+R=<인계 루트 abs>; SR=<슬롯 루트 abs, maia-mc-*>; REPO=/home/bestconsulting/mc-maia-autopilot
+# 0) 승인 범위 안에서 "미리": 사슬 등록 — 첫 작업은 seed, 그다음은 next-link register(§10) 후 bind
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs bind --root $R --project MC --task T0 --spec mc-noop-ack-v1 --repo $REPO --approval-ref mock-… --step-slot MC-SLOT-…-s0 --slot-root $SR --seed yes
+MAIA_NEXT_LINK_ENABLE=1 node scripts/maia-handoff/next-link.cjs register --root $R --project MC --next T1 --after-slot MC-SLOT-…-s0 --session <T0 실행 세션> --commit <HEAD> --approval-ref mock-…
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs bind --root $R --project MC --task T1 --spec mc-noop-ack-v1 --repo $REPO --approval-ref mock-… --step-slot MC-SLOT-…-s1 --slot-root $SR
+# 1) 첫 작업(대표님 직접 시작)
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs seed --root $R --project MC --task T0
+# 2) 제한된 1회 자동 연결: S0 완료 검증 → T1 자동 선택 → 기동 → 시작 근거 저장 → (무변경 확인 시) S1 완료 게시
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs run --root $R --project MC --after-slot MC-SLOT-…-s0 --slot-root $SR \
+  --transcripts-dir ~/.claude/projects/-home-bestconsulting-mc-maia-autopilot --window-tokens 200000
+```
+종료 코드: 0 started·bound·idle·done / 2 꺼짐·사용법 / 3 보류·중단 / 4 거부·오류·시작 실패.
+
+### 13.3 한 번의 run 이 하는 일 (순서)
+1. 잠금 1개(`next/autopilot.lock`, pid + 부팅 ID + 시작 시각). 살아 있는 잠금이면 `concurrent-run`. 죽은 프로세스의 잠금만 인수한다(인수해도 아래 6 의 발송 기록 때문에 재발송은 없다).
+2. 선택: 그 슬롯 뒤에 미리 등록·승인된 다음 작업(§10 `registeredNextFor`). 없으면 `idle / queue-empty`, 거부면 `stopped / vetoed`.
+3. 바인딩 확인: 카탈로그 해시·허용 호스트·허용 저장소. 아니면 기동 0.
+4. `next-link prepare` 그대로: 검증된 완료(Stop·위조·교차 저장소·만료 거부) + 선행 세션 상태(대표님 직접 지시 `user-directed`, `context-60`/불명, 진행 중·도구 대기·불명이면 보류) + 인계함 1회.
+5. HEAD 가 바인딩 HEAD 와 같은지, 작업 트리 상태 해시를 기록. 단계 슬롯(이 작업의 완료 자리)을 엄격 무장(실행 세션·HEAD·저장소).
+6. 보내기 직전 발송 기록(독점, `run-<16hex>`). 이미 있으면 `do-not-resend`.
+7. 기동 후 스트림 감시. 시작 근거 = `system/init` 이벤트에서 session_id == 바인딩 실행 세션, cwd 실경로 == 허용 저장소, 도구 수 == 카탈로그. init 전에 다른 session_id 이벤트가 오면 가짜로 보고 중단. 근거가 맞으면 `<link>.start-evidence.json`(작업 ID·실행 세션 ID·모델·CLI 판·권한 모드·도구 수·init uuid·관측 시각 — 원문·경로·비밀 없음)을 독점 저장하고 `confirm-start`(같은 작업 ID 만).
+8. 시작 실패(`start-timeout`·`start-missing`·`start-session-mismatch`·`start-cwd-mismatch`·`start-tools-mismatch`)면 프로세스를 끝내고 `<link>.exec-failed.json` 을 남긴다. 상태는 `sent-unconfirmed` → 다시 보내지 않는다(사람이 확인).
+9. 결과: `result` 성공·`MAIA-ACK` 정확 일치·세션 일치 + HEAD·작업 트리 불변이면 단계 슬롯에 완료(TASK_COMPLETED)를 게시한다 → 다음 run 이 그것을 검증된 완료로 받는다. 저장소가 바뀌었으면 `repo-changed`, 게시 없음 → 다음 run 은 `completion-missing` 으로 멈춘다.
+
+### 13.4 시험 (`autopilot.test.cjs`, 가짜 CLI `fixtures/fake-claude.cjs`, 13건)
+2단계 연속(seed → T1 → T2 → `queue-empty`, 재실행 `already-started`) / init 누락·가짜 세션·init 전 다른 세션·다른 cwd·도구 수 불일치 → 시작 실패 + 재발송 0 / 시작 타임아웃 → 프로세스 종료 + 재발송 0 / 바인딩 없음·해시 변조·다른 호스트·다른 저장소·실행 세션 재사용 → 기동 0 / 기존 세션 트랜스크립트 존재 → 기동 0 / 인계 재시작(발송 기록 직후 죽음 → 재발송 0, 죽은 잠금 인수, 산 잠금 거부) / 동시 2개 → 기동 1 / 직접 지시·60%·완료 없음·veto → 이유만 / CLI 기본 꺼짐·완화 플래그 없음.
+
+### 13.5 되돌리기·한계
+- 즉시 정지: 스위치를 붙이지 않으면 아무것도 하지 않는다. 기록 파일은 지우지 않고 보존.
+- 코드: 이 커밋을 `git revert`. 훅·스케줄러·설정 변경 없음.
+- 한계: test 영역(mock 승인)만, 실행 카탈로그는 무변경 시험 작업 하나뿐이다. 실제 업무 작업을 카탈로그에 넣는 것, 상시 활성화, AIV(Windows) 확대는 워렌 독립 검증 뒤 별도 승인 대상이다.

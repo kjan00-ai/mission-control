@@ -17,6 +17,8 @@ const ENABLE_ENV = 'MAIA_NEXT_LINK_ENABLE'
 const LINK_TTL_MS = 15 * 60 * 1000 // 완료 게시 뒤 15분이 지나면 연결하지 않는다(오래된 완료로 다음 작업을 열지 않음)
 const REG_FIELDS = ['after_slot_id', 'approval_ref', 'commit', 'next_task_id', 'project', 'registered_at', 'route', 'schema', 'session_id']
 const MOCK_REF = /^mock-[a-z0-9-]{1,40}$/
+// 발송·착수 근거: mock(수동 시험) 또는 run-(autopilot.cjs 가 실제 Claude 기동에서 만든 결정적 근거 ID). 승인 근거는 여전히 mock 만.
+const SEND_REF = /^(mock-[a-z0-9-]{1,40}|run-[0-9a-f]{16})$/
 
 const dirs = (root, project) => {
   const base = path.join(B.areaDir(root, AREA, project), 'next')
@@ -143,14 +145,14 @@ function prepare(o) {
 // 발송 기록은 "보내기 직전"에 독점 생성한다. 착수 확인 없이 발송 기록만 있으면 = 미확인 발송 → 절대 재발송하지 않는다.
 function markSent(o) {
   guardProject(o.project)
-  if (!MOCK_REF.test(o.sendRef || '')) return { status: 'rejected', reason: 'send-ref' }
+  if (!SEND_REF.test(o.sendRef || '')) return { status: 'rejected', reason: 'send-ref' }
   const rp = receiptPaths(o.root, o.project, o.linkId)
   if (!fs.existsSync(rp.dispatch)) return { status: 'rejected', reason: 'not-prepared' }
   return B.writeExclusive(rp.sent, { link_id: o.linkId, send_ref: o.sendRef, at: B.utcNow(o.nowMs) }) ? { status: 'sent-recorded', link_id: o.linkId } : { status: 'already-sent', link_id: o.linkId } // 두 번째 = 재발송 금지 신호
 }
 function confirmStart(o) {
   guardProject(o.project)
-  if (!MOCK_REF.test(o.startRef || '')) return { status: 'rejected', reason: 'start-ref' }
+  if (!SEND_REF.test(o.startRef || '')) return { status: 'rejected', reason: 'start-ref' }
   const rp = receiptPaths(o.root, o.project, o.linkId)
   if (!fs.existsSync(rp.sent)) return { status: 'rejected', reason: 'not-sent' }
   const disp = readJson(rp.dispatch)
@@ -180,7 +182,7 @@ function registeredNextFor(root, project, afterSlotId) {
   return { next_task_id: rr.reg.next_task_id, approval_ref: rr.reg.approval_ref, registered_at: rr.reg.registered_at }
 }
 
-module.exports = { AREA, PROJECTS, ENABLE_ENV, LINK_TTL_MS, register, prepare, markSent, confirmStart, linkState, sessionGate, linkIdOf, registeredNextFor }
+module.exports = { AREA, PROJECTS, ENABLE_ENV, LINK_TTL_MS, register, prepare, markSent, confirmStart, linkState, sessionGate, linkIdOf, registeredNextFor, receiptPaths, readReg }
 
 // ---- CLI: 쓰기(register·prepare·mark-sent·confirm-start)는 MAIA_NEXT_LINK_ENABLE=1, status 는 읽기 전용 ----
 // node next-link.cjs register      --root <abs> --project MC|AIV --next <id> --after-slot <P-SLOT-..> --session <uuid> --commit <sha> --approval-ref <mock-..>
