@@ -72,7 +72,7 @@ test('2단계 연속: seed → 자동 선택·기동 T1 → 자동 선택·기�
   assert.equal(c.launches(), 3)
 })
 
-for (const [mode, reason] of [['missing-init', 'start-missing'], ['fake-session', 'start-session-mismatch'], ['foreign-first', 'start-session-mismatch'], ['wrong-cwd', 'start-cwd-mismatch'], ['tools', 'start-tools-mismatch']]) {
+for (const [mode, reason] of [['missing-init', 'start-missing'], ['fake-session', 'start-session-mismatch'], ['foreign-first', 'start-session-mismatch'], ['init-no-session', 'start-session-mismatch'], ['wrong-cwd', 'start-cwd-mismatch'], ['tools', 'start-tools-mismatch']]) {
   test(`시작 근거 ${mode} → ${reason}, 착수 확인 없음, 재실행해도 재발송 없음`, async () => {
     const c = ctx(); const t = chain(c, 1)
     assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
@@ -146,6 +146,14 @@ test('인계 재시작: 발송 기록 직후 죽음 → 재시작 실행은 재�
   const me = A.acquireLock(lockFile); assert.ok(me.ok)
   assert.equal((await A.run({ ...c.opt(), afterSlotId: t[0].slot })).reason, 'concurrent-run')
   A.releaseLock(lockFile, me.me)
+})
+
+test('준비 뒤·발송 전에 다른 프로세스가 먼저 보냄 → do-not-resend, 기동 0', async () => {
+  const c = ctx(); const t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const r = await A.run({ ...c.opt(), afterSlotId: t[0].slot, beforeSend: (linkId) => N.markSent({ root: c.root, project: 'MC', linkId, sendRef: 'mock-other-sender', nowMs: Date.now() }) })
+  assert.deepEqual([r.status, r.reason], ['held', 'do-not-resend'])
+  assert.equal(c.launches(), 1)
 })
 
 test('동시 실행 2개 → 기동 1회', async () => {

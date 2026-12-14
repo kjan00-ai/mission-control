@@ -187,6 +187,7 @@ async function execute(o, linkId, bindRec, nowFn) {
   }
   // 보내기 "직전" 발송 기록(독점). 이미 있으면 = 재발송 금지.
   const sendRef = 'run-' + hex16('send', linkId, bindRec.exec_session_id)
+  if (o.beforeSend) o.beforeSend(linkId) // 시험 전용: 준비와 발송 사이에 다른 프로세스가 먼저 보낸 상황
   const ms = N.markSent({ root: o.root, project: o.project, linkId, sendRef, nowMs: nowFn() })
   if (ms.status !== 'sent-recorded') return { status: 'held', reason: ms.status === 'already-sent' ? 'do-not-resend' : 'mark-sent-' + (ms.reason || ms.status), link_id: linkId }
   if (o.crashAfterSent) return { status: 'crashed-test-hook', link_id: linkId } // 시험 전용: 발송 기록 직후 강제 종료 상황

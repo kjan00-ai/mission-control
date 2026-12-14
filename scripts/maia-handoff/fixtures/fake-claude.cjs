@@ -14,7 +14,7 @@ process.stdin.on('data', (c) => { input += c }).on('end', () => {
   if (mode === 'foreign-first') emit({ type: 'system', subtype: 'hook_started', session_id: '00000000-0000-4000-8000-0000000000ff' })
   else emit({ type: 'system', subtype: 'hook_started', session_id: sid })
   if (mode !== 'missing-init') {
-    emit({ type: 'system', subtype: 'init', session_id: mode === 'fake-session' ? '00000000-0000-4000-8000-0000000000fe' : sid,
+    emit({ type: 'system', subtype: 'init', session_id: mode === 'fake-session' ? '00000000-0000-4000-8000-0000000000fe' : mode === 'init-no-session' ? undefined : sid,
       cwd: mode === 'wrong-cwd' ? '/' : process.cwd(), tools: mode === 'tools' ? ['Bash'] : [], model: 'fake-model', permissionMode: 'default', claude_code_version: '0.0.0-fake', uuid: '11111111-2222-4333-8444-555555555555' })
   }
   if (mode === 'modify') fs.writeFileSync(path.join(process.cwd(), 'changed.txt'), 'x')

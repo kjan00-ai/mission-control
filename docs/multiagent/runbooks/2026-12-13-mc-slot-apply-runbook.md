@@ -368,10 +368,20 @@ MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs run --root $R --
 8. 시작 실패(`start-timeout`·`start-missing`·`start-session-mismatch`·`start-cwd-mismatch`·`start-tools-mismatch`)면 프로세스를 끝내고 `<link>.exec-failed.json` 을 남긴다. 상태는 `sent-unconfirmed` → 다시 보내지 않는다(사람이 확인).
 9. 결과: `result` 성공·`MAIA-ACK` 정확 일치·세션 일치 + HEAD·작업 트리 불변이면 단계 슬롯에 완료(TASK_COMPLETED)를 게시한다 → 다음 run 이 그것을 검증된 완료로 받는다. 저장소가 바뀌었으면 `repo-changed`, 게시 없음 → 다음 run 은 `completion-missing` 으로 멈춘다.
 
-### 13.4 시험 (`autopilot.test.cjs`, 가짜 CLI `fixtures/fake-claude.cjs`, 13건)
-2단계 연속(seed → T1 → T2 → `queue-empty`, 재실행 `already-started`) / init 누락·가짜 세션·init 전 다른 세션·다른 cwd·도구 수 불일치 → 시작 실패 + 재발송 0 / 시작 타임아웃 → 프로세스 종료 + 재발송 0 / 바인딩 없음·해시 변조·다른 호스트·다른 저장소·실행 세션 재사용 → 기동 0 / 기존 세션 트랜스크립트 존재 → 기동 0 / 인계 재시작(발송 기록 직후 죽음 → 재발송 0, 죽은 잠금 인수, 산 잠금 거부) / 동시 2개 → 기동 1 / 직접 지시·60%·완료 없음·veto → 이유만 / CLI 기본 꺼짐·완화 플래그 없음.
+### 13.4 시험 (`autopilot.test.cjs`, 가짜 CLI `fixtures/fake-claude.cjs`, 15건)
+2단계 연속(seed → T1 → T2 → `queue-empty`, 재실행 `already-started`) / init 누락·가짜 세션·세션 ID 없는 init·init 전 다른 세션·다른 cwd·도구 수 불일치 → 시작 실패 + 재발송 0 / 준비 뒤·발송 전에 다른 프로세스가 먼저 보냄 → `do-not-resend` / 시작 타임아웃 → 프로세스 종료 + 재발송 0 / 바인딩 없음·해시 변조·다른 호스트·다른 저장소·실행 세션 재사용 → 기동 0 / 기존 세션 트랜스크립트 존재 → 기동 0 / 인계 재시작(발송 기록 직후 죽음 → 재발송 0, 죽은 잠금 인수, 산 잠금 거부) / 동시 2개 → 기동 1 / 직접 지시·60%·완료 없음·veto → 이유만 / CLI 기본 꺼짐·완화 플래그 없음.
 
-### 13.5 되돌리기·한계
+**변이(복사본·단일, 2026-12-14)**: 9건 — 발송 기록 확인 제거·init 세션 검사 제거·init 전 다른 세션 검사 제거·산 잠금 인수·카탈로그 해시 검사 제거·기존 세션 검사 제거·시작 타임아웃 제거·무변경 조건 제거·호스트 검사 제거. 처음엔 7건을 잡았고, 살아남은 2건(발송 기록 확인은 prepare 가 먼저 막아 가려짐, init 세션 검사는 앞선 검사에 가려짐)은 그 분기만 닿는 시험(발송 경합, 세션 ID 없는 init)을 더해 9/9 를 잡았다.
+**전체 회귀**: 기존 69건 + 이 시험 = 파일별 순차 실행으로 모두 통과.
+
+### 13.5 실제 Claude 2단계 연속 시험 (2026-12-14, 호스트 TenBillion)
+- 저장소 `/home/bestconsulting/mc-maia-autopilot`(이 브랜치), 인계 루트 `~/.maia/autopilot-1210/…`(test 영역), 카탈로그 `mc-noop-ack-v1`(sha256 `d5750c48…`), 모델 `claude-haiku-5-5`, CLI 2.1.346, 권한 모드 default, 도구 0개.
+- 흐름: bind×3·register×2 → seed(T0) → run(S0 뒤) = T1 자동 선택·기동 → run(S1 뒤) = T2 자동 선택·기동 → run(S2 뒤) = `idle / queue-empty` → run(S0 뒤) 다시 = `done / already-started`(재발송 0).
+- 각 단계: 시작 근거의 task_id·exec_session_id 가 바인딩과 같음, `outcome: ack-ok`, 단계 슬롯에 완료 게시. 실행 전후 HEAD 동일·`git status` 빈 결과.
+- 독립 대조(Claude 자체 트랜스크립트, 원문 미출력): 세 세션 모두 모든 기록의 sessionId 일치, 프롬프트에 해당 작업 ID, 응답 = `MAIA-ACK <작업 ID>`, 마지막 stop_reason `end_turn`, 도구 사용 0, cwd = 허용 저장소.
+- 세부 ID·SHA 는 결과 보고(MC-MAIA-AUTO-1210)에 남긴다.
+
+### 13.6 되돌리기·한계
 - 즉시 정지: 스위치를 붙이지 않으면 아무것도 하지 않는다. 기록 파일은 지우지 않고 보존.
 - 코드: 이 커밋을 `git revert`. 훅·스케줄러·설정 변경 없음.
 - 한계: test 영역(mock 승인)만, 실행 카탈로그는 무변경 시험 작업 하나뿐이다. 실제 업무 작업을 카탈로그에 넣는 것, 상시 활성화, AIV(Windows) 확대는 워렌 독립 검증 뒤 별도 승인 대상이다.
