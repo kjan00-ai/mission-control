@@ -91,11 +91,28 @@ function world(opt) {
     add({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: p.content }] }, uuid: undefined })
   }
   w.say = (t) => add({ type: 'assistant', message: { content: [{ type: 'text', text: t }] } })
-  w.tool = (name) => { add({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } }); add({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }) }
+  // 실측 형태(2026-12-15): 도구 호출 레코드 stop_reason=tool_use, 결과는 user 레코드의 tool_result(tool_use_id 연결). Glob 결과 = cwd 기준 상대 경로 줄.
+  const rid = (p) => p + Math.random().toString(16).slice(2)
+  const SPEC_FILES = C.VISIBLE_SPECS[KIND].files; w.SPEC_FILES = SPEC_FILES
+  const DEF = { Glob: () => ({ input: { pattern: 'scripts/maia-handoff/*.cjs' }, result: SPEC_FILES.join('\n') }), Read: () => ({ input: { file_path: MC + '/' + SPEC_FILES[0] }, result: "1\t'use strict'" }), Grep: () => ({ input: { pattern: 'x' }, result: 'No matches found' }) }
+  w.tool = (name, o) => {
+    o = { ...(DEF[name] ? DEF[name]() : { input: { file_path: MC + '/x' }, result: 'ok' }), ...(o || {}) }
+    const tid = o.id || rid('toolu_')
+    add({ type: 'assistant', message: { id: rid('msg_'), stop_reason: 'tool_use', content: [{ type: 'tool_use', id: tid, name, input: o.input }] } })
+    if (!o.noResult) add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: o.resultFor || tid, content: o.result, ...(o.isError ? { is_error: true } : {}) }] } })
+    return tid
+  }
+  // 턴 종료: end_turn 메시지 + 그 uuid 를 부모로 둔 stop_hook_summary(실측 표지). o.noSummary/o.stop/o.parent/o.prevented 로 변형.
+  w.end = (t, o) => {
+    o = o || {}
+    add({ type: 'assistant', message: { id: o.msgId || rid('msg_'), stop_reason: 'stop' in o ? o.stop : 'end_turn', content: [{ type: 'text', text: t }] } })
+    const last = entries[entries.length - 1].uuid
+    if (!o.noSummary) add({ type: 'system', subtype: 'stop_hook_summary', isSidechain: false, hookCount: 1, preventedContinuation: !!o.prevented, parentUuid: 'parent' in o ? o.parent : last })
+  }
   w.owner = (t) => add({ type: 'user', message: { role: 'user', content: t } })
   w.nonce = (id) => w.claim(id).nonce
   w.run = (p) => { w.inject(p); w.say(`MAIA-ACK ${p.meta.request}`) } // 세션이 채널 메시지를 받고 ACK
-  w.finish = (id, verdict, tool) => { w.tool(tool || 'Glob'); w.say(C.doneLine(id, w.nonce(id), verdict || 'PASS')) }
+  w.finish = (id, verdict, tool) => { w.tool(tool || 'Glob'); w.end(C.doneLine(id, w.nonce(id), verdict || 'PASS')) }
   return w
 }
 const zero = (w, label) => { assert.equal(w.sent.length, 0, label + ': 발송 0'); assert.equal(w.claim(ID1), null, label + ': 선점 0') }
@@ -327,7 +344,7 @@ test('OPS 단계 시각: 수신(채널 레코드)·첫 도구·첫 출력·착�
   const s = w.server(); await s.tick()
   step(w, 2000); w.inject(w.sent[0]); step(w, 2000); w.tool('Glob'); step(w, 2000); w.say(`MAIA-ACK ${ID1}`)
   step(w, 1000); assert.equal((await s.tick()).status, 'handed-off')
-  step(w, 2000); w.tool('Read'); step(w, 2000); w.say(C.doneLine(ID1, w.nonce(ID1), 'PASS'))
+  step(w, 2000); w.tool('Read'); step(w, 2000); w.end(C.doneLine(ID1, w.nonce(ID1), 'PASS'))
   step(w, 3000); const r = await s.tick(); assert.equal(r.status, 'completed')
   const c = compOf(w, ID1); const T = (k) => Date.parse(c[k])
   for (const k of ['ready_at', 'sent_at', 'received_at', 'first_tool_at', 'first_output_at', 'start_recorded_at', 'done_at', 'detected_at']) assert.ok(Number.isFinite(T(k)), k)
@@ -415,40 +432,6 @@ test('OPS 앵커 조각 줄: 앵커 시점에 쓰는 중이던 줄과 아직 안
   fs.appendFileSync(f, '4}\n'); assert.deepEqual(C.readAnchored(an).entries, [{ c: 3 }, { d: 4 }])
 })
 
-test('OPS L2: require-l2 계획은 앞 PASS 완료 기록에 결속된 독립 워렌 PASS 영수증이 있어야 다음 ID 발송, 워렌 깨우기 경로 없음 = 대기(흉내 없음)', async () => {
-  assert.equal(C.WARREN_WAKE.supported, false)
-  assert.equal(C.planPolicyFor([KIND]), H.POLICY_OFFLINE); assert.equal(C.planPolicyFor(['unknown-kind']), H.POLICY_L2); assert.equal(C.planPolicyFor([]), H.POLICY_L2)
-  const w = world(); two(w)
-  const l2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-l2-'))
-  const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
-  const target = { route: 'MC_DESKTOP', session_id: SID }
-  const bound = {}; for (const [i, id] of [ID1, ID2].entries()) { const e = C.eligible({ base: w.base, approvalDir: w.appr, trust: tr }, id, target, w.nowMs()); bound[id] = { request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha, seq: i + 1, prev: i ? ID1 : null } }
-  const planSha = crypto.createHash('sha256').update('l2-plan').digest('hex')
-  const plan = { plan_sha: planSha, policy: H.POLICY_L2, jobs: [{ seq: 1, request_id: ID1 }, { seq: 2, request_id: ID2 }] }
-  const notes = []
-  const mk = (l2Dir) => C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: (p) => notes.push(p), initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr, l2Dir, bound, planSha, now: () => w.nowMs() })
-  const run = (l2Dir) => H.step({ base: w.base, plan, now: () => w.nowMs(), transcriptsDir: w.tx, deps: mk(l2Dir) })
-  assert.equal((await run(null)).status, 'sent'); const p1 = notes[0]
-  step(w); w.add({ ...REAL_CH, sessionId: SID, cwd: MC, timestamp: iso(w.nowMs()), uuid: 'ch-l2', origin: { kind: 'channel', server: 'mc-queue' }, message: { role: 'user', content: `<channel source="mc-queue" request="${ID1}">\n${p1.content}\n</channel>` } })
-  w.say(`MAIA-ACK ${ID1}`); step(w); assert.equal((await run(null)).status, 'handed-off'); w.finish(ID1, 'PASS'); step(w, C.LIMITS.QUIET_MS + 1000)
-  const r0 = await run(null); assert.equal(r0.reason, 'awaiting-l2'); assert.equal(notes.length, 1)
-  const c1 = compOf(w, ID1); assert.equal(c1.verdict, 'PASS')
-  const x = { plan_sha: planSha, predecessor_id: ID1, successor_id: ID2 }
-  assert.match((await mk(null).l2Receipt(x)).reason, /no-sustainable-warren-wake-path/)
-  assert.match((await mk(l2).l2Receipt(x)).reason, /^l2-receipt-missing:no-sustainable-warren-wake-path/)
-  const receipt = (o) => { const r = { schema: C.L2R_SCHEMA, project: 'MC', reviewer: 'warren', author: 'claude-mc-desktop', independent: true, verdict: 'PASS', plan_sha: planSha, predecessor_id: ID1, successor_id: ID2, completion_sha: c1.completion_sha, session_id: SID, issued_at: iso(w.nowMs()), valid_until: iso(w.nowMs() + 10 * 60 * 1000), ...(o || {}) }; if (!('receipt_sha' in (o || {}))) r.receipt_sha = C.l2rSha(r); fs.writeFileSync(path.join(l2, ID2 + '.json'), JSON.stringify(r), { mode: 0o600 }) }
-  const bad = [
-    ['l2-not-pass', { verdict: 'FAIL' }], ['l2-not-independent', { author: 'warren' }], ['l2-not-independent', { independent: false }],
-    ['l2-mismatch:completion_sha', { completion_sha: 'f'.repeat(64) }], ['l2-mismatch:successor_id', { successor_id: ID3 }], ['l2-mismatch:session_id', { session_id: OTHER_SID }],
-    ['l2-time', { issued_at: iso(Date.parse(c1.detected_at) - 1000) }], ['l2-receipt-invalid', { receipt_sha: '0'.repeat(64) }],
-  ]
-  for (const [why, o] of bad) { receipt(o); const r = await mk(l2).l2Receipt(x); assert.equal(r.ok, false, why); assert.equal(r.reason, why) }
-  receipt({ valid_until: iso(w.nowMs() + 1000) }); step(w, 2000); assert.equal((await mk(l2).l2Receipt(x)).reason, 'l2-expired')
-  receipt(); assert.equal((await mk(l2).l2Receipt(x)).ok, true)
-  const r2 = await run(l2); assert.equal(r2.status, 'sent'); assert.equal(r2.request_id, ID2); assert.equal(notes.length, 2)
-  assert.equal(anchorOf(w, ID2).prev_completion_sha, c1.completion_sha)
-})
-
 test('OPS 다음 ID 결속: 앞 작업 완료 기록이 없거나 PASS 가 아니거나 다른 세션이면 어댑터가 전송 거부(단계 우회 방어)', async () => {
   const w = world(); two(w); const s = w.server(); await s.tick(); s.end()
   const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
@@ -482,5 +465,172 @@ test('OPS 남의 완료 기록: 다른 nonce·세션으로 만든 완료 기록�
     fs.mkdirSync(C.vpaths(w.base).completions, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(w.base).completions, ID1 + '.json'), JSON.stringify(fake), { mode: 0o600 })
     step(w, C.LIMITS.QUIET_MS + 1000); const r = await s.tick(); assert.equal(r.reason, 'completion-unknown', JSON.stringify(o))
     assert.equal(w.sent.length, 1); assert.equal(w.claim(ID2), null); s.end()
+  }
+})
+
+test('OPS L2(0743): require-l2 계획은 대기가 아니라 발송 전 명시적 정지(사유 기록), 요청은 보류 표시로 재선택 0, 포트·영수증은 서명·출처 검증 없이는 언제나 거부', async () => {
+  assert.equal(C.WARREN_WAKE.supported, false); assert.equal(C.L2_SOURCE.verified, false)
+  assert.equal(C.planPolicyFor([KIND]), H.POLICY_OFFLINE); assert.equal(C.planPolicyFor(['unknown-kind']), H.POLICY_L2); assert.equal(C.planPolicyFor([]), H.POLICY_L2)
+  const w = world(); two(w)
+  const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
+  const target = { route: 'MC_DESKTOP', session_id: SID }
+  const jobs = [ID1, ID2].map((id, i) => { const e = C.eligible({ base: w.base, approvalDir: w.appr, trust: tr }, id, target, w.nowMs()); return { seq: i + 1, request_id: id, request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha } })
+  const pl = { schema: 'maia.mc-visible-plan.v1', policy: H.POLICY_L2, jobs, at: iso(w.nowMs()) }; pl.plan_sha = C.vplanSha(pl)
+  fs.mkdirSync(C.vpaths(w.base).plans, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(w.base).plans, pl.plan_sha + '.json'), JSON.stringify(pl), { mode: 0o600 })
+  const s = w.server(); const r = await s.tick()
+  assert.equal(r.status, 'stopped'); assert.equal(r.reason, 'l2-source-unverified'); assert.equal(r.plan_sha, pl.plan_sha)
+  const closed = JSON.parse(fs.readFileSync(path.join(C.vpaths(w.base).closed, pl.plan_sha + '.json'), 'utf8')); assert.equal(closed.status, 'stopped'); assert.equal(closed.reason, 'l2-source-unverified')
+  zero(w, 'l2-stop'); assert.equal(w.reserved().length, 0); assert.equal(anchorOf(w, ID1), undefined)
+  for (let i = 0; i < 3; i++) { w.tick(60000); const t = await s.tick(); assert.notEqual(t.status, 'sent'); assert.equal(w.sent.length, 0) } // 같은 요청 재선택·발송 0
+  s.end()
+  // 포트: 유효 서명 영수증·신뢰키가 있어도 출처 검증 전 = 거부
+  const l2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-l2-')); const lk = crypto.generateKeyPairSync('ed25519'); const l2Trust = { key: lk.publicKey, fpr: C.spkiFpr(lk.publicKey) }
+  const deps = C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: () => {}, initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr, l2Dir: l2, l2Trust, bound: {}, planSha: pl.plan_sha, now: () => w.nowMs() })
+  const x = { plan_sha: pl.plan_sha, predecessor_id: ID1, successor_id: ID2 }
+  const rc = (o) => { const { _signer, ...rest } = o || {}; const q = { schema: C.L2R_SCHEMA, project: 'MC', reviewer: 'warren', author: 'claude-mc-desktop', independent: true, verdict: 'PASS', plan_sha: pl.plan_sha, predecessor_id: ID1, successor_id: ID2, completion_sha: 'c'.repeat(64), session_id: SID, issued_at: iso(w.nowMs()), valid_until: iso(w.nowMs() + 10 * 60 * 1000), key_fpr: l2Trust.fpr, ...rest }; q.receipt_sha = C.l2rSha(q); if (!('sig' in rest)) q.sig = crypto.sign(null, C.l2rPayload(q), _signer || lk.privateKey).toString('base64'); fs.writeFileSync(path.join(l2, ID2 + '.json'), JSON.stringify(q), { mode: 0o600 }) }
+  rc(); assert.equal((await deps.l2Receipt(x)).reason, 'l2-source-unverified')
+  // 영수증 검사기(미래 경로 단위 시험): 신뢰키 없음·서명 없음·다른 키·지문 불일치·변조 = 거부, 유효 서명만 통과
+  const xx = { ...x, completion_sha: 'c'.repeat(64), session_id: SID, detected_at: iso(w.nowMs() - 1000) }
+  const chk = () => C.checkL2Receipt(l2, w.base, xx, w.nowMs(), l2Trust)
+  rc(); assert.equal(C.checkL2Receipt(l2, w.base, xx, w.nowMs(), null).reason, 'l2-source-unverified')
+  rc({ sig: '' }); assert.equal(chk().reason, 'l2-sig-missing')
+  const atk = crypto.generateKeyPairSync('ed25519')
+  rc({ _signer: atk.privateKey }); assert.equal(chk().reason, 'l2-sig-invalid')
+  rc({ key_fpr: C.spkiFpr(atk.publicKey), _signer: atk.privateKey }); assert.equal(chk().reason, 'l2-key-untrusted')
+  { rc(); const f = path.join(l2, ID2 + '.json'); const q = JSON.parse(fs.readFileSync(f, 'utf8')); delete q.sig; fs.writeFileSync(f, JSON.stringify(q), { mode: 0o600 }); assert.equal(chk().reason, 'l2-receipt-invalid') } // 서명 칸 없는 옛 형식
+  { rc(); const f = path.join(l2, ID2 + '.json'); const q = JSON.parse(fs.readFileSync(f, 'utf8')); q.session_id = OTHER_SID; q.receipt_sha = C.l2rSha(q); fs.writeFileSync(f, JSON.stringify(q), { mode: 0o600 }); assert.equal(chk().reason, 'l2-sig-invalid') } // 서명 뒤 변조(해시는 다시 맞춤)
+  rc(); assert.equal(chk().ok, true)
+})
+
+// ================= MC-OPS-L2-FIX-0743: 실제 최종 end_turn · 연결된 성공 결과 · 이미 남은 기록 재검증 =================
+// 1건 발송·착수까지 진행한 세계를 만들고, 세션 행동(act)을 기록한 뒤 판정을 본다. 2건 계획이므로 PASS 가 아니면 2번 발송 0 을 함께 확인한다.
+async function judged(act, o) {
+  o = o || {}
+  const w = world(); two(w); const s = w.server(); await s.tick()
+  step(w); w.run(w.sent[0]); step(w); assert.equal((await s.tick()).status, 'handed-off')
+  act(w); step(w, o.wait || C.LIMITS.QUIET_MS + 1000)
+  const r = await s.tick()
+  return { w, s, r, c: compOf(w, ID1) }
+}
+const mustStop = async (label, act, want) => {
+  const { w, s, r, c } = await judged(act)
+  assert.equal(r.status, 'stopped', label + ' ' + JSON.stringify(r)); assert.equal(r.reason, 'completed-not-pass', label)
+  assert.equal(c.verdict, want, label); assert.equal(c.schema, C.COMP_SCHEMA)
+  step(w, 60000); await s.tick(); assert.equal(w.sent.length, 1, label + ': 후속 발송 0'); assert.equal(w.claim(ID2), null, label); s.end()
+  return c
+}
+const mustWait = async (label, act) => {
+  const { w, s, r, c } = await judged(act)
+  assert.equal(r.reason, 'awaiting-completion', label); assert.equal(c, undefined, label + ': 완료 기록 0')
+  step(w, C.LIMITS.COMPLETION_TIMEOUT_MS); const t = await s.tick(); assert.equal(t.status, 'stopped', label); assert.equal(compOf(w, ID1).verdict, 'TIMEOUT', label)
+  assert.equal(w.sent.length, 1, label + ': 후속 발송 0'); s.end()
+}
+const D = (w, v) => C.doneLine(ID1, w.nonce(ID1), v || 'PASS')
+const OUTSIDE = '/home/bestconsulting/other-project/x.cjs'
+
+test('0743 end_turn: 최종 end_turn 메시지의 마지막 줄 DONE + 턴 종료 표지 연결일 때만 PASS, 근거가 완료 기록에 남는다', async () => {
+  const { w, s, r, c } = await judged((x) => { x.tool('Glob'); x.end(D(x)) })
+  assert.equal(r.status, 'sent'); assert.equal(r.request_id, ID2); assert.equal(c.verdict, 'PASS')
+  assert.deepEqual(Object.keys(c.evidence).sort(), C.EVIDENCE_FIELDS.slice().sort())
+  assert.equal(c.evidence.criteria, C.CRITERIA); assert.equal(c.evidence.tool_calls, 1); assert.equal(c.evidence.tool_results_ok, 1); assert.equal(c.evidence.files_required, 9); assert.equal(c.evidence.files_confirmed, 9)
+  const fin = w.entries.filter((e) => e.type === 'assistant').pop(); const sum = w.entries.filter((e) => e.subtype === 'stop_hook_summary').pop()
+  assert.equal(c.evidence.final_uuid, fin.uuid); assert.equal(c.evidence.turn_end_uuid, sum.uuid); assert.equal(c.done_at, fin.timestamp)
+  s.end()
+})
+
+test('0743 end_turn 부정: 중간 DONE·다른 턴 DONE·턴 종료 비정상·도구 섞인 최종 메시지·DONE 뒤 군말·PASS/FAIL 동시 → 정지, 후속 0', async () => {
+  await mustStop('중간 DONE 뒤 도구 계속', (x) => { x.add({ type: 'assistant', message: { id: 'm-mid', stop_reason: 'tool_use', content: [{ type: 'text', text: D(x) }] } }); x.tool('Glob'); x.end('확인을 마쳤습니다') }, 'DONE-NOT-FINAL')
+  await mustStop('첫 턴이 DONE 없이 종료(다른 턴의 DONE 무효)', (x) => { x.tool('Glob'); x.end('중간 보고'); x.tool('Glob'); x.end(D(x)) }, 'ENDED-WITHOUT-DONE')
+  await mustStop('end_turn 아닌 ACK 메시지에 종료 표지', (x) => { x.add({ type: 'system', subtype: 'stop_hook_summary', isSidechain: false, preventedContinuation: false, parentUuid: x.entries[x.entries.length - 1].uuid }) }, 'TURN-NOT-END-TURN')
+  await mustStop('max_tokens 로 끝남', (x) => { x.tool('Glob'); x.end(D(x), { stop: 'max_tokens' }) }, 'TURN-NOT-END-TURN')
+  await mustStop('같은 메시지에 도구 호출', (x) => { x.tool('Glob'); x.add({ type: 'assistant', message: { id: 'm-fin', stop_reason: 'end_turn', content: [{ type: 'tool_use', id: 'toolu_late', name: 'Glob', input: { pattern: '*' } }] } }); x.end(D(x), { msgId: 'm-fin' }) }, 'TURN-END-WITH-TOOL')
+  await mustStop('DONE 뒤 군말', (x) => { x.tool('Glob'); x.end(D(x) + '\n추가 설명') }, 'DONE-NOT-FINAL')
+  await mustStop('PASS·FAIL 동시', (x) => { x.tool('Glob'); x.end(D(x, 'FAIL') + '\n' + D(x)) }, 'DONE-AMBIGUOUS')
+  await mustStop('모델 FAIL', (x) => { x.tool('Glob'); x.end(D(x, 'FAIL')) }, 'FAIL')
+})
+
+test('0743 턴 종료 불명 = 대기 → 시간 초과 = 정지: 표지 없음·표지 부모 불일치·Stop 훅이 종료를 막음', async () => {
+  await mustWait('표지 없음', (x) => { x.tool('Glob'); x.end(D(x), { noSummary: true }) })
+  await mustWait('표지 부모 불일치', (x) => { x.tool('Glob'); x.end(D(x), { parent: 'someone-else' }) })
+  await mustWait('Stop 훅 차단(턴 계속)', (x) => { x.tool('Glob'); x.end(D(x), { prevented: true }) })
+  // 차단 뒤 실제로 이어진 턴이 정상 종료하면 그 최종 메시지로 판정
+  const { w, s, c } = await judged((x) => { x.tool('Glob'); x.end('계속합니다', { prevented: true }); x.end(D(x)) })
+  assert.equal(c.verdict, 'PASS'); assert.equal(w.sent.length, 2); s.end()
+})
+
+test('0743 읽기 성공: 도구 오류·결과 누락·연결 안 된 결과·중복 결과·도구 0·부분 확인·범위 밖·사양 밖 도구 → PASS 아님, 후속 0', async () => {
+  const all = (x) => x.SPEC_FILES.join('\n')
+  await mustStop('is_error', (x) => { x.tool('Glob', { isError: true }); x.end(D(x)) }, 'TOOL-ERROR')
+  await mustStop('<tool_use_error>', (x) => { x.tool('Glob', { result: '<tool_use_error>Path does not exist</tool_use_error>' }); x.end(D(x)) }, 'TOOL-ERROR')
+  await mustStop('성공 1 + 오류 1', (x) => { x.tool('Glob'); x.tool('Read', { isError: true }); x.end(D(x)) }, 'TOOL-ERROR')
+  await mustStop('결과 누락', (x) => { x.tool('Glob'); x.tool('Read', { noResult: true }); x.end(D(x)) }, 'TOOL-RESULT-MISSING')
+  await mustStop('연결 안 된 결과', (x) => { x.tool('Glob', { resultFor: 'toolu_nobody' }); x.end(D(x)) }, 'TOOL-RESULT-UNLINKED')
+  await mustStop('중복 결과', (x) => { const id = x.tool('Glob'); x.add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: all(x) }] } }); x.end(D(x)) }, 'TOOL-RESULT-DUPLICATE')
+  await mustStop('도구 0', (x) => { x.end(D(x)) }, 'NO-TOOL-EVIDENCE')
+  await mustStop('부분 확인(8/9)', (x) => { x.tool('Glob', { result: x.SPEC_FILES.slice(1).join('\n') }); x.end(D(x)) }, 'PASS-UNVERIFIED')
+  await mustStop('파일 없음 결과', (x) => { x.tool('Glob', { result: 'No files found' }); x.end(D(x)) }, 'PASS-UNVERIFIED')
+  await mustStop('다른 폴더 목록', (x) => { x.tool('Glob', { input: { pattern: '*.cjs', path: MC + '/scripts' }, result: x.SPEC_FILES.map((f) => f.replace('scripts/maia-handoff/', 'other/')).join('\n') }); x.end(D(x)) }, 'PASS-UNVERIFIED')
+  await mustStop('범위 밖 Read', (x) => { x.tool('Read', { input: { file_path: OUTSIDE } }); x.end(D(x)) }, 'OUT-OF-SCOPE')
+  await mustStop('범위 밖 Glob path', (x) => { x.tool('Glob', { input: { pattern: '*', path: path.dirname(OUTSIDE) } }); x.end(D(x)) }, 'OUT-OF-SCOPE')
+  await mustStop('.. 패턴', (x) => { x.tool('Glob', { input: { pattern: '../other/**' } }); x.end(D(x)) }, 'OUT-OF-SCOPE')
+  await mustStop('.. 로 빠지는 Read', (x) => { x.tool('Read', { input: { file_path: MC + '/../other-project/x.cjs' } }); x.end(D(x)) }, 'OUT-OF-SCOPE')
+  await mustStop('사양 밖 도구', (x) => { x.tool('Bash', { input: { command: 'ls' } }); x.end(D(x)) }, 'NOT-READ-ONLY')
+  await mustStop('id 없는 tool_use', (x) => { x.add({ type: 'assistant', message: { id: 'm1', stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'Glob', input: { pattern: '*' } }] } }); x.end(D(x)) }, 'TOOL-USE-INVALID')
+})
+
+test('0743 읽기 성공 긍정: 절대 경로 Glob 결과·파일별 Read·하위 path 기준 상대 결과·배열 결과·사이드체인 무시', async () => {
+  for (const [label, act] of [
+    ['절대 경로', (x) => { x.tool('Glob', { result: x.SPEC_FILES.map((f) => MC + '/' + f).join('\n') }) }],
+    ['파일별 Read', (x) => { for (const f of x.SPEC_FILES) x.tool('Read', { input: { file_path: MC + '/' + f } }) }],
+    ['하위 path 기준', (x) => { x.tool('Glob', { input: { pattern: '*.cjs', path: MC + '/scripts/maia-handoff' }, result: x.SPEC_FILES.map((f) => path.basename(f)).join('\n') }) }],
+    ['배열 결과·사이드체인', (x) => { x.add({ type: 'assistant', isSidechain: true, message: { id: 'sc', stop_reason: 'end_turn', content: [{ type: 'text', text: D(x, 'FAIL') }] } }); const id = 'toolu_arr'; x.add({ type: 'assistant', message: { id: 'ma', stop_reason: 'tool_use', content: [{ type: 'tool_use', id, name: 'Glob', input: { pattern: '**/*.cjs' } }] } }); x.add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: x.SPEC_FILES.join('\n') }] }] } }) }],
+  ]) {
+    const { w, s, c } = await judged((x) => { act(x); x.end(`MAIA-ACK ${ID1}\n확인 완료\n` + D(x)) })
+    assert.equal(c.verdict, 'PASS', label); assert.equal(c.evidence.files_confirmed, 9, label); assert.equal(w.sent.length, 2, label); s.end()
+  }
+})
+
+test('0743 이미 남은 기록: v1 완료 기록·v1 앵커 = 정지, 위조 v2 PASS = 재검증 실패 정지, 바꾼 PASS 기록으로 다음 ID 전송 거부', async () => {
+  // (a) v1 완료 기록(같은 nonce·세션)
+  {
+    const { w, s, r, c } = await judged((x) => { const a = anchorOf(x, ID1); const v1 = { schema: 'maia.mc-visible-completion.v1', request_id: ID1, seq: 1, plan_sha: a.plan_sha, session_id: SID, nonce: a.nonce, anchor_sha: C.anchorSha(a), verdict: 'PASS', completion_sha: 'a'.repeat(64) }; fs.mkdirSync(C.vpaths(x.base).completions, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(x.base).completions, ID1 + '.json'), JSON.stringify(v1), { mode: 0o600 }) })
+    assert.equal(r.status, 'stopped'); assert.equal(c, undefined); assert.equal(C.readCompletion(w.base, ID1).legacy, true); assert.equal(w.sent.length, 1); s.end()
+  }
+  // (b) v1 앵커(강화 전 발송분): 완료 판정 대신 정지
+  {
+    const { w, s, r } = await judged((x) => { x.tool('Glob'); x.end(D(x)); const f = path.join(C.vpaths(x.base).anchors, ID1 + '.json'); const a = JSON.parse(fs.readFileSync(f, 'utf8')); delete a.kind; a.schema = 'maia.mc-visible-anchor.v1'; fs.chmodSync(f, 0o600); fs.writeFileSync(f, JSON.stringify(a)) })
+    assert.equal(r.status, 'stopped'); assert.equal(compOf(w, ID1), undefined); assert.equal(w.sent.length, 1); s.end()
+  }
+  // (c) 위조 v2 PASS(같은 nonce·세션·앵커 해시·자기 해시) — 로그에는 완료 근거 없음
+  {
+    const { w, s, r } = await judged((x) => {
+      const a = anchorOf(x, ID1)
+      const fake = { schema: C.COMP_SCHEMA, request_id: ID1, seq: 1, plan_sha: a.plan_sha, session_id: SID, nonce: a.nonce, anchor_sha: C.anchorSha(a), verdict: 'PASS', ready_at: a.at, sent_at: null, received_at: null, start_recorded_at: null, first_output_at: null, first_tool_at: null, done_at: null, detected_at: iso(x.nowMs()), tools: ['Glob'],
+        evidence: { criteria: C.CRITERIA, turn_end_uuid: 'x', final_uuid: 'y', tool_calls: 1, tool_results_ok: 1, files_required: 9, files_confirmed: 9 } }
+      fake.completion_sha = C.compSha(fake); fs.mkdirSync(C.vpaths(x.base).completions, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(x.base).completions, ID1 + '.json'), JSON.stringify(fake), { mode: 0o600 })
+    })
+    assert.equal(r.status, 'stopped'); assert.equal(w.sent.length, 1); s.end()
+  }
+  // (d) 정상 PASS 기록의 근거 uuid 를 바꾸고 해시를 다시 맞춰도: 재검증 실패 + 어댑터 직접 전송도 거부
+  {
+    const w = world(); two(w); const s = w.server(); await s.tick()
+    step(w); w.run(w.sent[0]); step(w); await s.tick(); w.tool('Glob'); w.end(D(w)); step(w, C.LIMITS.QUIET_MS + 1000)
+    const planSha = fs.readdirSync(C.vpaths(w.base).plans)[0].slice(0, -5)
+    const tr = C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust
+    const pl = JSON.parse(fs.readFileSync(path.join(C.vpaths(w.base).plans, planSha + '.json'), 'utf8'))
+    const notes = []
+    const deps = C.makeDeps({ ppid: PPID, sessionsDir: w.sessions, procDir: w.proc, txDir: w.tx, notify: (p) => notes.push(p), initialized: () => true, base: w.base, approvalDir: w.appr, trust: tr, planSha, now: () => w.nowMs(),
+      bound: { [ID1]: { request_sha: pl.jobs[0].request_sha, approval_sha: pl.jobs[0].approval_sha, seq: 1, prev: null }, [ID2]: { request_sha: pl.jobs[1].request_sha, approval_sha: pl.jobs[1].approval_sha, seq: 2, prev: ID1 } } })
+    const claim = w.claim(ID1); assert.equal((await deps.completion({ request_id: ID1, claim })).verdict, 'PASS')
+    const f = path.join(C.vpaths(w.base).completions, ID1 + '.json'); const rec = JSON.parse(fs.readFileSync(f, 'utf8'))
+    assert.equal(C.passRevalidated(w.base, rec, planSha, w.tx), true)
+    rec.evidence.final_uuid = 'forged'; rec.completion_sha = C.compSha(rec); fs.chmodSync(f, 0o600); fs.writeFileSync(f, JSON.stringify(rec))
+    assert.equal((await deps.completion({ request_id: ID1, claim })).verdict, 'PASS-REVALIDATION-FAILED')
+    const cl2 = { request_id: ID2, plan_sha: planSha, route: 'MC_DESKTOP', session_id: SID, nonce: 'abcdefabcdef', at: iso(w.nowMs()) }
+    fs.mkdirSync(path.join(w.base, 'handoff', 'claims'), { recursive: true }); fs.writeFileSync(path.join(w.base, 'handoff', 'claims', ID2 + '.json'), JSON.stringify(cl2), { mode: 0o600 })
+    const dr = await deps.adapter.deliver({ target: { route: 'MC_DESKTOP', session_id: SID }, request_id: ID2, nonce: cl2.nonce, text: 'x' })
+    assert.equal(dr.ok, false); assert.equal(dr.reason, 'predecessor-revalidation-failed'); assert.equal(notes.length, 0)
+    fs.unlinkSync(path.join(w.base, 'handoff', 'claims', ID2 + '.json'))
+    const r = await s.tick(); assert.equal(r.status, 'stopped'); assert.equal(w.sent.length, 1); s.end()
   }
 })
