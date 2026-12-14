@@ -184,16 +184,64 @@ test('상한·kill switch·pin 없음', async () => {
   fs.writeFileSync(c.p.kill, ''); assert.equal((await L.tick(c.opt())).status, 'killed')
 })
 
-test('CLI: 스위치 없으면 tick 무동작(2); owner 표지가 있어도 승인 사슬 없으면 approve·pin 거부(4); selftest 는 쓰기 없음', () => {
+// ---- CLI 시험 seam (시험 전용 · 보안 샌드박스 아님) ----
+// CLI 기본값(허용 호스트·저장소·워렌 승인 폴더)은 운영 절대경로라 가짜 HOME 만으로는 격리되지 않는다 —
+// 운영 증거가 실제로 유효한 PC 에서는 음성 시험이 진짜 승인으로 pin 에 성공해 버린다(2026-12-14 14:37 tick 실측).
+// 운영 코드는 건드리지 않고, 자식 프로세스 preload 가 내보낸 live-guard.readWarrenApproval 을 "원본 검증기 + 명시적 빈 임시 warrenDir"
+// 로 감싼다(호출자가 준 warrenDir·운영 경로는 무시). fs 전반은 가로채지 않는다. 설정이 빠지면 운영 경로로 새지 않고 즉시 실패한다.
+// CLI 시험은 반드시 cliNode() 만 쓴다.
+const SEAM_SRC = `'use strict'
+const path = require('path')
+const dir = process.env.MAIA_TEST_EMPTY_WARREN
+if (!dir || !path.isAbsolute(dir) || !process.env.MAIA_TEST_GUARD_FILE) throw new Error('test-seam-misconfigured')
+const G = require(process.env.MAIA_TEST_GUARD_FILE)
+if (typeof G.readWarrenApproval !== 'function') throw new Error('test-seam-target-missing')
+const orig = G.readWarrenApproval
+G.readWarrenApproval = (o) => orig({ ...o, warrenDir: dir })
+`
+// node --require <seam> <script> args — HOME = 임시 폴더, 워렌 승인 폴더 = 비어 있는 임시 폴더
+function cliNode(home, argv, env) {
+  const d = tmp('maia-lr-seam-'); const pre = path.join(d, 'seam.cjs'); const empty = path.join(d, 'empty-warren')
+  fs.mkdirSync(empty); fs.writeFileSync(pre, SEAM_SRC)
+  const e = { ...process.env }; delete e.MAIA_LIVE_RUNNER_ENABLE; delete e.MAIA_LIVE_APPROVE
+  const r = spawnSync(process.execPath, ['--require', pre, ...argv], { env: { ...e, HOME: home, MAIA_TEST_GUARD_FILE: path.join(__dirname, 'live-guard.cjs'), MAIA_TEST_EMPTY_WARREN: empty, ...(env || {}) }, encoding: 'utf8' })
+  let json = null; try { json = JSON.parse(String(r.stdout).trim().split('\n').pop()) } catch (err) {}
+  return { r, json, empty }
+}
+const RUNNER_CLI = path.join(__dirname, 'live-runner.cjs')
+
+test('CLI: 스위치 없으면 tick 무동작(2); owner 표지가 있어도 승인 사슬 없으면 approve·pin 거부(4); selftest 는 쓰기 없음 — 운영 승인 증거 격리', () => {
   const home = tmp('maia-lr-home-')
-  const env = { ...process.env, HOME: home }; delete env.MAIA_LIVE_RUNNER_ENABLE; delete env.MAIA_LIVE_APPROVE
-  const f = path.join(__dirname, 'live-runner.cjs')
-  let r = spawnSync(process.execPath, [f, 'tick'], { env, encoding: 'utf8' }); assert.equal(r.status, 2)
-  r = spawnSync(process.execPath, [f, 'approve', '--kind', KIND], { env, encoding: 'utf8' }); assert.equal(r.status, 2)
-  r = spawnSync(process.execPath, [f, 'approve', '--kind', KIND], { env: { ...env, MAIA_LIVE_APPROVE: 'owner' }, encoding: 'utf8' }); assert.equal(r.status, 4); assert.match(r.stdout, /not-pinned/)
-  r = spawnSync(process.execPath, [f, 'pin'], { env: { ...env, MAIA_LIVE_APPROVE: 'owner' }, encoding: 'utf8' }); assert.equal(r.status, 4)
-  r = spawnSync(process.execPath, [f, 'selftest'], { env, encoding: 'utf8' }); assert.equal(r.status, 0)
+  const own = { MAIA_LIVE_APPROVE: 'owner' }
+  let x = cliNode(home, [RUNNER_CLI, 'tick']); assert.equal(x.r.status, 2)
+  x = cliNode(home, [RUNNER_CLI, 'approve', '--kind', KIND]); assert.equal(x.r.status, 2)
+  x = cliNode(home, [RUNNER_CLI, 'approve', '--kind', KIND], own); assert.equal(x.r.status, 4); assert.equal(x.json.reason, 'not-pinned')
+  // 워렌 승인 폴더가 비어 있는 임시 폴더로 고정된다 → 이 PC 에 운영 승인이 유효해도 pin 은 반드시 거부된다(성공 경로 없음)
+  x = cliNode(home, [RUNNER_CLI, 'pin'], own); assert.equal(x.r.status, 4); assert.equal(x.json.status, 'rejected')
+  assert.match(x.json.reason, /^(host-not-allowed|repo-not-allowed|repo-head|manifest-unreadable|owner-evidence-[a-z-]+|warren-approval-missing)$/)
+  x = cliNode(home, [RUNNER_CLI, 'selftest']); assert.equal(x.r.status, 0)
   assert.ok(!fs.existsSync(path.join(home, '.maia', 'live-runner', 'queue')) && !fs.existsSync(path.join(home, '.maia', 'live-runner', 'pin.json')))
+  assert.ok(!fs.existsSync(path.join(home, '.maia', 'live-runner', 'pin.sha256')) && !fs.existsSync(path.join(home, '.maia', 'live-runner', 'pin.head')))
+})
+
+test('CLI 시험 seam 자체 증명: 유효한 합성 승인이 호출자가 준 warrenDir 에 있어도 자식에서는 빈 임시 폴더로 덮여 거부된다', () => {
+  const c = ctx(); c.writeWarren()
+  const opts = { warrenDir: c.warren, commit: c.head(), project: 'MC', host: 'H', repo: c.repo, kinds: [KIND], manifestSha: G.manifest(c.repo, PIN_FILES).manifest_sha,
+    ownerEvidenceSha: G.sha(fs.readFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL))), nowMs: Date.now() }
+  assert.equal(G.readWarrenApproval(opts).err, undefined) // 대조군: seam 없이는 같은 입력이 유효 → 아래 거부는 seam 때문
+  const probe = path.join(tmp('maia-lr-probe-'), 'probe.cjs')
+  fs.writeFileSync(probe, "const G = require(process.env.MAIA_TEST_GUARD_FILE); console.log(JSON.stringify({ err: G.readWarrenApproval(JSON.parse(process.env.PROBE_OPTS)).err || null }))\n")
+  const x = cliNode(tmp('maia-lr-home-'), [probe], { PROBE_OPTS: JSON.stringify(opts) })
+  assert.equal(x.r.status, 0, x.r.stderr); assert.deepEqual(x.json, { err: 'warren-approval-missing' })
+  assert.notEqual(x.empty, c.warren); assert.deepEqual(fs.readdirSync(x.empty), [])
+  // 설정이 빠지면 운영 경로로 새지 않고 즉시 실패(fail-closed)
+  const bad = spawnSync(process.execPath, ['--require', path.join(path.dirname(x.empty), 'seam.cjs'), probe], { env: { ...process.env, HOME: tmp('maia-lr-home-'), MAIA_TEST_GUARD_FILE: path.join(__dirname, 'live-guard.cjs'), MAIA_TEST_EMPTY_WARREN: '' }, encoding: 'utf8' })
+  assert.notEqual(bad.status, 0); assert.match(bad.stderr, /test-seam-misconfigured/)
+})
+
+test('정적 회귀: 이 시험 파일은 runner CLI 를 가드 없이 직접 spawn 하지 않는다(운영 승인 증거 사용 방지)', () => {
+  const me = fs.readFileSync(__filename, 'utf8')
+  assert.ok(!/spawnSync\(process\.execPath,\s*\[\s*(f|RUNNER_CLI|path\.join\(__dirname,\s*'live-runner\.cjs'\))\s*,/.test(me), 'unguarded runner CLI spawn')
 })
 
 test('정적 경계: 금지 경로 없음, unit 은 pin 사전 확인·Persistent 없음·approve 표지 없음, 모든 사용자 스캔 없음', () => {
