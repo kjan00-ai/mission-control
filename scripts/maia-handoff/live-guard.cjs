@@ -127,6 +127,7 @@ function liveReason(e, t) {
 const PIN_FILES = Object.freeze([
   'scripts/maia-handoff/live-runner.cjs', 'scripts/maia-handoff/live-guard.cjs', 'scripts/maia-handoff/autopilot.cjs', 'scripts/maia-handoff/handoff-bus.cjs',
   'scripts/maia-handoff/next-link.cjs', 'scripts/maia-handoff/slot-waiter.cjs', 'scripts/maia-handoff/slot-cli.cjs',
+  'scripts/maia-handoff/standing-batch.cjs', 'scripts/maia-handoff/approved-bridge.cjs',
   'ops/systemd-user/maia-live-runner.service', 'ops/systemd-user/maia-live-runner.timer', 'docs/multiagent/approvals/2026-12-14-mc-live-owner-scope.json',
 ])
 function manifest(repo, files) {
@@ -139,10 +140,39 @@ function manifest(repo, files) {
 const OWNER_EVIDENCE_REL = 'docs/multiagent/approvals/2026-12-14-mc-live-owner-scope.json'
 const OWNER_FIELDS = ['authority', 'forbidden', 'host', 'kinds', 'max_daily_runs', 'project', 'repo', 'requires', 'schema', 'source_instructions', 'tz', 'valid_date']
 const kstDate = (ms) => new Date(ms + 9 * HOUR).toISOString().slice(0, 10)
-// 오늘(KST) 날짜의 좁은 범위 승인인지. 반환: { ev, sha } 또는 { err }
+// 상시 범위 증거(대안 버전): 날짜 1일 대신 명시적 유효 구간(최대 7일, 자정 통과 가능). 같은 경로·같은 manifest 고정을 쓰므로 자동 갱신은 없다 —
+// 구간이 끝나면 거부, 내용이 바뀌면 sha 가 달라져 pin·워렌 승인과 어긋난다. 종류는 고정 1개뿐, 알 수 없는 필드·추가 필드는 거부.
+const STANDING_SCHEMA = 'maia.live-owner-scope.standing.v1'
+const STANDING_KIND = 'mc-verify-summary-v1'
+const STANDING_MAX_MS = 7 * 24 * HOUR
+const STANDING_FIELDS = ['authority', 'forbidden', 'host', 'kinds', 'max_daily_runs', 'project', 'repo', 'requires', 'revoked', 'schema', 'source_instructions', 'tz', 'valid_from', 'valid_until']
+const STANDING_MAX_DAILY = 4 // runner LIMITS.MAX_DAILY_RUNS 와 같은 하드 상한(여기서 높일 수 없다)
+const STANDING_FORBIDDEN = Object.freeze(['arbitrary-prompt', 'shell', 'github-push-pr-merge', 'deploy', 'other-projects', 'production-db', 'permission-relaxation', 'user-privilege-change'])
+const STANDING_REQUIRES = Object.freeze(['warren-approval-same-commit-and-manifest', 'root-l2-before-install', 'owner-sessions-closed'])
+const normTime = (s) => { const ms = Date.parse(s); if (isNaN(ms)) return null; const back = s.endsWith('Z') ? new Date(ms).toISOString().slice(0, 19) + 'Z' : new Date(ms + 9 * HOUR).toISOString().slice(0, 19) + '+09:00'; return back === s ? ms : null }
+const STANDING_TIME_RE =/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|\+09:00)$/
+function checkStanding(e, nowMs, want) {
+  if (Object.keys(e).sort().join() !== STANDING_FIELDS.join() || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul' || e.revoked !== false && e.revoked !== true) return 'owner-evidence-invalid'
+  if (e.revoked === true) return 'owner-evidence-revoked'
+  if (e.project !== want.project || e.host !== want.host || e.repo !== want.repo) return 'owner-evidence-scope'
+  if (!Array.isArray(e.kinds) || e.kinds.length !== 1 || e.kinds[0] !== STANDING_KIND || !want.kinds.includes(STANDING_KIND)) return 'owner-evidence-scope'
+  // 제한 필드는 키 존재만이 아니라 값이 정확해야 한다(기존 대표님 범위의 금지·요건과 동일, 순서까지 고정)
+  if (JSON.stringify(e.forbidden) !== JSON.stringify(STANDING_FORBIDDEN) || JSON.stringify(e.requires) !== JSON.stringify(STANDING_REQUIRES)) return 'owner-evidence-restrictions'
+  if (!Array.isArray(e.source_instructions) || !e.source_instructions.length || e.source_instructions.length > 10 || e.source_instructions.some((s) => typeof s !== 'string' || !s || s !== s.trim() || s.length > 200)) return 'owner-evidence-invalid'
+  if (!Number.isInteger(e.max_daily_runs) || e.max_daily_runs < 1 || e.max_daily_runs > STANDING_MAX_DAILY) return 'owner-evidence-invalid'
+  if (typeof e.valid_from !== 'string' || typeof e.valid_until !== 'string' || !STANDING_TIME_RE.test(e.valid_from) || !STANDING_TIME_RE.test(e.valid_until)) return 'owner-evidence-invalid'
+  const a = normTime(e.valid_from); const v = normTime(e.valid_until) // 달력상 없는 날짜(2월 31일 등)·24시 같은 보정 입력은 거부
+  if (a == null || v == null) return 'owner-evidence-invalid'
+  if (v <= a || v - a > STANDING_MAX_MS) return 'owner-evidence-window'
+  if (nowMs < a) return 'owner-evidence-not-yet-valid'
+  if (nowMs >= v) return 'owner-evidence-expired'
+  return null
+}
+// 오늘(KST) 날짜의 좁은 범위 승인(기존) 또는 상시 범위 증거(대안)인지. 반환: { ev, sha } 또는 { err }
 function readOwnerEvidence(repo, nowMs, want) {
   let raw; try { raw = fs.readFileSync(path.join(repo, OWNER_EVIDENCE_REL)) } catch (e) { return { err: 'owner-evidence-missing' } }
   let e; try { e = JSON.parse(raw) } catch (err) { return { err: 'owner-evidence-invalid' } }
+  if (e && typeof e === 'object' && e.schema === STANDING_SCHEMA) { const bad = checkStanding(e, nowMs, want); return bad ? { err: bad } : { ev: e, sha: sha(raw) } }
   if (!e || Object.keys(e).sort().join() !== OWNER_FIELDS.join() || e.schema !== 'maia.live-owner-scope.v1' || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul') return { err: 'owner-evidence-invalid' }
   if (e.project !== want.project || e.host !== want.host || e.repo !== want.repo || !Array.isArray(e.kinds) || !e.kinds.length || e.kinds.some((k) => !want.kinds.includes(k))) return { err: 'owner-evidence-scope' }
   if (e.valid_date !== kstDate(nowMs)) return { err: 'owner-evidence-not-today' }
@@ -168,4 +198,4 @@ function readWarrenApproval(o) {
   return { w, sha: sha(raw), file: f }
 }
 
-module.exports = { OWNER_PATHS, GATE, ownerGate, isMc, PIN_FILES, manifest, OWNER_EVIDENCE_REL, readOwnerEvidence, kstDate, WARREN_DIR, warrenFile, readWarrenApproval, sha }
+module.exports = { OWNER_PATHS, GATE, ownerGate, isMc, PIN_FILES, manifest, OWNER_EVIDENCE_REL, readOwnerEvidence, STANDING_SCHEMA, STANDING_FIELDS, STANDING_FORBIDDEN, STANDING_REQUIRES, kstDate, WARREN_DIR, warrenFile, readWarrenApproval, sha }

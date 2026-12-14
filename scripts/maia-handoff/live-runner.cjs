@@ -28,7 +28,7 @@ const DEFAULT_BASE = path.join(os.homedir(), '.maia', 'live-runner')
 const LIMITS = Object.freeze({
   DEFAULT_TTL_MIN: 360, MAX_TTL_MIN: 1440, FUTURE_TOL_MS: 5 * 60 * 1000, CLOCK_BACK_TOL_MS: 2 * 60 * 1000,
   MAX_DAILY_RUNS: 4, HALT_AFTER_FAILS: 2, MAX_QUEUE_SCAN: 50, MAX_REQ_BYTES: 4096,
-  START_TIMEOUT_MS: 60 * 1000, RUN_TIMEOUT_MS: 150 * 1000, CHECK_TIMEOUT_MS: 240 * 1000, SUMMARY_MAX_CHARS: 600,
+  START_TIMEOUT_MS: 60 * 1000, RUN_TIMEOUT_MS: 150 * 1000, CHECK_TIMEOUT_MS: 240 * 1000, SUMMARY_MAX_CHARS: 600, GUARD_TIMEOUT_MS: 30 * 1000,
 })
 
 // ---- 고정 작업 카탈로그 (초기 허용: MC 자신 검증 결과 요약 1개) ----
@@ -54,11 +54,69 @@ const reqSha = (r) => sha(JSON.stringify(REQ_FIELDS.filter((k) => k !== 'request
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { return e.code === 'ENOENT' ? undefined : null } }
 const realOr = (p) => { try { return fs.realpathSync(p) } catch (e) { return null } }
 const ymd = (ms) => G.kstDate(ms).replace(/-/g, '')
+// 존재 확인: true / false(ENOENT) / null(그 밖의 오류 = 판정 불가 → 호출자는 fail-closed)
+const probe = (f) => { try { fs.lstatSync(f); return true } catch (e) { return e.code === 'ENOENT' ? false : null } }
+// 디렉터리 항목 내구성: 파일 fsync 만으로는 전원 손실 시 디렉터리 항목이 사라질 수 있다 → 디렉터리 fd 를 fsync. 실패 = 내구성 미확인(false)
+function fsyncDir(dir) {
+  let fd = null
+  try { fd = fs.openSync(dir, 'r'); fs.fsyncSync(fd); return true } catch (e) { return false } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+}
+// 큐 요청 원문: 심볼릭 링크·비정규 파일·크기 초과·읽기 오류는 모두 null (O_NOFOLLOW 로 열어 검사와 읽기 사이 교체도 거부)
+function readReq(file) {
+  let fd = null
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    const s = fs.fstatSync(fd); if (!s.isFile() || s.size > LIMITS.MAX_REQ_BYTES) return null
+    return fs.readFileSync(fd, 'utf8')
+  } catch (e) { return null } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+}
+// 독점 생성의 내구성(claim·보류·결과·종결 기록 공통): 기록(파일 fsync 포함) → 항목이 든 디렉터리 fsync → 그 상위(디렉터리를 이번에 만들었을 수 있는 자리) fsync → 존재 재확인.
+// 하나라도 어긋나면 ok:false(내구성 미확인). created:false 는 이미 있는 항목(덮어쓰지 않음)이며 같은 절차로 내구성을 확인한다. hf: 시험용 주입 { write, fsyncDir }.
+function createDurable(file, rec, hf) {
+  hf = hf || {}
+  let created
+  try { created = (hf.write || B.writeExclusive)(file, rec) } catch (e) { return { ok: false } }
+  const sync = (d) => { try { return !!(hf.fsyncDir || fsyncDir)(d) } catch (e) { return false } }
+  const dir = path.dirname(file)
+  if (!sync(dir) || !sync(path.dirname(dir))) return { ok: false }
+  if (probe(file) !== true) return { ok: false }
+  return { ok: true, created: !!created }
+}
+// 영구 보류 표지: 기존 보류는 언제나 존중하며 덮어쓰지 않는다.
+const setHoldDurable = (p, rec, o) => createDurable(p.failHold, rec, o && o.holdFs)
+// 상태 파일 내구 기록(일일 예산 예약용): 임시 파일 fsync → rename → 디렉터리 fsync → 다시 읽어 일일 횟수가 보이는지 확인. 하나라도 어긋나면 false. hf: 시험용 { state, fsyncDir }.
+function writeStateDurable(file, obj, hf) {
+  hf = hf || {}
+  try {
+    if (hf.state) hf.state(file, obj)
+    else {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+      const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
+      const fd = fs.openSync(tmp, 'wx', 0o600)
+      try { fs.writeSync(fd, JSON.stringify(obj, null, 1)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+      fs.renameSync(tmp, file)
+    }
+    if (!(hf.fsyncDir || fsyncDir)(path.dirname(file))) return false
+    const back = readJson(file)
+    return !!back && !!back.daily && !!obj.daily && back.daily.date === obj.daily.date && back.daily.runs === obj.daily.runs
+  } catch (e) { return false }
+}
+// 마감 시각: 대표님 증거(상시형 valid_until / 날짜형은 그 KST 날의 끝). 해석 불가 = NaN → 호출자가 거부로 처리
+const ownerEnd = (ev) => ev.valid_until ? Date.parse(ev.valid_until) : Date.parse(ev.valid_date + 'T00:00:00+09:00') + 24 * 3600e3
 
 function paths(base) {
   return { base, queue: path.join(base, 'queue'), claims: path.join(base, 'claims'), outcomes: path.join(base, 'outcomes'), results: path.join(base, 'results'),
     execSessions: path.join(base, 'exec-sessions'), log: path.join(base, 'log'), state: path.join(base, 'state.json'), lock: path.join(base, 'tick.lock'),
-    kill: path.join(base, 'KILL'), halt: path.join(base, 'HALT'), pin: path.join(base, 'pin.json'), pinSums: path.join(base, 'pin.sha256'), pinHead: path.join(base, 'pin.head') }
+    kill: path.join(base, 'KILL'), halt: path.join(base, 'HALT'), failHold: path.join(base, 'FAIL-HOLD'), pin: path.join(base, 'pin.json'), pinSums: path.join(base, 'pin.sha256'), pinHead: path.join(base, 'pin.head') }
+}
+// 정지 표지: KILL·HALT·FAIL-HOLD. ownId 와 같은 작업이 스스로 만든 검증된-FAIL 보류만 그 작업의 요약 1회 발송을 막지 않는다(다른 작업·손상 표지는 모두 정지).
+// 표지 존재 확인 오류(ENOENT 외)는 '표지 없음'이 아니라 정지: 'stop-marker-unprobeable'.
+function stopMarker(p, ownId) {
+  const k = probe(p.kill); if (k === null) return 'stop-marker-unprobeable'; if (k) return 'kill-switch'
+  const h0 = probe(p.halt); if (h0 === null) return 'stop-marker-unprobeable'; if (h0) return 'halted'
+  const f = probe(p.failHold); if (f === null) return 'stop-marker-unprobeable'
+  if (f) { const h = readJson(p.failHold); return h && ownId && h.reason === 'verified-fail' && h.request_id === ownId ? null : 'verified-fail-hold' }
+  return null
 }
 function writeAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
@@ -188,19 +246,44 @@ function approve(o) {
 function revoke(o) {
   const p = paths(o.base || DEFAULT_BASE)
   if (!REQ_RE.test(o.requestId || '')) return { status: 'rejected', reason: 'request-id' }
-  if (fs.existsSync(path.join(p.claims, o.requestId + '.json'))) return { status: 'rejected', reason: 'already-claimed' }
+  if (probe(path.join(p.claims, o.requestId + '.json')) !== false) return { status: 'rejected', reason: 'already-claimed' }
   return B.writeExclusive(path.join(p.outcomes, o.requestId + '.json'), { request_id: o.requestId, outcome: 'revoked', at: B.utcNow() }) ? { status: 'revoked' } : { status: 'rejected', reason: 'outcome-exists' }
+}
+
+// ---- 2.5) 정확 선택 (MC-STANDING-ENTRY-1722, standing-batch 전용) ----
+// tick({ only }): 큐를 훑지 않고 계획이 못 박은 요청 1건만 본다. 호출자가 큐를 걸러 주는 방식이 아니라 tick 잠금 안에서 요청 ID·원문 sha·승인 필드가 같을 때만 통과한다.
+// 어긋나면 outcome 을 만들지 않고 held 로만 돌려준다(요청은 소비되지 않는다). 다른 큐 항목은 읽지도 거부·만료 기록도 만들지 않는다.
+const SEL_FIELDS = ['commit', 'kind', 'manifest_sha', 'owner_evidence_sha', 'raw_sha', 'request_id', 'request_sha', 'spec_sha', 'warren_approval_sha']
+const HEX64 = /^[0-9a-f]{64}$/
+function validSelection(s) {
+  return !!s && typeof s === 'object' && !Array.isArray(s) && Object.keys(s).sort().join() === SEL_FIELDS.join() && REQ_RE.test(s.request_id) && !!CATALOG[s.kind] && /^[0-9a-f]{40}$/.test(s.commit) &&
+    ['manifest_sha', 'owner_evidence_sha', 'raw_sha', 'request_sha', 'spec_sha', 'warren_approval_sha'].every((k) => HEX64.test(s[k]))
+}
+function selectionMismatch(s, raw) {
+  if (raw == null) return 'selected-unreadable'
+  if (sha(raw) !== s.raw_sha) return 'selected-digest-mismatch'
+  let r = null; try { r = JSON.parse(raw) } catch (e) {}
+  if (!r || typeof r !== 'object') return 'selected-unreadable'
+  for (const k of ['request_id', 'request_sha', 'kind', 'commit', 'manifest_sha', 'owner_evidence_sha', 'warren_approval_sha', 'spec_sha']) if (r[k] !== s[k]) return 'plan-mismatch'
+  return null
 }
 
 // ---- 3) tick ----
 async function tick(o) {
   const nowFn = o.now || Date.now
   const p = paths(o.base || DEFAULT_BASE)
+  const only = o.only == null ? null : o.only
+  if (only && !validSelection(only)) return { status: 'held', reason: 'selection-invalid' } // 쓰기·잠금 이전에 닫힘
+  // 정확 선택 모드는 기동 직전 재검증 훅(preLaunchGuard)이 없으면 시작하지 않는다(가드를 생략하는 길 없음). 쓰기·잠금 이전에 닫힘.
+  if (only && typeof o.preLaunchGuard !== 'function') return { status: 'held', reason: 'selection-guard-missing' }
   const tickId = 'TICK-' + crypto.randomBytes(5).toString('hex')
   fs.mkdirSync(p.base, { recursive: true, mode: 0o700 })
   const log = logger(p, tickId, nowFn)
-  if (fs.existsSync(p.kill)) { log('kill-switch'); return { status: 'killed' } }
-  if (fs.existsSync(p.halt)) { log('halted'); return { status: 'halted' } }
+  // 검증된 FAIL 뒤의 영구 보류: 대표님이 FAIL-HOLD 파일을 직접 치우기 전에는 큐에 승인 요청이 남아 있어도 다음 작업을 시작하지 않는다. 표지 확인 오류는 정지.
+  { const sm = stopMarker(p, null)
+    if (sm === 'kill-switch') { log('kill-switch'); return { status: 'killed' } }
+    if (sm === 'halted') { log('halted'); return { status: 'halted' } }
+    if (sm) { log('hold', { reason: sm }); return { status: 'held', reason: sm } } }
   const e = envOf(o)
   if (!e.hosts.includes(e.host)) { log('host-not-allowed'); return { status: 'rejected', reason: 'host-not-allowed' } }
   // 무결성: pin 없음 = 아무것도 안 함. HEAD·파일이 pin 과 다르면 즉시 HALT.
@@ -210,10 +293,18 @@ async function tick(o) {
   let bad = integrity(o, pinRec); if (bad) return halt(bad)
   const lk = A.acquireLock(p.lock); if (!lk.ok) { log('concurrent-tick'); return { status: 'held', reason: 'concurrent-tick' } }
   try {
-    const st = readJson(p.state) || {}
+    // 잠금을 잡은 뒤 정지 표지 재확인(잠금 전 확인과 사이에 생긴 KILL·HALT·FAIL-HOLD)
+    const sm0 = stopMarker(p, null); if (sm0) { log('hold', { reason: sm0 }); return { status: 'held', reason: sm0 } }
+    // 상태 파일이 있는데 읽을 수 없으면(손상·잘림) 일일 예산을 0 으로 되돌리지 않고 정지한다
+    const st0 = readJson(p.state); if (st0 === null) { log('hold', { reason: 'state-unreadable' }); return { status: 'held', reason: 'state-unreadable' } }
+    const st = st0 || {}
     const nowMs = nowFn()
     if (st.last_tick_at && nowMs < Date.parse(st.last_tick_at) - LIMITS.CLOCK_BACK_TOL_MS) { log('hold', { reason: 'clock-regressed' }); return { status: 'held', reason: 'clock-regressed' } }
     st.last_tick_at = B.utcNow(Math.max(nowMs, st.last_tick_at ? Date.parse(st.last_tick_at) : 0))
+    // 중단된 claim 복구(큐 스캔과 무관, claims/ 직접): 보류 표지를 내구적으로 남기고 확인한 뒤에만 종결 기록. 읽기 오류·보류 미확인은 이 tick 정지.
+    const rc = recoverOrphans(p, st, nowMs, log, o)
+    if (!rc.ok) { writeAtomic(p.state, st); log('hold', { reason: rc.reason }); return { status: 'held', reason: rc.reason, ...(rc.request_id ? { request_id: rc.request_id } : {}) } }
+    const orphan = rc.orphans > 0
     // 승인 사슬이 지금도 유효하고 pin 과 같은가(오늘의 대표님 증거·워렌 승인 철회·변경 감지). 아니면 보류.
     const c = approvalChain({ ...o, repo: pinRec.repo }, nowMs)
     const chainBad = c.err || (c.warren.sha !== pinRec.warren_approval_sha || c.owner.sha !== pinRec.owner_evidence_sha ? 'approval-not-pinned' : null)
@@ -223,22 +314,26 @@ async function tick(o) {
     if (st.owner_fp !== gate.fp) { const prev = st.owner_fp; st.owner_fp = gate.fp; if (gate.ok) gate = { ok: false, reason: prev ? 'owner-list-changed' : 'owner-list-unconfirmed' } }
     writeAtomic(p.state, st)
     // 큐
-    let names; try { names = fs.readdirSync(p.queue).filter((n) => n.endsWith('.json')).sort().slice(0, LIMITS.MAX_QUEUE_SCAN) } catch (err) { names = [] }
-    let pick = null
+    // 정확 선택(only)이면 그 한 파일만 본다(큐 디렉터리를 읽지 않음). 평소(only 없음)는 기존 그대로.
+    let names
+    if (only) names = [only.request_id + '.json']
+    else { try { names = fs.readdirSync(p.queue).filter((n) => n.endsWith('.json')).sort().slice(0, LIMITS.MAX_QUEUE_SCAN) } catch (err) { names = [] } }
+    let pick = null; let selReason = null
+    const heldSel = (reason) => { log('hold', { request: only.request_id, reason }); return { status: 'held', reason, request_id: only.request_id } }
     for (const n of names) {
       const id = n.slice(0, -5)
-      if (fs.existsSync(path.join(p.outcomes, n))) continue
-      if (fs.existsSync(path.join(p.claims, n))) {
-        if (B.writeExclusive(path.join(p.outcomes, n), { request_id: id, outcome: 'failed', reason: 'interrupted-unconfirmed', at: B.utcNow(nowMs) })) { bumpFail(p, st, log); log('fail', { request: id, reason: 'interrupted-unconfirmed' }) }
-        continue
-      }
-      let raw = null; try { const s = fs.lstatSync(path.join(p.queue, n)); if (s.isFile() && s.size <= LIMITS.MAX_REQ_BYTES) raw = fs.readFileSync(path.join(p.queue, n), 'utf8') } catch (err) {}
+      // outcome·claim 이 이미 있거나 판정 불가이면 건너뜀(중단 claim 은 위 recoverOrphans 가 처리 — 여기서는 어떤 경우에도 재발송 대상이 되지 않는다)
+      if (probe(path.join(p.outcomes, n)) !== false || probe(path.join(p.claims, n)) !== false) { if (only) return heldSel('selected-consumed'); continue }
+      const raw = readReq(path.join(p.queue, n))
+      if (only) { const mm = selectionMismatch(only, raw); if (mm) return heldSel(mm) }
       let r = null; try { r = raw && JSON.parse(raw) } catch (err) {}
       const vb = validateRequest(r, n, pinRec, nowMs)
-      if (vb) { const oc = vb === 'expired' ? 'expired' : 'rejected'; if (B.writeExclusive(path.join(p.outcomes, n), { request_id: id, outcome: oc, reason: vb, at: B.utcNow(nowMs) })) log(oc, { request: id, reason: vb }); continue }
-      if (!pick) pick = { id, r }
+      if (vb) { const oc = vb === 'expired' ? 'expired' : 'rejected'; if (B.writeExclusive(path.join(p.outcomes, n), { request_id: id, outcome: oc, reason: vb, at: B.utcNow(nowMs) })) log(oc, { request: id, reason: vb }); selReason = vb; continue }
+      if (!pick) pick = { id, r, raw }
     }
+    if (!pick && only) return heldSel('selected-' + (selReason || 'not-dispatchable'))
     if (!pick) { log('idle', { reason: 'queue-empty', gate: gate.reason, chain: chainBad || 'ok' }); return { status: 'idle', reason: 'queue-empty', gate: gate.reason } }
+    if (orphan || probe(p.failHold) !== false) { log('hold', { request: pick.id, reason: 'verified-fail-hold' }); return { status: 'held', reason: 'verified-fail-hold', request_id: pick.id } }
     if (chainBad) { log('hold', { request: pick.id, reason: chainBad }); return { status: 'held', reason: chainBad, request_id: pick.id } }
     if (!gate.ok) { log('hold', { request: pick.id, reason: gate.reason, holds: (gate.holds || []).length }); return { status: 'held', reason: gate.reason, request_id: pick.id } }
     const day = ymd(nowMs); if (!st.daily || st.daily.date !== day) st.daily = { date: day, runs: 0 }
@@ -253,12 +348,19 @@ async function tick(o) {
     const sid = crypto.randomUUID()
     const txDir = o.execTranscriptsDir || A.transcriptsDirFor(repo)
     if (fs.existsSync(path.join(txDir, sid + '.jsonl'))) { log('hold', { request: pick.id, reason: 'exec-session-exists' }); return { status: 'held', reason: 'exec-session-exists', request_id: pick.id } }
-    if (!B.writeExclusive(path.join(p.claims, pick.id + '.json'), { request_id: pick.id, exec_session_id: sid, commit: r.commit, at: B.utcNow(nowMs) })) { log('hold', { request: pick.id, reason: 'do-not-resend' }); return { status: 'held', reason: 'do-not-resend', request_id: pick.id } }
+    // ① 일일 예산 예약(내구) — 검사·claim·발송보다 먼저. 파일·디렉터리 fsync 후 다시 읽어 확인하지 못하면 아무것도 보내지 않고 종결 기록도 만들지 않는다(예약은 소비된 것으로 본다 = 보수적).
+    st.daily.runs++
+    if (!writeStateDurable(p.state, st, o.durFs)) { log('hold', { request: pick.id, reason: 'budget-unwritable' }); return { status: 'held', reason: 'budget-unwritable', request_id: pick.id } }
+    // ② 재발송 방지 claim(내구) — 파일 fsync + claims 디렉터리 + 그 상위(이번에 만들었을 수 있는 항목) fsync + 재확인이 끝나야만 발송한다. 확인 못 하면 발송 0·종결 기록 없음
+    //    (파일이 남아 있으면 다음 tick 의 recoverOrphans 가 보류로 복구, 전원 손실로 사라졌어도 발송은 한 번도 없었다).
+    const cl = createDurable(path.join(p.claims, pick.id + '.json'), { request_id: pick.id, exec_session_id: sid, commit: r.commit, at: B.utcNow(nowMs) }, o.durFs)
+    if (!cl.ok) { log('hold', { request: pick.id, reason: 'claim-unwritable' }); return { status: 'held', reason: 'claim-unwritable', request_id: pick.id } }
+    if (!cl.created) { log('hold', { request: pick.id, reason: 'do-not-resend' }); return { status: 'held', reason: 'do-not-resend', request_id: pick.id } }
     B.writeExclusive(path.join(p.execSessions, sid), { request_id: pick.id })
-    st.daily.runs++; writeAtomic(p.state, st)
     log('claim', { request: pick.id, kind: r.kind, commit: r.commit.slice(0, 12), exec_session: sid })
+    let staged = false // 이 작업이 검증된 FAIL 보류를 이미 남겼는가(발송 실패와 구분하기 위한 표지)
     const fail = (reason, x) => {
-      B.writeExclusive(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'failed', reason, exec_session_id: sid, ...(x || {}), at: B.utcNow(nowFn()) })
+      B.writeExclusive(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'failed', reason, exec_session_id: sid, ...(staged ? { verified_verdict: 'FAIL' } : {}), ...(x || {}), at: B.utcNow(nowFn()) })
       bumpFail(p, st, log); log('fail', { request: pick.id, reason }); return { status: 'failed', reason, request_id: pick.id, exec_session_id: sid }
     }
     const spec = CATALOG[r.kind]
@@ -271,30 +373,133 @@ async function tick(o) {
     const expected = verdictOf(evidence)
     const evJson = JSON.stringify(evidence)
     log('verify-done', { request: pick.id, verdict: expected, evidence_sha: sha(evJson).slice(0, 16), syntax_ok: ck.syntax.ok, syntax_total: ck.syntax.total, tests: ck.tests.length })
+    // 검증된 FAIL 은 발송 전에 영구 보류를 먼저 남긴다(done 게시·요약 발송보다 앞). 이후 중단돼도 다음 작업은 시작되지 않는다. 쓰기 실패 = 발송 없음(fail-closed).
+    // 보류의 파일·디렉터리 내구성을 확인하지 못하면 종결 기록을 게시하지 않는다(claim 만 남김 → 다음 tick 의 recoverOrphans 가 fail-closed 로 복구; 보류가 있으면 그대로 존중). 발송 0.
+    if (expected === 'FAIL') {
+      const hd = setHoldDurable(p, { reason: 'verified-fail', request_id: pick.id, exec_session_id: sid, staged: true, at: B.utcNow(nowFn()) }, o)
+      if (!hd.ok) { bumpFail(p, st, log); log('fail', { request: pick.id, reason: 'fail-hold-unwritable', terminal: 'no' }); return { status: 'failed', reason: 'fail-hold-unwritable', request_id: pick.id, exec_session_id: sid } }
+      const h = readJson(p.failHold)
+      if (h && h.reason === 'verified-fail' && h.request_id === pick.id) { staged = true; log('fail-hold-set', { request: pick.id, stage: 'before-send' }) } // 남의 보류·손상 보류면 staged 아님 → 아래 정지 표지 확인이 발송을 막는다
+    }
+    // 보내기 직전 재확인(검증 수 분 사이의 변화): 정지 표지(자기 보류 제외)·시계·승인 사슬 해시(pin 과 동일)·큐 요청 원문 해시와 유효기간. 하나라도 어긋나면 Claude 기동 0.
+    const nowS = nowFn()
+    const sm = stopMarker(p, pick.id); if (sm) return fail('before-send-' + sm)
+    if (st.last_tick_at && nowS < Date.parse(st.last_tick_at) - LIMITS.CLOCK_BACK_TOL_MS) return fail('before-send-clock-regressed')
+    const c2 = approvalChain({ ...o, repo: pinRec.repo }, nowS); if (c2.err) return fail('before-send-' + c2.err)
+    if (c2.head !== pinRec.exec_commit || c2.manifest.manifest_sha !== pinRec.manifest_sha || c2.owner.sha !== pinRec.owner_evidence_sha || c2.warren.sha !== pinRec.warren_approval_sha) return fail('before-send-approval-not-pinned')
+    const raw2 = readReq(path.join(p.queue, pick.id + '.json'))
+    if (raw2 == null) return fail('before-send-request-unreadable')
+    if (raw2 !== pick.raw) return fail('before-send-request-changed')
+    let r2 = null; try { r2 = JSON.parse(raw2) } catch (err) {}
+    const vb2 = validateRequest(r2, pick.id + '.json', pinRec, nowS); if (vb2) return fail('before-send-' + vb2)
     // 보내기 직전 마지막 확인: 대표님 세션이 그 사이(검증 수 분) 열렸으면 보내지 않는다
     const g2 = G.ownerGate({ paths: o.ownerPaths, nowMs: nowFn(), excluded, pidNs: o.pidNs, startTicks: o.startTicks, pidExists: o.pidExists })
     if (!g2.ok || g2.fp !== gate.fp) return fail('owner-changed-before-send', { gate: g2.reason })
+    if (o.afterOwnerGate) o.afterOwnerGate() // 시험 전용 seam: 대표님 세션 게이트 직후~최종 재확인 사이에 상태를 바꾼다
+    // 최종 경계(대표님 세션 게이트 뒤): 가장 새 시계로 대표님 증거·워렌 승인(평가자)·요청 유효기간·KST 하루 상한을 다시 보고, 요청은 링크·교체·읽기 오류까지 거부. 마지막은 정지 표지.
+    const nowF = nowFn()
+    if (st.last_tick_at && nowF < Date.parse(st.last_tick_at) - LIMITS.CLOCK_BACK_TOL_MS) return fail('before-send-clock-regressed')
+    const c3 = approvalChain({ ...o, repo: pinRec.repo }, nowF); if (c3.err) return fail('before-send-' + c3.err)
+    if (c3.head !== pinRec.exec_commit || c3.manifest.manifest_sha !== pinRec.manifest_sha || c3.owner.sha !== pinRec.owner_evidence_sha || c3.warren.sha !== pinRec.warren_approval_sha) return fail('before-send-approval-not-pinned')
+    const raw3 = readReq(path.join(p.queue, pick.id + '.json'))
+    if (raw3 == null) return fail('before-send-request-unreadable')
+    if (raw3 !== pick.raw) return fail('before-send-request-changed')
+    let r3 = null; try { r3 = JSON.parse(raw3) } catch (err) {}
+    const vb3 = validateRequest(r3, pick.id + '.json', pinRec, nowF); if (vb3) return fail('before-send-' + vb3)
+    // 검사 도중 KST 날짜가 바뀌었거나 상한이 줄었으면 발송하지 않고 보류한다(요청은 소비됨 — 재발송 없음, 연속 실패 HALT 로 세지 않는다. 다시 하려면 새 승인 요청)
+    const deferLaunch = (reason) => {
+      B.writeExclusive(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'failed', reason, deferred: true, exec_session_id: sid, ...(staged ? { verified_verdict: 'FAIL' } : {}), at: B.utcNow(nowFn()) })
+      log('defer', { request: pick.id, reason }); return { status: 'held', reason, request_id: pick.id, exec_session_id: sid }
+    }
+    if (ymd(nowF) !== st.daily.date) return deferLaunch('before-send-date-changed')
+    if (st.daily.runs > Math.min(LIMITS.MAX_DAILY_RUNS, c3.owner.ev.max_daily_runs)) return deferLaunch('before-send-daily-cap')
+    bad = integrity(o, pinRec); if (bad) { fail('integrity-' + bad); return halt(bad) }
     const header = fill(spec.header, { TASK: pick.id })
     const prompt = fill(spec.template, { TASK: pick.id, EVIDENCE: evJson })
-    let startedAt = null
+    const smF = stopMarker(p, pick.id); if (smF) return fail('before-send-' + smF)
+    // 정확 선택 모드: tick 잠금 안에서, 느린 검증이 모두 끝난 뒤 · 시계 재측정 직전에 호출자 가드를 부른다. { ok: true } 외의 모든 결과(거부·예외·형식 오류)는 발송 0.
+    let cLast = c3 // 이후 마감 계산에 쓰는 가장 최근에 확인된 승인 사슬(정확 선택 모드는 가드 직후 재평가본)
+    if (only) {
+      // 가드 호출은 시간 상한이 있다(멈춘 검증기가 잠금을 영원히 쥐지 않게). 시간 초과·예외·형식 오류 = 발송 0. 늦게 도착한 결과는 무시한다.
+      const gms = Number.isFinite(o.guardTimeoutMs) && o.guardTimeoutMs > 0 ? o.guardTimeoutMs : LIMITS.GUARD_TIMEOUT_MS
+      let gr = null; let tm = null
+      try { gr = await Promise.race([Promise.resolve().then(() => o.preLaunchGuard({ request_id: pick.id })), new Promise((resolve) => { tm = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), gms) })]) } catch (err) { gr = null } finally { if (tm) clearTimeout(tm) }
+      if (!gr || gr.ok !== true) return fail('before-send-guard-' + (gr && typeof gr.reason === 'string' && gr.reason ? gr.reason.slice(0, 48) : 'rejected'))
+      // 가드가 돌아온 직후(가드 await 동안 대표님 세션·정지 표지·요청이 바뀔 수 있다): 이 아래로는 기동 전까지 await 없음.
+      const smG = stopMarker(p, pick.id); if (smG) return fail('before-send-' + smG)
+      const g3 = G.ownerGate({ paths: o.ownerPaths, nowMs: nowFn(), excluded, pidNs: o.pidNs, startTicks: o.startTicks, pidExists: o.pidExists })
+      if (!g3.ok || g3.fp !== gate.fp) return fail('owner-changed-before-send', { gate: g3.reason })
+      const rawG = readReq(path.join(p.queue, pick.id + '.json'))
+      if (rawG == null) return fail('before-send-request-unreadable')
+      if (rawG !== pick.raw) return fail('before-send-request-changed')
+      // 가드 await 동안 대표님 증거·워렌 승인이 철회·변경됐을 수 있다: 승인 사슬을 직접 다시 평가해 pin 과 같은 커밋·manifest·두 증거 해시인지 확인한다(await 없음).
+      const cG = approvalChain({ ...o, repo: pinRec.repo }, nowFn()); if (cG.err) return fail('before-send-' + cG.err)
+      if (cG.head !== pinRec.exec_commit || cG.manifest.manifest_sha !== pinRec.manifest_sha || cG.owner.sha !== pinRec.owner_evidence_sha || cG.warren.sha !== pinRec.warren_approval_sha) return fail('before-send-approval-not-pinned')
+      cLast = cG
+    }
+    // 기동 직전 마지막 확인(이후 spawn 까지 다른 입출력 없음): 느린 무결성 검사 뒤에 시계를 새로 읽는다. 요청·대표님 증거·워렌 승인 중 가장 이른 마감이
+    // (기동+실행 한도) 안에 들면 보수적으로 보내지 않는다(해석 불가 = NaN 도 거부). 날짜가 바뀌었으면 보류.
+    const nowL = nowFn()
+    if (st.last_tick_at && nowL < Date.parse(st.last_tick_at) - LIMITS.CLOCK_BACK_TOL_MS) return fail('before-send-clock-regressed')
+    const deadline = Math.min(Date.parse(r3.expires_at), ownerEnd(cLast.owner.ev), Date.parse(cLast.warren.w.valid_until))
+    if (!(nowL + (o.startTimeoutMs || LIMITS.START_TIMEOUT_MS) + (o.runTimeoutMs || LIMITS.RUN_TIMEOUT_MS) < deadline)) return fail('before-send-near-deadline')
+    if (ymd(nowL) !== st.daily.date) return deferLaunch('before-send-date-changed')
+    let startedAt = null; let startKind = null
     const lr = await A.launch({ claudeBin, argv: A.claudeArgv(spec, sid), repo, env: o.env || process.env, sessionId: sid, prompt, ack: header, toolsCount: 0, taskId: pick.id,
       startTimeoutMs: o.startTimeoutMs || LIMITS.START_TIMEOUT_MS, runTimeoutMs: o.runTimeoutMs || LIMITS.RUN_TIMEOUT_MS, captureResultChars: LIMITS.SUMMARY_MAX_CHARS + 1,
-      onStart: (init, out) => { startedAt = out.observed_at; log('started', { request: pick.id, exec_session: init.session_id, model: init.model, cli: init.claude_code_version, tools: init.tools_count, output_kind: out.kind }) } })
+      onStart: (init, out) => { startedAt = out.observed_at; startKind = out.kind; log('started', { request: pick.id, exec_session: init.session_id, model: init.model, cli: init.claude_code_version, tools: init.tools_count, output_kind: out.kind }) } })
     if (!startedAt) return fail(lr.fail || 'start-unconfirmed', { trace: lr.trace.map((t) => t.t + (t.s ? '/' + t.s : '')).slice(0, 20) })
     if (lr.fail) return fail(lr.fail)
+    if (startKind !== 'ack-exact' && startKind !== 'task-id') return fail('start-kind-invalid') // 착수 종류는 정확히 두 값만
+    if (lr.exit_code !== 0) return fail('cli-close-nonzero', { cli_exit_code: Number.isInteger(lr.exit_code) ? lr.exit_code : null }) // 실제 CLI 종료 코드 0 이 아니면(신호 종료·미관측 포함) 결과·done 을 게시하지 않는다
     if (!lr.result || lr.result.subtype !== 'success' || lr.result.is_error || !lr.result.session_ok || lr.foreign) return fail('result-not-ok')
     const tr2 = trackedState(repo)
     bad = integrity(o, pinRec); if (bad) { fail('integrity-' + bad); return halt(bad) }
     if (!tr2 || tr2.hash !== tr0.hash) return fail('repo-changed-during-claude')
     const sb = checkSummary(lr.result.text, header, expected)
     if (sb) return fail(sb, { summary_sha: lr.result.text ? sha(lr.result.text).slice(0, 16) : null })
+    // 완료 게시 직전: 방금 끝난 실행이 여전히 '지금 승인된 정확한 범위' 안인가(정지 표지·승인 사슬·요청 원문). 아니면 결과·done 을 게시하지 않는다(거짓 완료 방지).
+    const smP = stopMarker(p, pick.id); if (smP) return fail('after-run-' + smP)
+    const c4 = approvalChain({ ...o, repo: pinRec.repo }, nowFn()); if (c4.err) return fail('after-run-' + c4.err)
+    if (c4.head !== pinRec.exec_commit || c4.manifest.manifest_sha !== pinRec.manifest_sha || c4.owner.sha !== pinRec.owner_evidence_sha || c4.warren.sha !== pinRec.warren_approval_sha) return fail('after-run-approval-not-pinned')
+    if (readReq(path.join(p.queue, pick.id + '.json')) !== pick.raw) return fail('after-run-request-changed')
     const text = lr.result.text.trim()
-    B.writeExclusive(path.join(p.results, pick.id + '.json'), { request_id: pick.id, kind: r.kind, commit: r.commit, exec_session_id: sid, verdict: expected, evidence, summary: text, started_at: startedAt, at: B.utcNow(nowFn()) })
-    B.writeExclusive(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'done', verdict: expected, exec_session_id: sid, summary_sha: sha(text).slice(0, 16), at: B.utcNow(nowFn()) })
+    // 게시 순서: 결과(내구) → done(내구). 결과가 내구적으로 새로 만들어지지 않았으면(쓰기 실패·이미 존재) done 은 없다 — 종결 기록 없이 claim 만 남겨 다음 tick 이 보류로 복구한다.
+    const unpub = (reason) => { bumpFail(p, st, log); log('fail', { request: pick.id, reason, terminal: 'no' }); return { status: 'failed', reason, request_id: pick.id, exec_session_id: sid } }
+    const rs = createDurable(path.join(p.results, pick.id + '.json'), { request_id: pick.id, kind: r.kind, commit: r.commit, exec_session_id: sid, verdict: expected, evidence, summary: text, started_at: startedAt, at: B.utcNow(nowFn()) }, o.durFs)
+    if (!rs.ok) return unpub('result-unwritable')
+    if (!rs.created) return unpub('result-exists')
+    // 착수(started: 이 작업의 모델 출력이 실제 세션에 묶임 — init 만으로는 아님)와 완료(completed)는 판정(PASS/FAIL)과 별개 증거로 남긴다
+    const dn = createDurable(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'done', verdict: expected, started: true, start_kind: startKind, completed: true, exec_session_id: sid, summary_sha: sha(text).slice(0, 16), at: B.utcNow(nowFn()) }, o.durFs)
+    if (!dn.ok || !dn.created) return unpub('outcome-unwritable')
     st.consecutive_fails = 0; writeAtomic(p.state, st)
     log('done', { request: pick.id, verdict: expected, exec_session: sid, summary_sha: sha(text).slice(0, 16), summary_chars: text.length })
+    if (staged) return { status: 'done', request_id: pick.id, verdict: expected, exec_session_id: sid, hold: 'verified-fail-hold' } // 보류는 발송 전에 이미 남겨졌다(해제는 대표님이 파일 삭제)
     return { status: 'done', request_id: pick.id, verdict: expected, exec_session_id: sid }
   } finally { A.releaseLock(p.lock, lk.me) }
+}
+// 중단된 claim 복구: 큐 스캔(상한 MAX_QUEUE_SCAN·큐 파일 유실)과 무관하게 claims/ 전체를 직접 본다. 읽기 오류·판정 불가는 fail-closed(ok:false).
+// 순서: ① 보류 표지 기록 + 디렉터리 fsync + 재확인 ② 그 뒤에만 종결 outcome 게시. 보류 내구성을 확인하지 못하면 outcome 을 게시하지 않는다(claim 은 그대로 남아 다음 tick 이 다시 복구).
+function recoverOrphans(p, st, nowMs, log, o) {
+  let names
+  try { names = fs.readdirSync(p.claims).filter((n) => n.endsWith('.json')).sort() } catch (e) { return e.code === 'ENOENT' ? { ok: true, orphans: 0 } : { ok: false, reason: 'claims-unreadable' } }
+  let orphans = 0
+  for (const n of names) {
+    const id = n.slice(0, -5)
+    if (!REQ_RE.test(id)) return { ok: false, reason: 'claims-unrecognized' }
+    const has = probe(path.join(p.outcomes, n)); if (has === null) return { ok: false, reason: 'outcomes-unreadable' }
+    if (has) continue
+    orphans++
+    const hd = setHoldDurable(p, { reason: 'interrupted-claim', request_id: id, at: B.utcNow(nowMs) }, o)
+    if (!hd.ok) { log('fail-hold-unwritable', { request: id, stage: 'orphan-recovery' }); return { ok: false, reason: 'fail-hold-unwritable', request_id: id } }
+    const h = readJson(p.failHold); const ours = !!h && h.reason === 'verified-fail' && h.request_id === id
+    try {
+      if (B.writeExclusive(path.join(p.outcomes, n), { request_id: id, outcome: 'failed', reason: 'interrupted-unconfirmed', ...(ours ? { verified_verdict: 'FAIL' } : {}), at: B.utcNow(nowMs) })) fsyncDir(p.outcomes)
+    } catch (e) { return { ok: false, reason: 'outcome-unwritable', request_id: id } } // 보류는 이미 남았다 — 종결 기록만 미게시
+    if (hd.created) { bumpFail(p, st, log); log('fail-hold-set', { request: id, reason: 'interrupted-claim' }) }
+    log('fail', { request: id, reason: 'interrupted-unconfirmed' })
+  }
+  return { ok: true, orphans }
 }
 function bumpFail(p, st, log) {
   st.consecutive_fails = (st.consecutive_fails || 0) + 1; writeAtomic(p.state, st)
@@ -308,7 +513,7 @@ function status(o) {
   const outs = ls(p.outcomes).map((n) => readJson(path.join(p.outcomes, n)) || {})
   const count = (k) => outs.filter((x) => x.outcome === k).length
   const st = readJson(p.state) || {}
-  return { status: 'ok', kill: fs.existsSync(p.kill), halt: fs.existsSync(p.halt), pinned: fs.existsSync(p.pin), pending: ls(p.queue).filter((n) => !fs.existsSync(path.join(p.outcomes, n))).length,
+  return { status: 'ok', kill: fs.existsSync(p.kill), halt: fs.existsSync(p.halt), fail_hold: fs.existsSync(p.failHold), pinned: fs.existsSync(p.pin), pending: ls(p.queue).filter((n) => !fs.existsSync(path.join(p.outcomes, n))).length,
     done: count('done'), failed: count('failed'), rejected: count('rejected'), expired: count('expired'), revoked: count('revoked'), last_tick_at: st.last_tick_at || null, daily: st.daily || null, consecutive_fails: st.consecutive_fails || 0 }
 }
 function selftest(o) {
@@ -321,7 +526,7 @@ function selftest(o) {
     claude_cli: A.resolveClaude(process.env) ? 'found' : 'not-found', pid_ns: (() => { try { return fs.readlinkSync('/proc/self/ns/pid') } catch (e) { return null } })() }
 }
 
-module.exports = { tick, pin, approve, revoke, status, selftest, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE }
+module.exports = { tick, pin, approve, revoke, status, selftest, stopMarker, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE, readPin, readJson, readReq, probe, REQ_RE }
 
 // ---- CLI ----
 // tick                                     (MAIA_LIVE_RUNNER_ENABLE=1 일 때만; unit 파일이 부른다)
