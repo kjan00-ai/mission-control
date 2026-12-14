@@ -21,13 +21,15 @@
   "root-l2-before-install",
   "owner-sessions-closed"
  ],
- "schema": "maia.live-owner-scope.no-daily-cap.v1",
+ "schema": "maia.live-owner-scope.standing.no-daily-cap.v1",
  "source_instructions": [
-  "Sentinel_8ce664cd38088191a33d4b20614530b6: owner supersedes tomorrow and explicitly requests the approved two read-only jobs now",
-  "Sentinel_1aabf5425b6081918896c9ebc2641065: owner explicitly removes daily run count limit",
-  "Sentinel_5499b7f573108191bded24ba79412e43: exact trial scope, no lasting installation or other project changes"
+  "Sentinel_dedf7c02d6dc8191b53be8962b264ca7: owner explicitly directs applying the successfully tested workflow to MC and separately verifying AIV/MD",
+  "Sentinel_1aabf5425b6081918896c9ebc2641065: owner explicitly removes MC calendar count limit",
+  "MC only, TenBillion; exact approved local read-only summary catalog only; owner work, stop, claim, expiry, and integrity constraints unchanged. No production or external work."
  ],
  "tz": "Asia/Seoul",
- "valid_date": "2026-12-14",
- "daily_run_cap": "none"
+ "daily_run_cap": "none",
+ "revoked": false,
+ "valid_from": "2026-12-14T14:08:47Z",
+ "valid_until": "2026-12-21T14:08:47Z"
 }
