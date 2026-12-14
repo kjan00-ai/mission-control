@@ -509,3 +509,62 @@ rm ~/.config/systemd/user/maia-live-runner.{service,timer} && systemctl --user d
 - 흐름: 빈 큐 tick(`owner-session-unconfirmed` 지문 기록) → approve(`MC-LIVE-20261214T044532-6c0b73`, TTL 30분, HEAD 고정) → tick = claim → runner 검증 149초(문법 8/8, 시험 9개 파일 109건 모두 exit 0·fail 0) → Claude 착수(`claude-haiku-5-5`, CLI 2.1.346, 도구 0) → `done / PASS` → 같은 tick 다시 = `idle/queue-empty`(재발송 0).
 - 응답 형식: 1행 헤더·2행 `판정: PASS`(runner 계산과 일치)·요약 2줄, 형식 검사 통과. 실행 세션 `f487f7e2-56f8-46a7-86ab-9d3f58040bf7` 트랜스크립트 독립 대조: 세션 ID 단일, 도구 사용 0, 마지막 `end_turn`, cwd = 허용 저장소. 실행 전후 HEAD 동일·추적 변경 없음.
 - 로그 `~/.maia/live-runner-smoke-1326/log/runner-20261214.jsonl`: `idle→claim→verify-start→verify-done→started→done→idle`, 원문 없음(해시만).
+
+
+## 16. 운영 전 필수 가드 (MC-LIVE-GUARD-1349, §15 후속 — `live-guard.cjs`)
+
+L2 지적: §15 의 대표님 게이트는 가장 최근 대화 기록(files[0]) 하나만 봐서, 최신 기록이 idle 이면 더 오래된 다른 MC 활성 세션을 놓쳤다. 또 `MAIA_LIVE_APPROVE=owner` 환경 변수만으로 승인 요청을 만들 수 있었고, 실행 코드가 바뀌어도 runner 가 계속 돌았다. `d883263` 은 그대로 두고 그 위에 고쳤다. **설치·상시 가동은 여전히 없음**(루트 L2 뒤).
+
+### 16.1 대표님 MC 세션 게이트 (등록부 기준)
+- 신뢰 기준: Claude Code 세션 등록부 `<pid>.json`(pid·sessionId·cwd·procStart·pidDomain·status·name). 이 PC 소유자 경로만: WSL `/home/bestconsulting/.claude/sessions`, Windows `/mnt/c/Users/kjan0/.claude/sessions`. **모든 Windows 사용자 훑기 없음.**
+- MC 판정: cwd 가 명시 목록(WSL `mission-control`·`mc-maia-autopilot`·`mc-maia-handoff`, Windows `…\Ai-Insight\mission-control` 2곳) 아래이거나 이름이 `MC_DESKTOP`. 그 밖(AIV·BC·ModuCare 등)은 등록 파일만 읽고 그 cwd 로 가지 않는다(외부 경로 탐색 0, 시험으로 fs 접근 경로 전수 확인).
+- 대화 기록: 명시 폴더 5곳만(WSL 3, Windows 2). 없는 폴더 = 세션 없음.
+- **모든** MC 항목을 본다. 분류:
+  - `live`: 같은 pid 네임스페이스의 WSL 세션이고 `/proc/<pid>/stat` 시작 시각 = `procStart` → **무조건 정지**(이유: `owner-in-progress`·`owner-permission-wait`·`owner-context-60`·`owner-state-unknown`·`owner-live-transcript-missing/corrupt/unreadable`·`owner-session-open`).
+  - `unverifiable`: Windows 세션·다른 pid 네임스페이스·ns 정보 없음 → 마지막 갱신(등록 updatedAt·시작·파일·기록 mtime 중 최신)이 24시간 안이면 정지(`owner-session-unverifiable`).
+  - `ended`(보존): pid 없음·시작 시각 다름(재사용), 또는 판정 불가 항목이 24시간 넘게 조용함. 그 기록이 60%·도구 대기로 끝났어도 정지 사유가 아니다(영구 정지 방지).
+- 손상된 등록 파일: WSL 은 그 pid 프로세스가 있으면 정지(`owner-registry-corrupt`), 없으면 보존. Windows 는 확인 불가라 24시간 안이면 정지.
+- 등록부 폴더 없음(`owner-registry-missing`)·권한 불가(`owner-unmeasurable`)·최근 15분 안 기록(등록부에 없어도 `owner-active`)·미래 시각 → 정지.
+- 지문 = 등록부 파일 이름 전체 + MC 항목 분류 + 대화 기록 목록(이름·mtime·크기). 직전 tick 과 다르면 그 tick 은 `owner-list-changed`(첫 tick `owner-list-unconfirmed`) 정지. 보내기 직전(검증 수 분 뒤)에 게이트를 다시 재고 지문이 바뀌었으면 `failed:owner-changed-before-send`(재발송 0).
+- 실측(2026-12-14, 이 세션 실행 중 selftest): 등록부 86개 중 MC 살아 있음 1(이 MC_DESKTOP 세션, busy) → 정지. MC 종료·보존 17, 손상 등록 2개는 pid 없음 → 보존.
+- 한계: Windows MC 세션의 생존은 WSL 에서 확정할 수 없다(24시간 규칙). 등록부를 쓰지 않는 세션(구 판)은 최근 15분 기록으로만 잡힌다.
+
+### 16.2 승인 사슬 (환경 변수만으로는 안 됨)
+1. **오늘의 대표님 범위 증거**(커밋됨): `docs/multiagent/approvals/2026-12-14-mc-live-owner-scope.json` — authority owner-direct, `valid_date` 2026-12-14(KST), 호스트·프로젝트·저장소·작업 종류 1개·하루 4건·금지 목록·출처 지시(MC-HANDOFF-1324 §4, MC-LOCAL-LIVE-1326, MC-LIVE-GUARD-1349). 날짜가 지나면 `owner-evidence-not-today` → pin·approve·tick 모두 멈춘다. 다음 날 운영하려면 대표님이 새 날짜 증거를 승인해 커밋해야 한다.
+2. **워렌 승인**(고정 경로): `/mnt/d/BestConsulting_OS/wiki/projects/mission-control/reviews/mc-live-runner-warren-approval-<실행 커밋 12자>.json` — 필드 정확히 `approved_at·exec_commit·host·kinds·manifest_sha·owner_evidence_sha·project·repo·review_refs·reviewer(warren)·schema(maia.live-warren-approval.v1)·valid_until(≤7일)·verdict(approved)`. 같은 실행 커밋·manifest·대표님 증거 해시여야 하고 `review_refs` 의 L2 리뷰 문서가 같은 폴더에 실제로 있어야 한다. **현재 없음** → pin·approve 불가(selftest `approval_chain: warren-approval-missing`).
+3. **pin**(설치 직전 1회): `MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs pin` → 1·2 가 유효하고 HEAD·추적 파일이 깨끗할 때만 `~/.maia/live-runner/pin.json`(독점 생성)·`pin.sha256`·`pin.head`.
+4. **approve**: 같은 사슬이 지금도 유효하고 pin 과 같을 때만 요청 1건. 요청에 `manifest_sha·owner_evidence_sha·warren_approval_sha` 가 들어가며 tick 은 pin 과 다르면 `rejected:approval-not-pinned`(자체 해시까지 맞춘 위조 포함).
+- tick 은 매번 사슬을 다시 읽는다: 워렌 승인 삭제·변경, 날짜 경과 → `held`(기동 0).
+- 한계: 증거·워렌 파일은 같은 사용자 권한으로 쓸 수 있다(사용자 권한 추가·분리 없음 — 지시대로). 위조 방지는 "워렌 승인이 실행 커밋·manifest 를 묶는다"는 사슬과 탐지(로그·pin 독점 생성)에 기댄다.
+
+### 16.3 실행 무결성 (변경 즉시 중지)
+- pin 목록(`PIN_FILES`): `live-runner.cjs`·`live-guard.cjs`·`autopilot.cjs`·`handoff-bus.cjs`·`next-link.cjs`·`slot-waiter.cjs`·`slot-cli.cjs`·두 unit 파일·대표님 증거 → sha256 manifest.
+- unit `ExecStartPre`: 저장소 밖 시스템 도구로 `sha256sum --check --strict pin.sha256` + `git rev-parse HEAD` = `pin.head`. 다르면 ExecStart 자체가 실행되지 않는다.
+- runner 안: tick 시작·claim 직전·검증 뒤·Claude 뒤에 HEAD·manifest 재확인. 다르면 `HALT`(integrity-head-moved / integrity-file-changed) — 대표님이 확인하고 HALT 와 pin 을 치우기 전까지 정지. pin 밖 파일이어도 커밋해서 HEAD 가 움직이면 정지한다.
+
+### 16.4 임시 시험 unit (설치 없음)
+- `ops/systemd-user/maia-live-runner-selftest.service`: 읽기 전용 `selftest`(pin 상태·승인 사슬·게이트 판정·Claude CLI 경로·pid ns). Claude 실행·쓰기 없음, `MAIA_LIVE_RUNNER_ENABLE` 없음.
+- 실행(임시 unit, 끝나면 사라짐): 아래 §16.6.
+
+### 16.5 시험
+`live-guard.test.cjs` 8건: 최신 idle + 오래된 활성(L2 사례) / 활성 기록 누락·손상, 손상 등록(pid 있음·없음, Windows) / 권한 대기(stop tool_use·status)·진행 중·busy·60%·상태 불명 / 종료·보존(60%·도구 대기로 끝난 죽은 세션, 다른 ns·Windows 24시간 초과) vs 최근 Windows 판정 불가 / 등록부 없음·권한 불가·등록 없는 최근 기록·미래 시각·전체 목록 변경 지문 / AIV 외부 경로 탐색 0(fs 접근 경로 전수) / MC_DESKTOP 이름·자기 세션 제외 / 명시 목록 접두어 우연 일치 금지.
+`live-runner.test.cjs` 12건: 사슬 정상 / owner 표지만·pin 없음·워렌 없음·manifest·커밋·판정·근거 문서·종류·기한·날짜·범위 불일치 / 철회·변경 후 기동 0 / 파일 변경·HEAD 이동·검증 도중 변경 → HALT / 살아 있는 세션·목록 변경 tick·보내기 직전 새 기록 / 중복·중단 claim / 요청 변조(자체 해시 맞춘 위조 포함) / 시계·타임아웃·HALT / 실패 형태 / 상한·KILL·pin 없음 / CLI(owner 표지만으로 approve·pin 거부, selftest 무쓰기) / 정적 경계(unit 사전 확인·모든 사용자 스캔 없음).
+**변이 23건**(활성 정지·생존 판정·손상 등록·등록부 없음·최근 기록·이름 목록 지문·MC 필터·보존 규칙·도구 대기·60%·증거 날짜·워렌 manifest·리뷰 문서 존재·기록 손상·기록 누락·HEAD·manifest·보내기 직전 재확인·사슬 보류·요청의 승인 해시·pin 없음·지문 변화·approve 의 pin 확인) **모두 검출**. 전체 회귀 10개 파일 117건 통과.
+
+### 16.6 정확한 명령 (활성화는 루트 L2 + 대표님 승인 뒤)
+```
+# 지금 가능(읽기 전용)
+node scripts/maia-handoff/live-runner.cjs selftest
+systemd-run --user --unit=maia-live-runner-selftest --wait --collect --pipe -p WorkingDirectory=/home/bestconsulting/mc-maia-autopilot -p NoNewPrivileges=yes -p UMask=0077 \
+  -E PATH=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin:/usr/local/bin:/usr/bin:/bin \
+  /home/bestconsulting/.nvm/versions/node/v24.18.0/bin/node /home/bestconsulting/mc-maia-autopilot/scripts/maia-handoff/live-runner.cjs selftest
+for f in scripts/maia-handoff/*.test.cjs; do node --test "$f"; done
+systemd-analyze --user verify ops/systemd-user/maia-live-runner.service ops/systemd-user/maia-live-runner.timer ops/systemd-user/maia-live-runner-selftest.service
+# 루트 L2 뒤: 워렌이 승인 JSON(실행 커밋·manifest·증거 해시)을 위키 reviews/ 에 쓴 다음
+MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs pin
+install -m 0644 ops/systemd-user/maia-live-runner.service ops/systemd-user/maia-live-runner.timer ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now maia-live-runner.timer
+MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs approve --kind mc-verify-summary-v1 --ttl-min 120
+# 중지
+touch ~/.maia/live-runner/KILL; systemctl --user disable --now maia-live-runner.timer; systemctl --user stop maia-live-runner.service
+```

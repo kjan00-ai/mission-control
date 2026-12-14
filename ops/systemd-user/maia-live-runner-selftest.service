@@ -1,0 +1,11 @@
+[Unit]
+Description=MAIA live-runner 임시 시험 unit — 읽기 전용 selftest(pin·승인 사슬·대표님 세션 게이트·CLI 경로 판정만, Claude 실행·쓰기 없음). 설치하지 않고 systemd-run 으로 1회. 런북 §16
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bestconsulting/mc-maia-autopilot
+Environment="PATH=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin:/usr/local/bin:/usr/bin:/bin"
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=120
+ExecStart=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin/node /home/bestconsulting/mc-maia-autopilot/scripts/maia-handoff/live-runner.cjs selftest

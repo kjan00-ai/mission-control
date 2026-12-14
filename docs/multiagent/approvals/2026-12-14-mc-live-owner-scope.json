@@ -1,0 +1,14 @@
+{
+ "authority": "owner-direct",
+ "forbidden": ["arbitrary-prompt", "shell", "github-push-pr-merge", "deploy", "other-projects", "production-db", "permission-relaxation", "user-privilege-change"],
+ "host": "TenBillion",
+ "kinds": ["mc-verify-summary-v1"],
+ "max_daily_runs": 4,
+ "project": "MC",
+ "repo": "/home/bestconsulting/mc-maia-autopilot",
+ "requires": ["warren-approval-same-commit-and-manifest", "root-l2-before-install", "owner-sessions-closed"],
+ "schema": "maia.live-owner-scope.v1",
+ "source_instructions": ["MC-HANDOFF-1324 §4 (2026-12-14)", "MC-LOCAL-LIVE-1326 (2026-12-14)", "MC-LIVE-GUARD-1349 (2026-12-14)"],
+ "tz": "Asia/Seoul",
+ "valid_date": "2026-12-14"
+}

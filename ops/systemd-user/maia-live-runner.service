@@ -1,5 +1,5 @@
 [Unit]
-Description=MAIA MC 사전 승인 로컬 작업 runner — tick 1회(승인 요청 최대 1건, 대표님 작업 우선, 기본 정지 조건 다수). 런북 §15 (MC-LOCAL-LIVE-1326)
+Description=MAIA MC 사전 승인 로컬 작업 runner — tick 1회(승인 요청 최대 1건, 대표님 MC 세션 우선, pin 무결성 불일치 시 실행 안 함). 런북 §15·§16
 After=default.target
 
 [Service]
@@ -11,4 +11,7 @@ UMask=0077
 Nice=10
 NoNewPrivileges=yes
 TimeoutStartSec=900
+# 저장소 밖 시스템 도구로 먼저 확인: pin 된 파일 sha256·실행 HEAD. 다르면 ExecStart 를 실행하지 않는다(runner 자기 검사와 별개).
+ExecStartPre=/usr/bin/sha256sum --check --strict --quiet %h/.maia/live-runner/pin.sha256
+ExecStartPre=/bin/sh -c 'test "$$(/usr/bin/git -C /home/bestconsulting/mc-maia-autopilot rev-parse HEAD)" = "$$(/bin/cat %h/.maia/live-runner/pin.head)"'
 ExecStart=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin/node /home/bestconsulting/mc-maia-autopilot/scripts/maia-handoff/live-runner.cjs tick
