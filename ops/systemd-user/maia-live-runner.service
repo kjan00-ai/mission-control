@@ -1,0 +1,14 @@
+[Unit]
+Description=MAIA MC 사전 승인 로컬 작업 runner — tick 1회(승인 요청 최대 1건, 대표님 작업 우선, 기본 정지 조건 다수). 런북 §15 (MC-LOCAL-LIVE-1326)
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bestconsulting/mc-maia-autopilot
+Environment="PATH=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=MAIA_LIVE_RUNNER_ENABLE=1
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+TimeoutStartSec=900
+ExecStart=/home/bestconsulting/.nvm/versions/node/v24.18.0/bin/node /home/bestconsulting/mc-maia-autopilot/scripts/maia-handoff/live-runner.cjs tick

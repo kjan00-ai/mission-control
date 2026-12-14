@@ -422,3 +422,83 @@ MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs cancel --root $R
 - 각 단계 스트림 순서(이벤트 종류만): hook_started·hook_response → `system/init`(~0.8초, 바인딩만) → `assistant`(~1.7–1.8초, 이 시점에 착수 기록 `ack-exact`) → `result/success`. init 과 착수 사이 약 1초가 §13 의 init 기준과 이번 출력 기준의 차이다.
 - 모델 `claude-haiku-5-5`, CLI 2.1.346, 도구 0, 실행 전후 HEAD 동일·`git status` 빈 결과. 트랜스크립트 독립 대조: 세 세션 모두 세션 ID 일치, 응답 = `MAIA-ACK <작업 ID>`, `end_turn`, 도구 사용 0.
 - 로그(원문·경로 없음): `docs/multiagent/runbooks/evidence/2026-12-14-auto-chain-1236-real-cli.json`.
+
+
+## 15. 사전 승인 로컬 작업 상시 runner (`live-runner.cjs` + systemd --user 타이머, MC-LOCAL-LIVE-1326)
+
+대표님 승인(2026-12-14, MC-HANDOFF-1324 §4): TenBillion 의 MC 에서 **사전 승인된 로컬 작업만** 상시 가동, 대표님 직접 작업 우선, GitHub·배포·타 프로젝트 금지.
+이번 커밋은 runner·unit 파일·시험까지다. **unit 설치·등록·enable 은 하지 않았다** — 워렌 L2 뒤 별도 단계.
+
+### 15.1 범위·경계
+- 한 tick = 승인 요청 **최대 1건**. 요청이 없거나(큐 빔)·바뀌었거나(자체 해시·카탈로그 해시·HEAD)·기한이 지났으면 **Claude 실행 0**.
+- 실행 가능한 작업은 코드 카탈로그 `mc-verify-summary-v1` 하나: runner 가 **직접** 고정 검증(`scripts/maia-handoff/*.cjs` 8개 `node --check` + 고정 시험 9개 `node --test`)을 돌리고, **도구 0개** Claude(`--tools "" --strict-mcp-config --model haiku`, 새 세션 ID, 프롬프트는 stdin)에 **고정 필드 증거 JSON**(`task·commit12·tracked_clean·syntax{ok,total}·tests[{file,exit,pass,fail}]`)만 준다. 응답은 `MAIA-SUMMARY <요청 ID>` / `판정: PASS|FAIL`(runner 계산값과 일치해야 함) / 요약 1~2줄, 600자 이내.
+- 하지 않는 것: 임의 프롬프트·셸 문자열·GitHub(push·PR)·배포·타 프로젝트·운영 DB·권한 완화 플래그(`--dangerously-*`·`bypassPermissions`·`--bare`)·`--resume`/`--continue`. 대표님 세션·프로세스를 죽이거나 그 트랜스크립트에 쓰지 않는다(runner 는 자기 새 세션만 만든다).
+- 허용: 호스트 `TenBillion`, 저장소 `/home/bestconsulting/mc-maia-autopilot`(autopilot `ALLOWED_REPOS` 재사용), 프로젝트 `MC`.
+
+### 15.2 승인 요청 (대표님 직접)
+```
+MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs approve --kind mc-verify-summary-v1 [--ttl-min 1..1440, 기본 360]
+MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs revoke --request MC-LIVE-…   # 보내기 전 철회
+node scripts/maia-handoff/live-runner.cjs status                                            # 읽기 전용
+```
+- 큐 파일 `~/.maia/live-runner/queue/<요청 ID>.json`(0600) 필드는 정확히 `approved_at·authority(owner-direct)·commit(승인 시 HEAD 40자)·expires_at·kind·project·repo·request_id·request_sha·schema(maia.live-request.v1)·spec_sha`. 필드 추가·누락·값 변경(`request-changed`)·카탈로그 변경(`spec-changed`)·미래 승인·TTL 범위 밖·만료·HEAD 이동(`commit-moved`)이면 결과(`rejected`/`expired`)를 남기고 다시 보지 않는다.
+- `MAIA_LIVE_APPROVE=owner` 는 대표님이 직접 입력하는 절차적 표지다. 같은 사용자 권한의 자동화가 흉내 낼 수 있다는 한계가 있다(기술적 인증 아님). unit 파일에는 이 변수가 없다(시험으로 고정).
+
+### 15.3 tick 순서 (`live-runner.cjs tick`, `MAIA_LIVE_RUNNER_ENABLE=1` 일 때만 — unit 파일에서만 켠다)
+1. `KILL` 있으면 아무것도 안 함(`killed`). `HALT` 있으면 아무것도 안 함(`halted`, 종료 3). 허용 호스트 아니면 거부.
+2. tick 잠금 1개(pid·부팅 ID·시작 시각, 죽은 프로세스 잠금만 인수).
+3. 시계: 직전 tick 보다 2분 넘게 뒤로 가면 `clock-regressed` 정지.
+4. 대표님 우선 게이트 측정(15.4) + 지문 기록.
+5. 큐 훑기(이름 순 최대 50): 결과 있음 → 건너뜀 / claim 만 있고 결과 없음(이전 실행 중단) → **재발송 없이** `failed:interrupted-unconfirmed` / 검증 실패 → `rejected`·`expired`. 첫 유효 요청 1건 선택. 없으면 `idle/queue-empty`(Claude 0).
+6. 게이트 불통과 → `held:<이유>`(요청은 남는다, TTL 이 지나면 만료). 하루 상한(4회) → `held:daily-cap`.
+7. HEAD ≠ 고정 SHA → `rejected:commit-moved`. 추적 파일 변경 중 → `held:repo-tracked-dirty`(미추적 파일은 보존 대상이라 허용).
+8. 새 실행 세션 UUID → **독점 claim**(`claims/<ID>.json`) → 이것이 있으면 어떤 경우에도 다시 보내지 않는다. 실행 세션은 `exec-sessions/` 에 등록(게이트 제외용).
+9. runner 고정 검증 → 저장소 불변 재확인 → Claude 기동(시작 근거 = init 바인딩 + 첫 실제 출력에 요청 ID, autopilot `launch` 재사용) → 결과 성공·세션 일치·저장소 불변·요약 형식·판정 일치 → `done`, 요약은 `results/<ID>.json`.
+10. 실패는 모두 `outcomes/<ID>.json` 에 이유(`start-timeout`·`start-output-mismatch`·`start-tools-mismatch`·`result-not-ok`·`summary-*`·`repo-changed-during-*` 등)만 남기고 **다시 보내지 않는다**. 연속 실패 2회 → `HALT` 생성(대표님이 확인 후 직접 지울 때까지 정지).
+
+### 15.4 대표님 우선 게이트 (fail closed)
+- 대상: `~/.claude/projects/` 의 `-home-bestconsulting-mission-control*`·`-home-bestconsulting-mc-*` 폴더 + `/mnt/c/Users/*/.claude/projects/*mission-control*`. runner 자신의 실행 세션 제외.
+- 정지: 가장 최근 세션 기록이 15분 안(`owner-active`) / 마지막 기록이 사람 입력·도구 결과(`owner-in-progress`·`owner-tool-running`) / `tool_use` 로 끝남(`owner-permission-wait`) / `end_turn` 아님(`owner-state-unknown`) / 컨텍스트 ≥60%(`owner-context-60`, 창 200k 로 보수 추정) 또는 불명 / 폴더·Windows 사용자 폴더를 못 읽음(`owner-unmeasurable`) / 미래 시각 기록 / **지문(최근 세션 ID·mtime·크기)이 직전 tick 과 다름**(`owner-session-changed`, 첫 tick 은 `owner-session-unconfirmed`) → 두 번 연속 같은 상태로 확인돼야 보낸다.
+- 대표님 세션이 ≥60% 로 끝나 있으면 새 세션(/clear)이 생길 때까지 계속 정지한다(의도된 보수 동작).
+- 실행 도중 대표님이 일을 시작해도 runner 는 자기 단계(≤150초)만 마치고 대표님 세션은 건드리지 않는다.
+
+### 15.5 상한·중지·로그
+- 상한: tick 당 1건, 하루 4건, Claude 착수 60초·실행 150초, 검증 시험 1개 240초, unit `TimeoutStartSec=900`, 연속 실패 2회 → HALT.
+- kill switch: `touch ~/.maia/live-runner/KILL` (다음 tick 부터 무동작, 해제 = 대표님이 삭제). 스위치 `MAIA_LIVE_RUNNER_ENABLE` 이 없으면 tick 은 아무것도 안 한다(종료 2).
+- 로그: `~/.maia/live-runner/log/runner-YYYYMMDD.jsonl`(0600) — `ts·tick·ev(claim/verify-start/verify-done/started/done/fail/hold/idle/rejected/expired/halt-set/kill-switch)·request·reason·exec_session·model·cli·verdict·evidence_sha·summary_sha` 만. 프롬프트·증거 본문·응답 원문·비밀 없음(시험으로 고정). systemd 쪽은 `journalctl --user -u maia-live-runner.service`(stdout 한 줄 JSON 결과).
+- 상태 파일: `~/.maia/live-runner/{queue,claims,outcomes,results,exec-sessions}/`, `state.json`(마지막 tick·지문·일일 횟수·연속 실패). 지우지 않고 보존.
+
+### 15.6 등록·중지 명령 (워렌 L2 + 대표님 활성화 승인 뒤에만 실행)
+```
+# 등록(설치) — 이번에는 실행하지 않음
+install -m 0644 ops/systemd-user/maia-live-runner.service ops/systemd-user/maia-live-runner.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now maia-live-runner.timer
+systemctl --user list-timers maia-live-runner.timer
+# 중지
+touch ~/.maia/live-runner/KILL                          # 즉시(다음 tick 부터 무동작)
+systemctl --user disable --now maia-live-runner.timer   # 주기 호출 해제
+systemctl --user stop maia-live-runner.service          # 진행 중 tick 만 종료(runner 자신의 cgroup = 자기 Claude 자식만)
+# 제거
+rm ~/.config/systemd/user/maia-live-runner.{service,timer} && systemctl --user daemon-reload
+```
+- unit: oneshot, `WorkingDirectory=/home/bestconsulting/mc-maia-autopilot`, node v24.18.0 절대 경로(Claude CLI 가 이 판에만 있음 — nvm 판을 바꾸면 unit 이 실패로 멈춘다 = fail closed), `UMask=0077`·`NoNewPrivileges=yes`·`Nice=10`. timer: `OnBootSec=10min`·`OnUnitInactiveSec=10min`·`RandomizedDelaySec=60`, **Persistent 없음**(놓친 실행을 몰아 돌리지 않음). `systemd-analyze --user verify` 통과.
+
+### 15.7 예약기 실증 절차 (준비만 — 활성화 뒤 1회)
+1. 대표님: `MAIA_LIVE_APPROVE=owner node scripts/maia-handoff/live-runner.cjs approve --kind mc-verify-summary-v1 --ttl-min 120` (HEAD 가 고정된다 — 이후 커밋하면 그 요청은 `commit-moved`).
+2. MC 세션을 마치고 15분 이상 쉼(마지막 세션 컨텍스트 <60%).
+3. 타이머가 부른 tick 2회: 첫 회 지문 기록(`owner-session-unconfirmed` 또는 `owner-active`), 다음 회에 실행. 즉시 보려면 `systemctl --user start maia-live-runner.service` 두 번.
+4. 확인: `node scripts/maia-handoff/live-runner.cjs status`(done 1), `~/.maia/live-runner/results/<ID>.json`(요약·판정·실행 세션), 로그의 `claim→verify-done→started→done`, Claude 트랜스크립트 `~/.claude/projects/-home-bestconsulting-mc-maia-autopilot/<실행 세션>.jsonl`(도구 사용 0·end_turn).
+5. 중복·idle 실측: 같은 상태로 `systemctl --user start maia-live-runner.service` 한 번 더 → `idle/queue-empty`, Claude 0. 대표님이 MC 세션에서 입력 중일 때 요청을 넣고 tick → `held:owner-active`.
+
+### 15.8 WSL 이 꺼질 때의 한계와 안전한 지속 방식
+- systemd user 타이머는 **WSL VM 과 사용자 관리자가 떠 있을 때만** 돈다. 2026-11-10 결정으로 WSL 은 온디맨드라 꺼져 있는 동안은 아무것도 안 돈다(정상). 켜지면 `OnBootSec=10min` 뒤부터 다시 돈다.
+- 놓친 실행 몰아 돌리기 없음(Persistent 없음, 모노토닉 타이머). 승인 요청은 TTL(기본 6시간, 최대 24시간)이 지나면 실행되지 않고 `expired` 로 끝난다 → 오래된 승인이 나중에 갑자기 실행되지 않는다.
+- tick 도중 WSL 이 내려가면: claim 이 있고 결과가 없는 요청 → 다음 tick 이 **재발송 없이** `failed:interrupted-unconfirmed` 로 닫는다(연속 실패 수에 포함). 잠금은 부팅 ID 가 달라 인수된다.
+- 상시 구동(keep-alive: Windows 작업 재활성 + `vmIdleTimeout=-1`)은 Docker 와 메모리 경합 때문에 폐지한 방식이다. runner 를 위해 되살리지 않는다 — 필요하면 대표님 별도 결정.
+- 헤드리스 `claude -p` 도 사용자 전역 훅(SessionStart 위키 주입·Stop 자동 L2 등)을 탄다(§14.5 의 hook_started). 권한 완화 금지 때문에 `--bare` 로 끄지 않는다.
+
+### 15.9 시험 (`live-runner.test.cjs`, 가짜 CLI `fixtures/fake-claude-summary.cjs`, 12건)
+정상(도구 0개 argv·고정 필드 증거·로그에 원문 없음·재실행 재발송 0) / FAIL 증거 요약 / 동시 tick 2개 → 기동 1·중단 claim 재발송 0 / 변조·kind·필드 추가·만료·TTL·미래 승인·추적 변경 보류·HEAD 이동·다른 호스트·철회 → 기동 0 / 대표님 활동·진행 중·권한 대기·상태 불명·≥60%·측정 불가(WSL·Windows)·세션 바뀜(다음 tick 진행)·자기 실행 세션 제외(대조군 포함) / 첫 tick 미확인 정지 / 시계 역행 / 시작 타임아웃·판정 불일치 → 재발송 0·HALT·halted / 다른 ID·도구 부여·오류 결과·형식 초과·저장소 변경 / 하루 상한·KILL / CLI 스위치 / 정적 경계(금지 경로·unit 설정).
+**변이(단일, 19건)**: 요청 해시·만료·미래 승인·활동 창·60%·권한 대기·지문 변화·자기 세션 제외·시계·중단 claim·하루 상한·HEAD 이동·추적 변경·판정 일치·HALT·KILL·Claude 중 저장소 변경·요약 줄 수 → 18건 검출. 1건(Windows 사용자 폴더 판독 실패 분기 제거)은 다음 단계 폴더 읽기에서 같은 `owner-unmeasurable` 로 막히는 동등 변이.
+**전체 회귀**: maia-handoff 시험 9개 파일 109건 순차 실행 모두 통과(autopilot 28 포함, `launch` 에 결과 본문 선택 캡처만 추가 — 기본 꺼짐).

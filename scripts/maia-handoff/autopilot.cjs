@@ -184,6 +184,7 @@ function launch(o) {
       if (j.type === 'result') {
         if (!out.output) return finish(out.init ? 'start-no-output' : 'start-missing')
         out.result = { subtype: String(j.subtype || ''), is_error: j.is_error === true, num_turns: Number.isInteger(j.num_turns) ? j.num_turns : null, ack_ok: j.result === o.ack, session_ok: j.session_id === o.sessionId }
+        if (o.captureResultChars > 0) out.result.text = typeof j.result === 'string' ? j.result.slice(0, o.captureResultChars) : null // live-runner 전용(요약 검증). 기본은 담지 않음
         // 결과 뒤에는 죽이지 않고 스스로 끝나기를 기다린다(트랜스크립트 마무리 기록 보존). 실행 상한(t2)은 그대로 유효.
       }
     }

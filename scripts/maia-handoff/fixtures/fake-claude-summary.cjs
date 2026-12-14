@@ -1,0 +1,26 @@
+#!/usr/bin/env node
+// 시험 전용 가짜 Claude CLI (live-runner 요약 작업용): stream-json 모양만 흉내 낸다. FAKE_MODE 로 실패 형태를 고른다. 실제 CLI·네트워크와 무관.
+'use strict'
+const fs = require('fs'); const path = require('path')
+const argv = process.argv.slice(2)
+const sid = argv[argv.indexOf('--session-id') + 1]
+const mode = process.env.FAKE_MODE || 'ok'
+if (process.env.FAKE_COUNT) fs.appendFileSync(process.env.FAKE_COUNT, 'x')
+if (process.env.FAKE_ARGV) fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(argv))
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\n')
+let input = ''
+process.stdin.on('data', (c) => { input += c }).on('end', () => {
+  if (process.env.FAKE_PROMPT) fs.writeFileSync(process.env.FAKE_PROMPT, input)
+  const task = (/작업 (MC-LIVE-[0-9T]+-[0-9a-f]+)/.exec(input) || [])[1] || '?'
+  let ev = {}; try { ev = JSON.parse(input.slice(input.indexOf('EVIDENCE: ') + 10)) } catch (e) {}
+  const pass = ev.tracked_clean && ev.syntax && ev.syntax.ok === ev.syntax.total && (ev.tests || []).every((t) => t.exit === 0 && t.fail === 0)
+  if (mode === 'hang') { setInterval(() => {}, 1000); return }
+  emit({ type: 'system', subtype: 'init', session_id: sid, cwd: process.cwd(), tools: mode === 'tools' ? ['Bash'] : [], model: 'fake-model', permissionMode: 'default', claude_code_version: '0.0.0-fake', uuid: '11111111-2222-4333-8444-555555555555' })
+  if (mode === 'modify') fs.writeFileSync(path.join(process.cwd(), 'f'), 'changed')
+  const verdict = mode === 'wrong-verdict' ? (pass ? 'FAIL' : 'PASS') : pass ? 'PASS' : 'FAIL'
+  let text = `MAIA-SUMMARY ${mode === 'other-id' ? 'MC-LIVE-20000101T000000-000000' : task}\n판정: ${verdict}\n문법 ${ev.syntax && ev.syntax.ok}/${ev.syntax && ev.syntax.total}, 시험 ${(ev.tests || []).length}건.`
+  if (mode === 'chatty') text = text + '\n추가\n추가\n추가'
+  emit({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text }] } })
+  emit({ type: 'result', subtype: mode === 'error-result' ? 'error_during_execution' : 'success', is_error: mode === 'error-result', num_turns: 1, session_id: sid, result: text })
+  setTimeout(() => process.exit(0), 10)
+})
