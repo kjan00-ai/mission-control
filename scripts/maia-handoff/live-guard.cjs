@@ -151,15 +151,28 @@ const STANDING_FORBIDDEN = Object.freeze(['arbitrary-prompt', 'shell', 'github-p
 const STANDING_REQUIRES = Object.freeze(['warren-approval-same-commit-and-manifest', 'root-l2-before-install', 'owner-sessions-closed'])
 const normTime = (s) => { const ms = Date.parse(s); if (isNaN(ms)) return null; const back = s.endsWith('Z') ? new Date(ms).toISOString().slice(0, 19) + 'Z' : new Date(ms + 9 * HOUR).toISOString().slice(0, 19) + '+09:00'; return back === s ? ms : null }
 const STANDING_TIME_RE =/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|\+09:00)$/
-function checkStanding(e, nowMs, want) {
-  if (Object.keys(e).sort().join() !== STANDING_FIELDS.join() || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul' || e.revoked !== false && e.revoked !== true) return 'owner-evidence-invalid'
-  if (e.revoked === true) return 'owner-evidence-revoked'
+// 하루 상한 없음(대표님 2026-12-14 명시 지시): 별도 엄격 스키마에서만, daily_run_cap 이 정확히 'none' 일 때만. max_daily_runs 와 함께 쓸 수 없다(필드 집합이 다름).
+// 날짜형·상시형 각각의 만료(valid_date / valid_from~valid_until)·범위·금지·요건·종류 1개 고정은 그대로다. 숫자 상한을 쓰는 기존 스키마의 해석은 바뀌지 않는다.
+const NO_CAP = 'none'
+const NO_CAP_DATE_SCHEMA = 'maia.live-owner-scope.no-daily-cap.v1'
+const NO_CAP_STANDING_SCHEMA = 'maia.live-owner-scope.standing.no-daily-cap.v1'
+const swapCap = (fields) => fields.filter((k) => k !== 'max_daily_runs').concat('daily_run_cap').sort()
+const NO_CAP_DATE_FIELDS = Object.freeze(swapCap(OWNER_FIELDS))
+const NO_CAP_STANDING_FIELDS = Object.freeze(swapCap(STANDING_FIELDS))
+// 범위·제한·출처: 상시형·하루 상한 없음 스키마 공통(엄격)
+function strictScope(e, want) {
   if (e.project !== want.project || e.host !== want.host || e.repo !== want.repo) return 'owner-evidence-scope'
   if (!Array.isArray(e.kinds) || e.kinds.length !== 1 || e.kinds[0] !== STANDING_KIND || !want.kinds.includes(STANDING_KIND)) return 'owner-evidence-scope'
   // 제한 필드는 키 존재만이 아니라 값이 정확해야 한다(기존 대표님 범위의 금지·요건과 동일, 순서까지 고정)
   if (JSON.stringify(e.forbidden) !== JSON.stringify(STANDING_FORBIDDEN) || JSON.stringify(e.requires) !== JSON.stringify(STANDING_REQUIRES)) return 'owner-evidence-restrictions'
   if (!Array.isArray(e.source_instructions) || !e.source_instructions.length || e.source_instructions.length > 10 || e.source_instructions.some((s) => typeof s !== 'string' || !s || s !== s.trim() || s.length > 200)) return 'owner-evidence-invalid'
-  if (!Number.isInteger(e.max_daily_runs) || e.max_daily_runs < 1 || e.max_daily_runs > STANDING_MAX_DAILY) return 'owner-evidence-invalid'
+  return null
+}
+function checkStanding(e, nowMs, want, noCap) {
+  if (Object.keys(e).sort().join() !== (noCap ? NO_CAP_STANDING_FIELDS : STANDING_FIELDS).join() || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul' || e.revoked !== false && e.revoked !== true) return 'owner-evidence-invalid'
+  if (e.revoked === true) return 'owner-evidence-revoked'
+  const sc = strictScope(e, want); if (sc) return sc
+  if (noCap ? e.daily_run_cap !== NO_CAP : !Number.isInteger(e.max_daily_runs) || e.max_daily_runs < 1 || e.max_daily_runs > STANDING_MAX_DAILY) return 'owner-evidence-invalid'
   if (typeof e.valid_from !== 'string' || typeof e.valid_until !== 'string' || !STANDING_TIME_RE.test(e.valid_from) || !STANDING_TIME_RE.test(e.valid_until)) return 'owner-evidence-invalid'
   const a = normTime(e.valid_from); const v = normTime(e.valid_until) // 달력상 없는 날짜(2월 31일 등)·24시 같은 보정 입력은 거부
   if (a == null || v == null) return 'owner-evidence-invalid'
@@ -172,11 +185,31 @@ function checkStanding(e, nowMs, want) {
 function readOwnerEvidence(repo, nowMs, want) {
   let raw; try { raw = fs.readFileSync(path.join(repo, OWNER_EVIDENCE_REL)) } catch (e) { return { err: 'owner-evidence-missing' } }
   let e; try { e = JSON.parse(raw) } catch (err) { return { err: 'owner-evidence-invalid' } }
-  if (e && typeof e === 'object' && e.schema === STANDING_SCHEMA) { const bad = checkStanding(e, nowMs, want); return bad ? { err: bad } : { ev: e, sha: sha(raw) } }
+  if (e && typeof e === 'object' && e.schema === STANDING_SCHEMA) { const bad = checkStanding(e, nowMs, want, false); return bad ? { err: bad } : { ev: e, sha: sha(raw) } }
+  if (e && typeof e === 'object' && e.schema === NO_CAP_STANDING_SCHEMA) { const bad = checkStanding(e, nowMs, want, true); return bad ? { err: bad } : { ev: e, sha: sha(raw) } }
+  if (e && typeof e === 'object' && e.schema === NO_CAP_DATE_SCHEMA) { const bad = checkNoCapDate(e, nowMs, want); return bad ? { err: bad } : { ev: e, sha: sha(raw) } }
   if (!e || Object.keys(e).sort().join() !== OWNER_FIELDS.join() || e.schema !== 'maia.live-owner-scope.v1' || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul') return { err: 'owner-evidence-invalid' }
   if (e.project !== want.project || e.host !== want.host || e.repo !== want.repo || !Array.isArray(e.kinds) || !e.kinds.length || e.kinds.some((k) => !want.kinds.includes(k))) return { err: 'owner-evidence-scope' }
   if (e.valid_date !== kstDate(nowMs)) return { err: 'owner-evidence-not-today' }
   return { ev: e, sha: sha(raw) }
+}
+// 하루 상한 없음 · 날짜형(그 KST 하루만)
+function checkNoCapDate(e, nowMs, want) {
+  if (Object.keys(e).sort().join() !== NO_CAP_DATE_FIELDS.join() || e.authority !== 'owner-direct' || e.tz !== 'Asia/Seoul') return 'owner-evidence-invalid'
+  const sc = strictScope(e, want); if (sc) return sc
+  if (e.daily_run_cap !== NO_CAP) return 'owner-evidence-invalid'
+  if (typeof e.valid_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(e.valid_date) || isNaN(Date.parse(e.valid_date + 'T00:00:00+09:00')) || kstDate(Date.parse(e.valid_date + 'T00:00:00+09:00')) !== e.valid_date) return 'owner-evidence-invalid'
+  if (e.valid_date !== kstDate(nowMs)) return 'owner-evidence-not-today'
+  return null
+}
+// 검증된 대표님 증거의 하루 실행 상한. 하루 상한 없음 스키마 + 'none' = Infinity(세기는 계속, 막지 않음).
+// 숫자 상한(기존 날짜형·상시형) = min(하드 상한, 값) — 기존 해석 그대로. 그 밖(해석 불가·혼합)은 0 = 아무것도 보내지 않는다(fail-closed).
+function dailyCapOf(ev, hardMax) {
+  if (!ev || typeof ev !== 'object') return 0
+  const noCapSchema = ev.schema === NO_CAP_DATE_SCHEMA || ev.schema === NO_CAP_STANDING_SCHEMA
+  if (noCapSchema) return ev.daily_run_cap === NO_CAP && !Object.prototype.hasOwnProperty.call(ev, 'max_daily_runs') ? Infinity : 0
+  if (Object.prototype.hasOwnProperty.call(ev, 'daily_run_cap')) return 0
+  return Number.isInteger(ev.max_daily_runs) && ev.max_daily_runs >= 1 && Number.isInteger(hardMax) && hardMax >= 1 ? Math.min(hardMax, ev.max_daily_runs) : 0
 }
 const WARREN_DIR = '/mnt/d/BestConsulting_OS/wiki/projects/mission-control/reviews'
 const WARREN_FIELDS = ['approved_at', 'exec_commit', 'host', 'kinds', 'manifest_sha', 'owner_evidence_sha', 'project', 'repo', 'review_refs', 'reviewer', 'schema', 'valid_until', 'verdict']
@@ -198,4 +231,4 @@ function readWarrenApproval(o) {
   return { w, sha: sha(raw), file: f }
 }
 
-module.exports = { OWNER_PATHS, GATE, ownerGate, isMc, PIN_FILES, manifest, OWNER_EVIDENCE_REL, readOwnerEvidence, STANDING_SCHEMA, STANDING_FIELDS, STANDING_FORBIDDEN, STANDING_REQUIRES, kstDate, WARREN_DIR, warrenFile, readWarrenApproval, sha }
+module.exports = { OWNER_PATHS, GATE, ownerGate, isMc, PIN_FILES, manifest, OWNER_EVIDENCE_REL, readOwnerEvidence, dailyCapOf, NO_CAP, NO_CAP_DATE_SCHEMA, NO_CAP_STANDING_SCHEMA, NO_CAP_DATE_FIELDS, NO_CAP_STANDING_FIELDS, STANDING_SCHEMA, STANDING_FIELDS, STANDING_FORBIDDEN, STANDING_REQUIRES, kstDate, WARREN_DIR, warrenFile, readWarrenApproval, sha }

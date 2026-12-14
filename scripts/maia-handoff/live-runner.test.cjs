@@ -41,7 +41,7 @@ function ctx(opts) {
   c.evidence = (date) => ({ authority: 'owner-direct', forbidden: ['github-push-pr-merge'], host: 'H', kinds: [KIND], max_daily_runs: 4, project: 'MC', repo: c.repo, requires: ['warren-approval-same-commit-and-manifest'],
     schema: 'maia.live-owner-scope.v1', source_instructions: ['test'], tz: 'Asia/Seoul', valid_date: date || G.kstDate(Date.now()) })
   fs.mkdirSync(path.join(c.repo, path.dirname(G.OWNER_EVIDENCE_REL)), { recursive: true })
-  fs.writeFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL), JSON.stringify((opts && opts.evidence) || c.evidence()))
+  fs.writeFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL), JSON.stringify((opts && (typeof opts.evidence === 'function' ? opts.evidence(c) : opts.evidence)) || c.evidence()))
   commit(c.repo, 'c')
   c.head = () => g(c.repo, 'rev-parse', 'HEAD').stdout.trim()
   fs.writeFileSync(path.join(c.warren, 'review-l2.md'), '# l2\n')
@@ -583,4 +583,87 @@ test('정적 경계: 금지 경로 없음, unit 은 pin 사전 확인·Persisten
   assert.ok(!/MAIA_LIVE_APPROVE/.test(svc + self)); assert.ok(!/Persistent=true/.test(tmr)); assert.match(tmr, /^OnUnitInactiveSec=/m)
   assert.match(self, /live-runner\.cjs selftest$/m); assert.ok(!/MAIA_LIVE_RUNNER_ENABLE/.test(self))
   for (const f of G.PIN_FILES) assert.ok(fs.existsSync(path.join(__dirname, '..', '..', f)), f)
+})
+
+// ---- MC 하루 실행 상한 제거(대표님 2026-12-14 명시 지시): 별도 엄격 스키마의 'none' 만. 합성 증거·임시 폴더·가짜 Claude 만 ----
+const todayKst = () => G.kstDate(Date.now())
+const noCapDateEv = (c, over) => ({ authority: 'owner-direct', daily_run_cap: 'none', forbidden: [...G.STANDING_FORBIDDEN], host: 'H', kinds: [KIND], project: 'MC', repo: c.repo, requires: [...G.STANDING_REQUIRES],
+  schema: G.NO_CAP_DATE_SCHEMA, source_instructions: ['test-no-daily-cap'], tz: 'Asia/Seoul', valid_date: todayKst(), ...(over || {}) })
+const noCapStandingEv = (c, over) => { const s = standingEv(c); delete s.max_daily_runs; return { ...s, daily_run_cap: 'none', schema: G.NO_CAP_STANDING_SCHEMA, ...(over || {}) } }
+const writeEv = (c, ev) => fs.writeFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL), JSON.stringify(ev))
+const dropKey = (o, k) => { const x = { ...o }; delete x[k]; return x }
+
+test('하루 상한 해석(dailyCapOf): 기존 숫자 상한은 그대로(낮은 값 존중·하드 상한 4), 상한 없음은 전용 스키마+none 만, 그 밖은 0(fail-closed)', () => {
+  const c = { repo: '/r' }; const H = L.LIMITS.MAX_DAILY_RUNS
+  const legacy = (n) => ({ schema: 'maia.live-owner-scope.v1', max_daily_runs: n })
+  assert.equal(G.dailyCapOf(legacy(4), H), 4); assert.equal(G.dailyCapOf(legacy(2), H), 2); assert.equal(G.dailyCapOf(legacy(1), H), 1); assert.equal(G.dailyCapOf(legacy(9), H), 4)
+  for (const bad of [0, -1, '4', null, undefined, 2.5, NaN, Infinity, 'none']) assert.equal(G.dailyCapOf(legacy(bad), H), 0, String(bad))
+  assert.equal(G.dailyCapOf({ schema: 'maia.live-owner-scope.v1' }, H), 0) // 값 없음 = 예전엔 NaN 비교로 무제한처럼 동작할 수 있었다 → 이제 정지
+  assert.equal(G.dailyCapOf({ ...standingEv(c), max_daily_runs: 3 }, H), 3)
+  assert.equal(G.dailyCapOf(noCapDateEv(c), H), Infinity); assert.equal(G.dailyCapOf(noCapStandingEv(c), H), Infinity)
+  assert.equal(G.dailyCapOf({ ...noCapDateEv(c), max_daily_runs: 4 }, H), 0) // 섞인 형태 거부
+  assert.equal(G.dailyCapOf({ ...noCapDateEv(c), daily_run_cap: 'None' }, H), 0); assert.equal(G.dailyCapOf({ ...noCapDateEv(c), daily_run_cap: true }, H), 0)
+  assert.equal(G.dailyCapOf({ ...legacy(4), daily_run_cap: 'none' }, H), 0); assert.equal(G.dailyCapOf({ ...legacy(4), schema: G.STANDING_SCHEMA, daily_run_cap: 'none' }, H), 0) // 기존 스키마에 none 을 끼워도 상한 해제 아님
+  for (const x of [null, undefined, 'x', 4]) assert.equal(G.dailyCapOf(x, H), 0)
+})
+
+test('하루 상한 없음 증거: 날짜형·상시형 모두 엄격 — 유효 대조군, 그 밖 필드·값·범위·만료 오류는 모두 거부', () => {
+  const c = ctx(); const n = Date.now(); const yesterday = G.kstDate(n - 24 * HR)
+  writeEv(c, noCapDateEv(c)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, undefined)
+  writeEv(c, noCapStandingEv(c)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, undefined)
+  const dateCases = [
+    [{ daily_run_cap: 'None' }, 'owner-evidence-invalid'], [{ daily_run_cap: 'unlimited' }, 'owner-evidence-invalid'], [{ daily_run_cap: 0 }, 'owner-evidence-invalid'], [{ daily_run_cap: null }, 'owner-evidence-invalid'], [{ daily_run_cap: true }, 'owner-evidence-invalid'],
+    [{ max_daily_runs: 4 }, 'owner-evidence-invalid'], [{ extra_field: 1 }, 'owner-evidence-invalid'], [{ authority: 'x' }, 'owner-evidence-invalid'], [{ tz: 'UTC' }, 'owner-evidence-invalid'],
+    [{ valid_date: yesterday }, 'owner-evidence-not-today'], [{ valid_date: '2026-02-31' }, 'owner-evidence-invalid'], [{ valid_date: '20261214' }, 'owner-evidence-invalid'], [{ valid_date: 20261214 }, 'owner-evidence-invalid'],
+    [{ kinds: [KIND, 'other-kind'] }, 'owner-evidence-scope'], [{ kinds: ['other-kind'] }, 'owner-evidence-scope'], [{ host: 'X' }, 'owner-evidence-scope'], [{ repo: '/elsewhere' }, 'owner-evidence-scope'], [{ project: 'BC' }, 'owner-evidence-scope'],
+    [{ forbidden: ['github-push-pr-merge'] }, 'owner-evidence-restrictions'], [{ requires: G.STANDING_REQUIRES.slice(0, 2) }, 'owner-evidence-restrictions'], [{ source_instructions: [] }, 'owner-evidence-invalid'],
+  ]
+  for (const [over, err] of dateCases) { writeEv(c, noCapDateEv(c, over)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, err, 'date ' + JSON.stringify(over)) }
+  for (const k of ['daily_run_cap', 'valid_date', 'forbidden']) { writeEv(c, dropKey(noCapDateEv(c), k)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, 'owner-evidence-invalid', 'missing ' + k) }
+  const standCases = [
+    [{ daily_run_cap: 'None' }, 'owner-evidence-invalid'], [{ max_daily_runs: 4 }, 'owner-evidence-invalid'], [{ revoked: true }, 'owner-evidence-revoked'],
+    [{ valid_until: iso(n - 1000) }, 'owner-evidence-expired'], [{ valid_from: iso(n + HR) }, 'owner-evidence-not-yet-valid'], [{ valid_from: iso(n - HR), valid_until: iso(n - HR + 7 * 24 * HR + 1000) }, 'owner-evidence-window'],
+    [{ kinds: ['other-kind'] }, 'owner-evidence-scope'], [{ forbidden: [...G.STANDING_FORBIDDEN].reverse() }, 'owner-evidence-restrictions'],
+  ]
+  for (const [over, err] of standCases) { writeEv(c, noCapStandingEv(c, over)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, err, 'standing ' + JSON.stringify(over)) }
+  // 기존 스키마에 'none' 을 끼우면 필드 집합이 달라 거부(느슨한 해석 없음)
+  writeEv(c, { ...c.evidence(), daily_run_cap: 'none' }); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, 'owner-evidence-invalid')
+  writeEv(c, { ...dropKey(standingEv(c), 'max_daily_runs'), daily_run_cap: 'none' }); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, 'owner-evidence-invalid')
+  // 기존 증거는 그대로 유효(대조군)
+  writeEv(c, c.evidence()); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, undefined); writeEv(c, standingEv(c)); assert.equal(G.readOwnerEvidence(c.repo, n, want(c)).err, undefined)
+})
+
+test('하루 상한 없음: 승인된 요청 6건(>4) 모두 1회씩 done, 하루 횟수는 계속 세어 기록, 재발송·중복 0, 알 수 없는 종류 0', async () => {
+  const c = ctx({ evidence: (cc) => noCapDateEv(cc) }); await ready(c)
+  assert.equal(c.approve({ kind: 'other-kind' }).reason, 'kind-not-allowed')
+  const ids = []
+  for (let i = 0; i < 6; i++) { const a = c.approve(); assert.equal(a.status, 'approved', JSON.stringify(a)); ids.push(a.request_id); const r = await L.tick(c.opt()); assert.equal(r.status, 'done', i + JSON.stringify(r)); assert.equal(r.request_id, a.request_id) }
+  assert.equal(c.launches(), 6); assert.equal(budgetOf(c), 6); assert.equal(L.status({ base: c.base }).daily.runs, 6)
+  const log = c.logText(); assert.equal((log.match(/"ev":"claim"/g) || []).length, 6); assert.ok(log.includes('"daily_cap":"none"')); assert.ok(log.includes('"daily_runs":6')); assert.ok(!log.includes('daily-cap'))
+  for (let i = 0; i < 3; i++) assert.equal((await L.tick(c.opt())).status, 'idle')
+  assert.equal(c.launches(), 6); for (const id of ids) assert.equal(c.outcome(id).outcome, 'done')
+})
+
+test('하루 상한 없음이어도 정지 장치는 그대로: 대표님 세션·KILL·검증된 FAIL 보류·만료(오늘 아님) → 기동 0', async () => {
+  let c = ctx({ evidence: (cc) => noCapDateEv(cc) }); await ready(c)
+  for (let i = 0; i < 5; i++) { c.approve(); assert.equal((await L.tick(c.opt())).status, 'done') }
+  const fa = c.approve(); const rf = await L.tick(c.opt('ok', { checksOverride: { syntax: ['a.cjs'], tests: ['bad.test.cjs'] } })); assert.equal(rf.verdict, 'FAIL'); assert.equal(rf.request_id, fa.request_id); assert.equal(c.launches(), 6)
+  const b = c.approve(); assert.equal((await L.tick(c.opt())).reason, 'verified-fail-hold'); assert.equal(c.launches(), 6); assert.ok(!hasClaim(c, b.request_id))
+  c = ctx({ evidence: (cc) => noCapDateEv(cc) }); await ready(c); c.approve(); c.ownerLive(4242)
+  const ro = await L.tick(c.opt()); assert.equal(ro.status, 'held'); assert.match(ro.reason, /^owner-/); assert.equal(c.launches(), 0)
+  c = ctx({ evidence: (cc) => noCapDateEv(cc) }); await ready(c); c.approve(); fs.writeFileSync(c.p.kill, ''); assert.equal((await L.tick(c.opt())).status, 'killed'); assert.equal(c.launches(), 0)
+  c = ctx({ evidence: (cc) => noCapDateEv(cc) }); await ready(c); const exp = c.approve()
+  const future = Date.now() + 2 * 24 * HR
+  const evPath = path.join(c.repo, G.OWNER_EVIDENCE_REL)
+  const owner = JSON.parse(fs.readFileSync(evPath, 'utf8'))
+  assert.equal(G.readOwnerEvidence(c.repo, future, { project: 'MC', host: owner.host, repo: owner.repo, kinds: ['mc-verify-summary-v1'] }).err, 'owner-evidence-not-today')
+  // 요청 TTL도 먼저 만료된다. tick은 승인 사슬 검사 전에 만료 요청을 걸러 idle로 돌아온다.
+  const rx = await L.tick(c.opt('ok', { now: () => future })); assert.equal(rx.status, 'idle'); assert.equal(c.launches(), 0); assert.ok(!hasClaim(c, exp.request_id))
+})
+
+test('기존 증거의 명시적 낮은 상한은 그대로 승인된 상한: max_daily_runs 2 → 2건 뒤 daily-cap, 요청은 소비되지 않음', async () => {
+  const c = ctx({ evidence: (cc) => ({ ...cc.evidence(), max_daily_runs: 2 }) }); await ready(c)
+  for (let i = 0; i < 2; i++) { c.approve(); assert.equal((await L.tick(c.opt())).status, 'done') }
+  const a = c.approve(); const r = await L.tick(c.opt()); assert.equal(r.reason, 'daily-cap'); assert.equal(c.launches(), 2); assert.ok(!hasClaim(c, a.request_id)); assert.ok(!hasOutcome(c, a.request_id))
+  assert.ok(c.logText().includes('"daily_cap":2'))
 })

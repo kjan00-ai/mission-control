@@ -7,7 +7,7 @@
 //   - 실행 가능한 작업은 코드에 고정된 카탈로그(CATALOG)뿐. 임의 프롬프트·셸·GitHub·배포·타 프로젝트·운영 DB·권한 완화 없음.
 //   - Claude 는 공식 CLI, 새 세션 ID, --tools "" (도구 0개), --strict-mcp-config. 프롬프트 = 고정 틀 + runner 가 만든 고정 필드 증거(JSON)뿐.
 //   - 대표님 우선: 살아 있거나 판정 불가인 MC 세션이 하나라도 있으면, 또는 세션 목록이 직전 tick 과 다르면 아무것도 보내지 않는다(live-guard).
-//   - 같은 요청은 한 번만 보낸다(독점 claim). 실패는 다시 보내지 않고 이유만 남긴다. 하루 상한·연속 실패 자동 정지(HALT)·kill switch(KILL).
+//   - 같은 요청은 한 번만 보낸다(독점 claim). 실패는 다시 보내지 않고 이유만 남긴다. 하루 상한(대표님 증거가 '하루 상한 없음' 스키마면 상한 없이 세기만)·연속 실패 자동 정지(HALT)·kill switch(KILL).
 //   - 로그(JSONL)는 시각·사건·이유·해시만. 프롬프트·응답 원문·비밀 없음. 요약 본문은 작업 산출물로 results/ 에만.
 'use strict'
 const fs = require('fs')
@@ -388,7 +388,9 @@ async function tick(o) {
     if (chainBad) { log('hold', { request: pick.id, reason: chainBad }); return { status: 'held', reason: chainBad, request_id: pick.id } }
     if (!gate.ok) { log('hold', { request: pick.id, reason: gate.reason, holds: (gate.holds || []).length }); return { status: 'held', reason: gate.reason, request_id: pick.id } }
     const day = ymd(nowMs); if (!st.daily || st.daily.date !== day) st.daily = { date: day, runs: 0 }
-    if (st.daily.runs >= Math.min(LIMITS.MAX_DAILY_RUNS, c.owner.ev.max_daily_runs)) { log('hold', { request: pick.id, reason: 'daily-cap' }); return { status: 'held', reason: 'daily-cap', request_id: pick.id } }
+    // 하루 상한: 대표님 증거가 정한다(숫자 상한 = 기존대로, 하루 상한 없음 스키마 = 막지 않음, 해석 불가 = 0). 실행 횟수는 어느 경우든 계속 세어 기록한다(감사용).
+    const cap0 = G.dailyCapOf(c.owner.ev, LIMITS.MAX_DAILY_RUNS)
+    if (st.daily.runs >= cap0) { log('hold', { request: pick.id, reason: 'daily-cap' }); return { status: 'held', reason: 'daily-cap', request_id: pick.id } }
     const r = pick.r; const repo = realOr(r.repo)
     const tr0 = trackedState(repo)
     if (!tr0) { log('hold', { request: pick.id, reason: 'repo-unreadable' }); return { status: 'held', reason: 'repo-unreadable', request_id: pick.id } }
@@ -415,7 +417,7 @@ async function tick(o) {
     if (!cl.ok) { log('hold', { request: pick.id, reason: 'claim-unwritable' }); return { status: 'held', reason: 'claim-unwritable', request_id: pick.id } }
     if (!cl.created) { log('hold', { request: pick.id, reason: 'do-not-resend' }); return { status: 'held', reason: 'do-not-resend', request_id: pick.id } }
     B.writeExclusive(path.join(p.execSessions, sid), { request_id: pick.id })
-    log('claim', { request: pick.id, kind: r.kind, commit: r.commit.slice(0, 12), exec_session: sid })
+    log('claim', { request: pick.id, kind: r.kind, commit: r.commit.slice(0, 12), exec_session: sid, daily_runs: st.daily.runs, daily_cap: cap0 === Infinity ? 'none' : cap0 })
     let staged = false // 이 작업이 검증된 FAIL 보류를 이미 남겼는가(발송 실패와 구분하기 위한 표지)
     const fail = (reason, x) => {
       B.writeExclusive(path.join(p.outcomes, pick.id + '.json'), { request_id: pick.id, outcome: 'failed', reason, exec_session_id: sid, ...(staged ? { verified_verdict: 'FAIL' } : {}), ...(x || {}), at: B.utcNow(nowFn()) })
@@ -475,7 +477,7 @@ async function tick(o) {
       log('defer', { request: pick.id, reason }); return { status: 'held', reason, request_id: pick.id, exec_session_id: sid }
     }
     if (ymd(nowF) !== st.daily.date) return deferLaunch('before-send-date-changed')
-    if (st.daily.runs > Math.min(LIMITS.MAX_DAILY_RUNS, c3.owner.ev.max_daily_runs)) return deferLaunch('before-send-daily-cap')
+    if (st.daily.runs > G.dailyCapOf(c3.owner.ev, LIMITS.MAX_DAILY_RUNS)) return deferLaunch('before-send-daily-cap')
     bad = integrity(o, pinRec); if (bad) { fail('integrity-' + bad); return halt(bad) }
     const header = fill(spec.header, { TASK: pick.id })
     const prompt = fill(spec.template, { TASK: pick.id, EVIDENCE: evJson })

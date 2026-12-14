@@ -36,7 +36,7 @@ function ctx(opts) {
   c.evidence = () => ({ authority: 'owner-direct', forbidden: ['github-push-pr-merge'], host: 'H', kinds: [KIND], max_daily_runs: 4, project: 'MC', repo: c.repo, requires: ['warren-approval-same-commit-and-manifest'],
     schema: 'maia.live-owner-scope.v1', source_instructions: ['test'], tz: 'Asia/Seoul', valid_date: G.kstDate(Date.now()) })
   fs.mkdirSync(path.join(c.repo, path.dirname(G.OWNER_EVIDENCE_REL)), { recursive: true })
-  fs.writeFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL), JSON.stringify(c.evidence()))
+  fs.writeFileSync(path.join(c.repo, G.OWNER_EVIDENCE_REL), JSON.stringify(typeof o.evidence === 'function' ? o.evidence(c) : c.evidence()))
   commit(c.repo, 'c')
   c.head = () => g(c.repo, 'rev-parse', 'HEAD').stdout.trim()
   fs.writeFileSync(path.join(c.warren, 'review-l2.md'), '# l2\n')
@@ -409,6 +409,23 @@ test('핀 폐포: REQUIRED_PINNED 는 소스에서 다시 계산한 require 폐�
   const f = path.join(c2.p.outcomes, c2.ids[0] + '.json'); const j = JSON.parse(fs.readFileSync(f, 'utf8')); assert.ok(['ack-exact', 'task-id'].includes(j.start_kind))
   for (const k of ['mismatch', 'weird', '', null, 5]) { fs.writeFileSync(f, JSON.stringify({ ...j, start_kind: k })); assert.equal((await S.runApprovedBatch(c2.bopt())).reason, 'closed-start-evidence-missing') }
   fs.writeFileSync(f, JSON.stringify(j)); assert.equal((await S.runApprovedBatch(c2.bopt())).status, 'completed'); assert.equal(c2.launches(), 2) // 원래 값이면 이어서 둘째만
+})
+
+// ---- MC 하루 실행 상한 제거(대표님 2026-12-14): 상한 없음 증거에서도 배치는 정확히 2건, 계획 밖 승인 요청은 건드리지 않는다 ----
+const noCapEv = (c) => ({ authority: 'owner-direct', daily_run_cap: 'none', forbidden: [...G.STANDING_FORBIDDEN], host: 'H', kinds: [KIND], project: 'MC', repo: c.repo, requires: [...G.STANDING_REQUIRES],
+  schema: G.NO_CAP_DATE_SCHEMA, source_instructions: ['test-no-daily-cap'], tz: 'Asia/Seoul', valid_date: G.kstDate(Date.now()) })
+const presetDaily = (c, runs) => { const st = JSON.parse(fs.readFileSync(c.p.state, 'utf8')); st.daily = { date: G.kstDate(Date.now()).replace(/-/g, ''), runs }; fs.writeFileSync(c.p.state, JSON.stringify(st)) }
+const dailyRuns = (c) => JSON.parse(fs.readFileSync(c.p.state, 'utf8')).daily.runs
+
+test('하루 상한 없음: 오늘 이미 5건 실행된 뒤에도 승인된 2건 배치는 정확히 2건만 실행, 계획 밖 4건은 소비 0, 하루 횟수는 계속 센다; 대조군(기존 상한 4)은 기동 0', async () => {
+  const c = await prep(6, undefined, undefined, { evidence: noCapEv }); presetDaily(c, 5)
+  const r = await S.runApprovedBatch(c.bopt()); assert.equal(r.status, 'completed', JSON.stringify(r)); assert.equal(r.dispatched, 2); assert.equal(c.launches(), 2)
+  assert.deepEqual(r.completed.map((x) => x.request_id), c.ids.slice(0, 2)); assert.equal(dailyRuns(c), 7)
+  for (const id of c.ids.slice(2)) { assert.ok(!c.has('claims', id) && !c.has('outcomes', id), id); assert.ok(c.has('queue', id), id) }
+  const r2 = await S.runApprovedBatch(c.bopt()); assert.equal(r2.status, 'already-complete'); assert.equal(r2.dispatched, 0); assert.equal(c.launches(), 2) // 재실행·중복 발송 0
+  const d = await prep(3); presetDaily(d, 4) // 기존 날짜형 증거(max_daily_runs 4): 상한 그대로
+  const rd = await S.runApprovedBatch(d.bopt()); assert.equal(rd.status, 'held'); assert.equal(rd.reason, 'tick-held:daily-cap'); assert.equal(d.launches(), 0)
+  for (const id of d.ids) assert.ok(!d.has('claims', id) && !d.has('outcomes', id), id)
 })
 
 test('정적 경계: 이 진입점은 큐 탐색·파일 쓰기·프로세스·네트워크가 없고 tick 호출 지점은 1곳, 최대 2건, 운영 고정값, CLI 는 스위치 없으면 무동작', () => {

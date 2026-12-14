@@ -1,14 +1,33 @@
 {
  "authority": "owner-direct",
- "forbidden": ["arbitrary-prompt", "shell", "github-push-pr-merge", "deploy", "other-projects", "production-db", "permission-relaxation", "user-privilege-change"],
+ "forbidden": [
+  "arbitrary-prompt",
+  "shell",
+  "github-push-pr-merge",
+  "deploy",
+  "other-projects",
+  "production-db",
+  "permission-relaxation",
+  "user-privilege-change"
+ ],
  "host": "TenBillion",
- "kinds": ["mc-verify-summary-v1"],
- "max_daily_runs": 4,
+ "kinds": [
+  "mc-verify-summary-v1"
+ ],
  "project": "MC",
  "repo": "/home/bestconsulting/mc-maia-autopilot",
- "requires": ["warren-approval-same-commit-and-manifest", "root-l2-before-install", "owner-sessions-closed"],
- "schema": "maia.live-owner-scope.v1",
- "source_instructions": ["MC-HANDOFF-1324 §4 (2026-12-14)", "MC-LOCAL-LIVE-1326 (2026-12-14)", "MC-LIVE-GUARD-1349 (2026-12-14)"],
+ "requires": [
+  "warren-approval-same-commit-and-manifest",
+  "root-l2-before-install",
+  "owner-sessions-closed"
+ ],
+ "schema": "maia.live-owner-scope.no-daily-cap.v1",
+ "source_instructions": [
+  "Sentinel_1aabf5425b6081918896c9ebc2641065: owner explicitly removes daily run count limit",
+  "Sentinel_f7e193460b1881918143fdebf39095c8: one 12/15 KST trial of two read-only summaries only; restore existing settings",
+  "Sentinel_5499b7f573108191bded24ba79412e43: exact trial scope, no lasting installation or other project changes"
+ ],
  "tz": "Asia/Seoul",
- "valid_date": "2026-12-14"
+ "valid_date": "2026-12-15",
+ "daily_run_cap": "none"
 }
