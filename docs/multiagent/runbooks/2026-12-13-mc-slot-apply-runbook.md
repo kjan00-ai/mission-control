@@ -416,3 +416,9 @@ MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs cancel --root $R
 - **중지**: 스위치(`MAIA_AUTOPILOT_ENABLE`) 미설정 = 아무것도 안 함. 진행 중이면 `cancel` 또는 SIGTERM. 기록은 지우지 않는다.
 - **장애 경계**: 단계 상한 150초·전체 1200초·단계 5개. Claude CLI 실패·인증 만료·요금 한도는 `start-*`/`result-not-ok` 로 그 단계에서 멈추고 재시도하지 않는다. WSL 온디맨드라 꺼져 있으면 아무것도 돌지 않는다(정상).
 - **미해결**: ① 운영(live) 승인 채널 미정 — 지금은 test 영역·mock 승인뿐 ② 실행 카탈로그가 무변경 시험 하나뿐 — 실제 업무 작업의 완료 판정(무엇을 증거로 완료라 할지)이 정해지지 않음 ③ `sent-unconfirmed` 복구는 사람 몫(자동 대조 없음) ④ 단계 슬롯 창 180초 안에 끝나는 작업만 연쇄 가능 — 긴 작업은 §12 연결안이 필요 ⑤ AIV(Windows)·다른 프로젝트 미적용 ⑥ (해결) 시험 전체 실행에서 드물게 한 건이 흔들렸다. 반복 실행으로 재현해 보니 단계 완료가 `stale-event` 로 거부된 것이었다: 완료 이벤트 시각이 무장 시각보다 이르거나 게시 시각보다 늦게 찍혔다. 같은 시계로 차례대로 잰 값이라 WSL 시계가 뒤로 움직인 것으로 추정한다(직접 관측은 못 함). 무장 ≤ 이벤트 ≤ 게시를 단조 시각으로 고정하고, 뒤로 가는 시계로 시험을 추가했다. 상시 구동 시에도 같은 위험이 있으므로 사슬 기록의 `completion_reason` 을 본다.
+
+### 14.5 실제 Claude CLI 무변경 시험 1회 (2026-12-14 04:16 UTC, 호스트 TenBillion, HEAD `c66674a`)
+- seed(T0) 1회 뒤 **`chain` 명령 한 번**으로 T0 완료 → T1 실제 출력 착수·완료 → T1 완료 → T2 실제 출력 착수·완료 → `queue-empty`(종료 코드 0). 사람 개입 없음. 같은 명령 재실행 = `already-started`, 재발송 0.
+- 각 단계 스트림 순서(이벤트 종류만): hook_started·hook_response → `system/init`(~0.8초, 바인딩만) → `assistant`(~1.7–1.8초, 이 시점에 착수 기록 `ack-exact`) → `result/success`. init 과 착수 사이 약 1초가 §13 의 init 기준과 이번 출력 기준의 차이다.
+- 모델 `claude-haiku-5-5`, CLI 2.1.346, 도구 0, 실행 전후 HEAD 동일·`git status` 빈 결과. 트랜스크립트 독립 대조: 세 세션 모두 세션 ID 일치, 응답 = `MAIA-ACK <작업 ID>`, `end_turn`, 도구 사용 0.
+- 로그(원문·경로 없음): `docs/multiagent/runbooks/evidence/2026-12-14-auto-chain-1236-real-cli.json`.

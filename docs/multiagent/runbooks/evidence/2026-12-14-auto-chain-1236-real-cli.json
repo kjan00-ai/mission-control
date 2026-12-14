@@ -1,0 +1,558 @@
+{
+ "schema": "maia.handoff.v1.evidence",
+ "id": "MC-AUTO-CHAIN-1236-real-cli-run",
+ "note": "실제 Claude CLI 무변경 시험 1회(seed + chain 한 명령 2단계 + 같은 명령 재실행). 원문·경로·비밀 없음: 이벤트 종류·ID·판정만.",
+ "command_outputs": [
+  {
+   "head": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "host": "TenBillion"
+  },
+  {
+   "status": "bound",
+   "task_id": "MC-CHAIN-1236-T0",
+   "spec_id": "mc-noop-ack-v1",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "step_slot_id": "MC-SLOT-20261214-ch0x"
+  },
+  {
+   "status": "registered",
+   "next_task_id": "MC-CHAIN-1236-T1",
+   "after_slot_id": "MC-SLOT-20261214-ch0x",
+   "route": "MC_DESKTOP"
+  },
+  {
+   "status": "bound",
+   "task_id": "MC-CHAIN-1236-T1",
+   "spec_id": "mc-noop-ack-v1",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "step_slot_id": "MC-SLOT-20261214-ch1x"
+  },
+  {
+   "status": "registered",
+   "next_task_id": "MC-CHAIN-1236-T2",
+   "after_slot_id": "MC-SLOT-20261214-ch1x",
+   "route": "MC_DESKTOP"
+  },
+  {
+   "status": "bound",
+   "task_id": "MC-CHAIN-1236-T2",
+   "spec_id": "mc-noop-ack-v1",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "step_slot_id": "MC-SLOT-20261214-ch2x"
+  },
+  {
+   "status": "started",
+   "link_id": "MC-DISPATCH-db9d92902db21557",
+   "task_id": "MC-CHAIN-1236-T0",
+   "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+   "start_evidence": {
+    "schema": "maia.handoff.v1.exec-start",
+    "link_id": "MC-DISPATCH-db9d92902db21557",
+    "project": "MC",
+    "task_id": "MC-CHAIN-1236-T0",
+    "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+    "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+    "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+    "host": "TenBillion",
+    "model": "claude-haiku-5-5",
+    "claude_code_version": "2.1.346",
+    "permission_mode": "default",
+    "tools_count": 0,
+    "init_uuid": "87fc6108-e054-4c46-8cc7-c134158c9d1d",
+    "init_observed_at": "2026-12-14T04:16:30Z",
+    "output_kind": "ack-exact",
+    "output_uuid": "84f2a3c9-9699-45e7-9208-bc80a0622f8a",
+    "observed_at": "2026-12-14T04:16:31Z",
+    "source": "claude-cli-stream-json-first-output"
+   },
+   "outcome": "ack-ok",
+   "completion": {
+    "status": "published",
+    "reason": null,
+    "event_id": "MC-TASK_COMPLETED-821167355e113782",
+    "slot_id": "MC-SLOT-20261214-ch0x"
+   }
+  },
+  {
+   "status": "chain-ended",
+   "schema": "maia.handoff.v1.chain",
+   "chain_id": "CHAIN-4abd278bf150ed94",
+   "project": "MC",
+   "after_slot_id": "MC-SLOT-20261214-ch0x",
+   "planned": [
+    "MC-CHAIN-1236-T1",
+    "MC-CHAIN-1236-T2"
+   ],
+   "steps": [
+    {
+     "i": 0,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch0x",
+     "task_id": "MC-CHAIN-1236-T1",
+     "status": "started",
+     "reason": null,
+     "outcome": "ack-ok",
+     "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+     "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+     "started_kind": "ack-exact",
+     "completion": "published"
+    },
+    {
+     "i": 1,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch1x",
+     "task_id": "MC-CHAIN-1236-T2",
+     "status": "started",
+     "reason": null,
+     "outcome": "ack-ok",
+     "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+     "link_id": "MC-DISPATCH-06cf66b127a80190",
+     "started_kind": "ack-exact",
+     "completion": "published"
+    }
+   ],
+   "reason": "queue-empty",
+   "max_steps": 5,
+   "started_at": "2026-12-14T04:16:32Z",
+   "ended_at": "2026-12-14T04:16:39Z"
+  },
+  {
+   "chain_exit": 0
+  },
+  {
+   "status": "chain-ended",
+   "schema": "maia.handoff.v1.chain",
+   "chain_id": "CHAIN-92aa6ba255f7faaa",
+   "project": "MC",
+   "after_slot_id": "MC-SLOT-20261214-ch0x",
+   "planned": [
+    "MC-CHAIN-1236-T1",
+    "MC-CHAIN-1236-T2"
+   ],
+   "steps": [
+    {
+     "i": 0,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch0x",
+     "task_id": "MC-CHAIN-1236-T1",
+     "status": "done",
+     "reason": "already-started",
+     "outcome": null,
+     "exec_session_id": null,
+     "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+     "started_kind": null,
+     "completion": null
+    }
+   ],
+   "reason": "already-started",
+   "max_steps": 5,
+   "started_at": "2026-12-14T04:16:39Z",
+   "ended_at": "2026-12-14T04:16:39Z"
+  },
+  {
+   "rerun_exit": 3
+  },
+  {
+   "porcelain": "",
+   "head_after": "c66674ac28f0d39d7e7e88a988455811bd65e414"
+  }
+ ],
+ "chain_records": [
+  {
+   "schema": "maia.handoff.v1.chain",
+   "chain_id": "CHAIN-4abd278bf150ed94",
+   "project": "MC",
+   "after_slot_id": "MC-SLOT-20261214-ch0x",
+   "planned": [
+    "MC-CHAIN-1236-T1",
+    "MC-CHAIN-1236-T2"
+   ],
+   "steps": [
+    {
+     "i": 0,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch0x",
+     "task_id": "MC-CHAIN-1236-T1",
+     "status": "started",
+     "reason": null,
+     "outcome": "ack-ok",
+     "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+     "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+     "started_kind": "ack-exact",
+     "completion": "published"
+    },
+    {
+     "i": 1,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch1x",
+     "task_id": "MC-CHAIN-1236-T2",
+     "status": "started",
+     "reason": null,
+     "outcome": "ack-ok",
+     "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+     "link_id": "MC-DISPATCH-06cf66b127a80190",
+     "started_kind": "ack-exact",
+     "completion": "published"
+    }
+   ],
+   "reason": "queue-empty",
+   "max_steps": 5,
+   "started_at": "2026-12-14T04:16:32Z",
+   "ended_at": "2026-12-14T04:16:39Z"
+  },
+  {
+   "schema": "maia.handoff.v1.chain",
+   "chain_id": "CHAIN-92aa6ba255f7faaa",
+   "project": "MC",
+   "after_slot_id": "MC-SLOT-20261214-ch0x",
+   "planned": [
+    "MC-CHAIN-1236-T1",
+    "MC-CHAIN-1236-T2"
+   ],
+   "steps": [
+    {
+     "i": 0,
+     "completion_reason": null,
+     "after_slot_id": "MC-SLOT-20261214-ch0x",
+     "task_id": "MC-CHAIN-1236-T1",
+     "status": "done",
+     "reason": "already-started",
+     "outcome": null,
+     "exec_session_id": null,
+     "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+     "started_kind": null,
+     "completion": null
+    }
+   ],
+   "reason": "already-started",
+   "max_steps": 5,
+   "started_at": "2026-12-14T04:16:39Z",
+   "ended_at": "2026-12-14T04:16:39Z"
+  }
+ ],
+ "receipts": {
+  "MC-DISPATCH-06cf66b127a80190.exec-result.json": {
+   "link_id": "MC-DISPATCH-06cf66b127a80190",
+   "task_id": "MC-CHAIN-1236-T2",
+   "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+   "fail": null,
+   "result": {
+    "subtype": "success",
+    "is_error": false,
+    "num_turns": 1,
+    "ack_ok": true,
+    "session_ok": true
+   },
+   "foreign_events": 0,
+   "repo_unchanged": true,
+   "trace": [
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 245
+    },
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 245
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 381
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 676
+    },
+    {
+     "t": "system",
+     "s": "init",
+     "own": true,
+     "ms": 794
+    },
+    {
+     "t": "assistant",
+     "s": "",
+     "own": true,
+     "ms": 1704
+    },
+    {
+     "t": "rate_limit_event",
+     "s": "",
+     "own": true,
+     "ms": 1896
+    },
+    {
+     "t": "result",
+     "s": "success",
+     "own": true,
+     "ms": 1896
+    }
+   ],
+   "at": "2026-12-14T04:16:39Z"
+  },
+  "MC-DISPATCH-06cf66b127a80190.sent.json": {
+   "link_id": "MC-DISPATCH-06cf66b127a80190",
+   "send_ref": "run-f1481c7c640478a2",
+   "at": "2026-12-14T04:16:36Z"
+  },
+  "MC-DISPATCH-06cf66b127a80190.start-evidence.json": {
+   "schema": "maia.handoff.v1.exec-start",
+   "link_id": "MC-DISPATCH-06cf66b127a80190",
+   "project": "MC",
+   "task_id": "MC-CHAIN-1236-T2",
+   "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "host": "TenBillion",
+   "model": "claude-haiku-5-5",
+   "claude_code_version": "2.1.346",
+   "permission_mode": "default",
+   "tools_count": 0,
+   "init_uuid": "0e9d8cbe-5376-4dd8-a07b-ac18c6737122",
+   "init_observed_at": "2026-12-14T04:16:37Z",
+   "output_kind": "ack-exact",
+   "output_uuid": "c8788212-7ffc-4c9b-90bd-503bb84a69f7",
+   "observed_at": "2026-12-14T04:16:38Z",
+   "source": "claude-cli-stream-json-first-output"
+  },
+  "MC-DISPATCH-06cf66b127a80190.started.json": {
+   "link_id": "MC-DISPATCH-06cf66b127a80190",
+   "task_id": "MC-CHAIN-1236-T2",
+   "start_ref": "run-234d6fbc5f412af8",
+   "at": "2026-12-14T04:16:38Z"
+  },
+  "MC-DISPATCH-db9d92902db21557.exec-result.json": {
+   "link_id": "MC-DISPATCH-db9d92902db21557",
+   "task_id": "MC-CHAIN-1236-T0",
+   "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+   "fail": null,
+   "result": {
+    "subtype": "success",
+    "is_error": false,
+    "num_turns": 1,
+    "ack_ok": true,
+    "session_ok": true
+   },
+   "foreign_events": 0,
+   "repo_unchanged": true,
+   "trace": [
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 662
+    },
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 662
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 662
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 702
+    },
+    {
+     "t": "system",
+     "s": "init",
+     "own": true,
+     "ms": 825
+    },
+    {
+     "t": "assistant",
+     "s": "",
+     "own": true,
+     "ms": 1843
+    },
+    {
+     "t": "rate_limit_event",
+     "s": "",
+     "own": true,
+     "ms": 2077
+    },
+    {
+     "t": "result",
+     "s": "success",
+     "own": true,
+     "ms": 2077
+    }
+   ],
+   "at": "2026-12-14T04:16:32Z"
+  },
+  "MC-DISPATCH-db9d92902db21557.sent.json": {
+   "link_id": "MC-DISPATCH-db9d92902db21557",
+   "send_ref": "run-6367f0c301cc41c6",
+   "at": "2026-12-14T04:16:29Z"
+  },
+  "MC-DISPATCH-db9d92902db21557.start-evidence.json": {
+   "schema": "maia.handoff.v1.exec-start",
+   "link_id": "MC-DISPATCH-db9d92902db21557",
+   "project": "MC",
+   "task_id": "MC-CHAIN-1236-T0",
+   "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "host": "TenBillion",
+   "model": "claude-haiku-5-5",
+   "claude_code_version": "2.1.346",
+   "permission_mode": "default",
+   "tools_count": 0,
+   "init_uuid": "87fc6108-e054-4c46-8cc7-c134158c9d1d",
+   "init_observed_at": "2026-12-14T04:16:30Z",
+   "output_kind": "ack-exact",
+   "output_uuid": "84f2a3c9-9699-45e7-9208-bc80a0622f8a",
+   "observed_at": "2026-12-14T04:16:31Z",
+   "source": "claude-cli-stream-json-first-output"
+  },
+  "MC-DISPATCH-db9d92902db21557.started.json": {
+   "link_id": "MC-DISPATCH-db9d92902db21557",
+   "task_id": "MC-CHAIN-1236-T0",
+   "start_ref": "run-e3bfe8b299321af0",
+   "at": "2026-12-14T04:16:31Z"
+  },
+  "MC-DISPATCH-dbcdc53c49a46e5d.exec-result.json": {
+   "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+   "task_id": "MC-CHAIN-1236-T1",
+   "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+   "fail": null,
+   "result": {
+    "subtype": "success",
+    "is_error": false,
+    "num_turns": 1,
+    "ack_ok": true,
+    "session_ok": true
+   },
+   "foreign_events": 0,
+   "repo_unchanged": true,
+   "trace": [
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 255
+    },
+    {
+     "t": "system",
+     "s": "hook_started",
+     "own": true,
+     "ms": 255
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 385
+    },
+    {
+     "t": "system",
+     "s": "hook_response",
+     "own": true,
+     "ms": 685
+    },
+    {
+     "t": "system",
+     "s": "init",
+     "own": true,
+     "ms": 795
+    },
+    {
+     "t": "assistant",
+     "s": "",
+     "own": true,
+     "ms": 1799
+    },
+    {
+     "t": "rate_limit_event",
+     "s": "",
+     "own": true,
+     "ms": 1973
+    },
+    {
+     "t": "result",
+     "s": "success",
+     "own": true,
+     "ms": 1973
+    }
+   ],
+   "at": "2026-12-14T04:16:36Z"
+  },
+  "MC-DISPATCH-dbcdc53c49a46e5d.sent.json": {
+   "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+   "send_ref": "run-9503b6bde3f8de45",
+   "at": "2026-12-14T04:16:33Z"
+  },
+  "MC-DISPATCH-dbcdc53c49a46e5d.start-evidence.json": {
+   "schema": "maia.handoff.v1.exec-start",
+   "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+   "project": "MC",
+   "task_id": "MC-CHAIN-1236-T1",
+   "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+   "spec_sha": "d5750c485d8faa4b1f1d6c007cd76d183ddf2d40c603f68bd8f40ee89216d713",
+   "commit": "c66674ac28f0d39d7e7e88a988455811bd65e414",
+   "host": "TenBillion",
+   "model": "claude-haiku-5-5",
+   "claude_code_version": "2.1.346",
+   "permission_mode": "default",
+   "tools_count": 0,
+   "init_uuid": "670faee3-359e-4135-abbf-c43a6abff6b4",
+   "init_observed_at": "2026-12-14T04:16:34Z",
+   "output_kind": "ack-exact",
+   "output_uuid": "88b5cd98-0e11-4495-abc4-be2cea5e60d6",
+   "observed_at": "2026-12-14T04:16:35Z",
+   "source": "claude-cli-stream-json-first-output"
+  },
+  "MC-DISPATCH-dbcdc53c49a46e5d.started.json": {
+   "link_id": "MC-DISPATCH-dbcdc53c49a46e5d",
+   "task_id": "MC-CHAIN-1236-T1",
+   "start_ref": "run-8692fb1be5528975",
+   "at": "2026-12-14T04:16:35Z"
+  }
+ },
+ "transcript_cross_check": [
+  {
+   "task_id": "MC-CHAIN-1236-T0",
+   "exec_session_id": "22549e0b-3845-4ad5-8fe2-ace0cf77a72c",
+   "all_records_same_session": true,
+   "answer_is_ack": true,
+   "last_stop_reason": "end_turn",
+   "tool_uses": 0
+  },
+  {
+   "task_id": "MC-CHAIN-1236-T1",
+   "exec_session_id": "1d3e7ecc-5a83-44a5-8628-83ba8a93ad31",
+   "all_records_same_session": true,
+   "answer_is_ack": true,
+   "last_stop_reason": "end_turn",
+   "tool_uses": 0
+  },
+  {
+   "task_id": "MC-CHAIN-1236-T2",
+   "exec_session_id": "1dfb10ec-be9b-4be9-84cb-001c4fd78298",
+   "all_records_same_session": true,
+   "answer_is_ack": true,
+   "last_stop_reason": "end_turn",
+   "tool_uses": 0
+  }
+ ]
+}
