@@ -14,6 +14,7 @@
 // 하지 않는 것: 프로세스 실행·네트워크·Claude 기동(headless 포함)·승인/요청/계획/포인터 생성·권한 중계·답장 도구·전역 설정 변경.
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 const os = require('os')
 const L = require('./live-runner.cjs')
 const H = require('./visible-handoff.cjs')
@@ -28,13 +29,38 @@ const ENABLE_ENV = 'MC_QUEUE_CHANNEL_ENABLE'
 const BASE_ENV = 'MC_QUEUE_BASE' // 기본값 없음: 명시해야만 돈다(운영 기준 폴더로 조용히 붙지 않게)
 const LIMITS = Object.freeze({ QUIET_MS: 10 * 1000, POLL_MS: 5000, MAX_REG_BYTES: 8192, CLOCK_TOL_MS: 5000 })
 const READ_ONLY_TOOLS = Object.freeze(['Read', 'Grep', 'Glob'])
-// 고정 읽기 전용 MC 작업(요청 kind → 문구). 승인된 요청의 kind 가 여기에 없으면 발송하지 않는다.
-const VISIBLE_TASKS = Object.freeze({
-  'mc-verify-summary-v1': (id, nonce) => `사전 승인된 MC 읽기 전용 점검 ${id} 입니다. Glob·Read·Grep 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ` +
-    `${MC_CWD} 에서 다음 파일이 모두 있는지 Glob 으로 확인하세요: ${L.CATALOG['mc-verify-summary-v1'].syntax.join(', ')}. ` +
-    `첫 줄은 정확히 "${H.ackOf(id)}", 마지막 줄은 정확히 "${doneLine(id, nonce, 'PASS')}"(모두 있음) 또는 "${doneLine(id, nonce, 'FAIL')}" 로 끝내세요.`,
+// ---- 가시 세션 전용 작업 종류(headless 카탈로그와 분리) ----
+// headless live-runner CATALOG 의 kind(예: mc-verify-summary-v1 = 시험 요약)는 이 경로에서 언제나 거부한다: 그 승인을 다른 작업(파일 존재 확인)의 승인으로 쓰지 않는다.
+// 가시 kind 는 CATALOG 에 넣지 않는다(일반 tick 이 headless 로 실행하지 못하게). 사양은 아래 리터럴이 전부이며(다른 모듈 값을 참조하지 않음), 해시는 소스에 고정한다.
+// 사양이 바뀌면 고정 해시와 달라져 그 kind 는 꺼진다(fail-closed) — 사양 변경 = 해시 갱신 = 새 승인.
+const VISIBLE_SPECS = Object.freeze({
+  'mc-visible-presence-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: ROUTE, cwd: MC_CWD,
+    tools: Object.freeze(['Glob', 'Grep', 'Read']),
+    files: Object.freeze(['autopilot.cjs', 'handoff-bus.cjs', 'next-link.cjs', 'slot-cli.cjs', 'slot-waiter.cjs', 'stall-reconcile.cjs', 'wake-adapter.cjs', 'live-runner.cjs', 'live-guard.cjs'].map((f) => 'scripts/maia-handoff/' + f)),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 MC 가시 세션 읽기 전용 파일 존재 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 에서 다음 파일이 모두 있는지 Glob 으로 확인하세요: {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 있음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
 })
-function doneLine(id, nonce, verdict) { return `MAIA-DONE ${id} ${nonce} ${verdict}` }
+const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f' })
+const fillT = (t, m) => Object.keys(m).reduce((s, k) => s.split('{' + k + '}').join(m[k]), t)
+// 도메인 분리 해시: headless specSha({id,...CATALOG}) 와 같은 값이 나올 수 없다
+const visibleSpecSha = (kind) => (Object.prototype.hasOwnProperty.call(VISIBLE_SPECS, kind) ? crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-visible-spec-digest.v1', id: kind, ...VISIBLE_SPECS[kind] })).digest('hex') : null)
+// 사용 가능한 가시 kind: 고정 해시 일치 · headless 카탈로그와 겹치지 않음 · 도구 ⊆ 읽기 전용 · 경로/대상 고정
+const visibleKindOk = (kind) => {
+  const s = Object.prototype.hasOwnProperty.call(VISIBLE_SPECS, kind) ? VISIBLE_SPECS[kind] : null
+  return !!s && !Object.prototype.hasOwnProperty.call(L.CATALOG, kind) && VISIBLE_SPEC_PINNED[kind] === visibleSpecSha(kind) &&
+    s.route === ROUTE && s.cwd === MC_CWD && s.tools.every((t) => READ_ONLY_TOOLS.includes(t))
+}
+function doneLine(id, nonce, verdict) { return fillT(VISIBLE_SPECS['mc-visible-presence-v1'].done, { ID: id, NONCE: nonce, VERDICT: verdict }) }
+// 요청 kind → 발송 문구(사양에서만 만든다). 사용 불가 kind 는 함수가 없다.
+const VISIBLE_TASKS = Object.freeze(Object.fromEntries(Object.keys(VISIBLE_SPECS).filter(visibleKindOk).map((kind) => [kind, (id, nonce) => {
+  const s = VISIBLE_SPECS[kind]; const d = (v) => fillT(s.done, { ID: id, NONCE: nonce, VERDICT: v })
+  return fillT(s.template, { ID: id, TOOLS: s.tools.join('·'), CWD: s.cwd, FILES: s.files.join(', '), ACK: fillT(s.ack, { ID: id }), DONE_PASS: d('PASS'), DONE_FAIL: d('FAIL') })
+}])))
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 const uid = () => (typeof process.getuid === 'function' ? process.getuid() : -1)
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
@@ -123,14 +149,23 @@ function completionOf(entries, sid, id, nonce, sinceMs) {
 }
 
 // ---- step 에 주입하는 포트 ----
-// ctx: { base, ppid, sessionsDir, procDir, txDir, notify(params), initialized()→bool, now()→ms }
+// ctx: { base, ppid, sessionsDir, procDir, txDir, notify(params), initialized()→bool, now()→ms, visibleApproval?({request_id,kind,spec_sha,request_sha})→{ok,kind,spec_sha,request_sha} }
+// visibleApproval = 가시 kind 전용 승인 검증 포트. 기본값 없음 → 가시 발송 0. 기존(시험 요약) 승인 사슬은 이 포트가 아니며 대신 쓰이지 않는다.
 function makeDeps(ctx) {
   const txOf = (sid) => { const r = H.readTranscript(path.join(ctx.txDir, sid + '.jsonl')); return r.err ? null : r.entries }
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+  // 반환 { kind } | { reason } — 이유는 'task-' 접두로 probe 가 돌려준다
   const kindOf = (id) => {
-    const raw = L.readReq(path.join(L.paths(ctx.base).queue, id + '.json')); if (raw == null) return null
+    const raw = L.readReq(path.join(L.paths(ctx.base).queue, id + '.json')); if (raw == null) return { reason: 'request-unreadable' }
     let r = null; try { r = JSON.parse(raw) } catch (e) {}
-    if (!isObj(r) || r.request_id !== id || L.reqSha(r) !== r.request_sha || typeof VISIBLE_TASKS[r.kind] !== 'function' || r.spec_sha !== L.specSha(r.kind)) return null
-    return r.kind
+    if (!isObj(r) || r.request_id !== id || L.reqSha(r) !== r.request_sha) return { reason: 'request-invalid' }
+    if (own(L.CATALOG, r.kind)) return { reason: 'kind-headless-scope' } // 시험 요약 등 headless 승인 = 가시 작업 승인 아님
+    if (!own(VISIBLE_SPECS, r.kind) || !own(VISIBLE_TASKS, r.kind)) return { reason: 'kind-not-visible' }
+    if (r.spec_sha !== VISIBLE_SPEC_PINNED[r.kind] || r.spec_sha !== visibleSpecSha(r.kind)) return { reason: 'spec-mismatch' }
+    if (typeof ctx.visibleApproval !== 'function') return { reason: 'visible-approval-missing' }
+    let a = null; try { a = ctx.visibleApproval({ request_id: id, kind: r.kind, spec_sha: r.spec_sha, request_sha: r.request_sha }) } catch (e) { a = null }
+    if (!isObj(a) || a.ok !== true || a.kind !== r.kind || a.spec_sha !== r.spec_sha || a.request_sha !== r.request_sha) return { reason: 'visible-approval-mismatch' }
+    return { kind: r.kind }
   }
   const probe = async ({ target, request_id }) => {
     const no = (reason) => ({ ok: false, reason })
@@ -142,7 +177,7 @@ function makeDeps(ctx) {
     if (b.cwd !== MC_CWD) return no('parent-cwd-mismatch')
     const live = liveNamed(ctx.sessionsDir, ctx.procDir, ROUTE)
     if (!live || live.length !== 1 || live[0].session_id !== target.session_id) return no('target-ambiguous')
-    if (!kindOf(request_id)) return no('task-not-visible-readonly')
+    const k = kindOf(request_id); if (!k.kind) return no('task-' + k.reason)
     return { ok: true, verified: true, route: target.route, session_id: target.session_id }
   }
   const adapter = Object.freeze({
@@ -150,7 +185,7 @@ function makeDeps(ctx) {
     probe,
     deliver: async ({ target, request_id, nonce, text }) => {
       const pr = await probe({ target, request_id }); if (!pr.ok) return pr // 발송 직전 재확인
-      const kind = kindOf(request_id)
+      const { kind } = kindOf(request_id); if (!kind) return { ok: false, reason: 'task-changed-before-deliver' }
       ctx.notify({ content: text + '\n' + VISIBLE_TASKS[kind](request_id, nonce), meta: { request: request_id } })
       return { ok: true }
     },
@@ -208,7 +243,7 @@ function serve(o) {
   return { tick, deps }
 }
 
-module.exports = { serve, makeDeps, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { serve, makeDeps, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
