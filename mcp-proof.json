@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mc-proof": {
+      "command": "/home/bestconsulting/.nvm/versions/node/v24.18.0/bin/node",
+      "args": ["/home/bestconsulting/mc-channels-proof-20261215/scripts/mc-channel-proof/adapter.cjs"]
+    }
+  }
+}
