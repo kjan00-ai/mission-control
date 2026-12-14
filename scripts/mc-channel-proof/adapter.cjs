@@ -71,31 +71,38 @@ function readToken(root, n, runId) {
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
 const toolUses = (e) => (isObj(e.message) && Array.isArray(e.message.content) ? e.message.content.filter((x) => x && x.type === 'tool_use') : [])
 // 대표님 입력 = 사람 프롬프트(메타·사이드체인·도구 결과·채널 주입 아님)
+// 검증 가능한 mc-proof 채널 레코드(실측 2026-12-15): type=user · isMeta · 사이드체인 아님 · origin {kind:'channel', server:'mc-proof'} · uuid · 내용이 mc-proof 채널 태그로 시작
+const isChannelRecord = (e) => e.type === 'user' && e.isMeta === true && !e.isSidechain && typeof e.uuid === 'string' && isObj(e.origin) && e.origin.kind === 'channel' && e.origin.server === 'mc-proof' &&
+  isObj(e.message) && typeof e.message.content === 'string' && e.message.content.startsWith('<channel source="mc-proof"')
 function isOwnerPrompt(e) {
   if (e.type !== 'user' || e.isMeta || e.isSidechain || !isObj(e.message)) return false
-  const t = textOf(e.message.content); if (!t.trim()) return false
-  return !t.includes('<channel') && !/MC-CHANNEL-PROOF-[12] [0-9a-f]{12}/.test(t)
+  if (isObj(e.origin) && e.origin.kind === 'channel') return false
+  return textOf(e.message.content).trim() !== ''
 }
 function loadSession(txDir, sid) {
   const r = H.readTranscript(path.join(txDir, sid + '.jsonl'))
   return r.err ? { reason: r.err } : { entries: r.entries.filter((e) => e.sessionId === sid) }
 }
-// 주입 위치 찾기: sinceMs 이후 수정된 트랜스크립트에서 marker 줄을 담은 항목(사이드체인 제외, uuid 기준 정확히 1개)
+// 주입 위치 찾기: sinceMs 이후 수정된 트랜스크립트에서 marker 줄을 담은 검증 가능한 mc-proof 채널 user 레코드(uuid 기준 정확히 1개)
 function findInjection(txDir, marker, sinceMs, knownSid) {
   let names; try { names = fs.readdirSync(txDir).filter((n) => n.endsWith('.jsonl')) } catch (e) { return { reason: 'tx-dir-unreadable' } }
   if (knownSid) names = names.filter((n) => n === knownSid + '.jsonl')
-  const hits = new Map()
+  const hits = new Map(); let foreign = 0
   for (const n of names) {
     const f = path.join(txDir, n)
     try { if (fs.statSync(f).mtimeMs < sinceMs - LIMITS.CLOCK_TOL_MS) continue } catch (e) { continue }
     const r = H.readTranscript(f); if (r.err) continue
     for (const e of r.entries) {
-      if (e.isSidechain || typeof e.sessionId !== 'string') continue
+      // 대화 레코드(type=user)만 본다: queue-operation(enqueue/dequeue)·api-request-blob·attachment 등 기록용 사본은 증거도 중복도 아니다
+      if (e.type !== 'user' || typeof e.sessionId !== 'string') continue
       const ts = Date.parse(e.timestamp); if (!Number.isFinite(ts) || ts < sinceMs - LIMITS.CLOCK_TOL_MS) continue
-      const s = JSON.stringify(e.message || e.content || e)
-      if (s.split(/\\n|\n|>|</).some((l) => l.trim() === marker)) hits.set(e.uuid || n + ':' + e.timestamp, e)
+      const lines = isObj(e.message) ? textOf(e.message.content).split('\n').map((l) => l.trim()) : []
+      if (!lines.includes(marker)) continue
+      if (!isChannelRecord(e)) { foreign++; continue } // 표지 줄을 담은 다른 출처(타이핑·사이드체인·다른 채널) = 정지
+      hits.set(e.uuid, e)
     }
   }
+  if (foreign) return { reason: 'marker-foreign-source' }
   if (hits.size === 0) return { reason: 'not-injected-yet' }
   if (hits.size > 1) return { reason: 'marker-duplicate' }
   const e = [...hits.values()][0]
@@ -212,7 +219,7 @@ function serve(o) {
   return { tick }
 }
 
-module.exports = { step, serve, findInjection, doneEvidence, quiet, isOwnerPrompt, taskText, markerOf, doneLine, taskId, readArm, files, fixtureOf, ARM_SCHEMA, LIMITS, INSTRUCTIONS, MC_CWD, DEFAULT_ROOT }
+module.exports = { step, serve, findInjection, isChannelRecord, doneEvidence, quiet, isOwnerPrompt, taskText, markerOf, doneLine, taskId, readArm, files, fixtureOf, ARM_SCHEMA, LIMITS, INSTRUCTIONS, MC_CWD, DEFAULT_ROOT }
 if (require.main === module) {
   // 시험 전용 덮어쓰기는 MC_PROOF_TEST=1 일 때만(운영 설정 파일은 이 값을 두지 않는다)
   const test = process.env.MC_PROOF_TEST === '1'

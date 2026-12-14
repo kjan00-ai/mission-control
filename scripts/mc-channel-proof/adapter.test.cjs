@@ -24,7 +24,11 @@ function ctx() {
     add: (e, sid) => { entries.push({ sessionId: sid || SID, cwd: P.MC_CWD, uuid: 'u' + entries.length, timestamp: new Date(now).toISOString(), ...e }); fs.writeFileSync(path.join(txDir, (sid || SID) + '.jsonl'), entries.filter((x) => x.sessionId === (sid || SID)).map((x) => JSON.stringify(x)).join('\n') + '\n') },
   }
   c.add({ type: 'custom-title', customTitle: 'MC_DESKTOP' })
-  c.inject = (n, sid) => c.add({ type: 'user', message: { role: 'user', content: `<channel source="mc-proof" task="MC_CHANNEL_PROOF_${n}">\n${P.markerOf(n, c.nonce(n))}\n…\n</channel>` } }, sid)
+  // 실측 구조(2026-12-15): 같은 내용이 queue-operation enqueue(uuid 없음) + 채널 user 레코드(isMeta·origin channel) + api-request-blob 에 함께 기록된다
+  c.chText = (n, nonce) => `<channel source="mc-proof" task="MC_CHANNEL_PROOF_${n}">\n${P.markerOf(n, nonce || c.nonce(n))}\n…\n</channel>`
+  c.rawAdd = (e, sid) => { const x = { sessionId: sid || SID, timestamp: new Date(now).toISOString(), ...e }; entries.push(x); fs.writeFileSync(path.join(txDir, (sid || SID) + '.jsonl'), entries.filter((y) => y.sessionId === (sid || SID)).map((y) => JSON.stringify(y)).join('\n') + '\n') }
+  c.chRec = (n, sid, extra) => c.add({ type: 'user', isMeta: true, origin: { kind: 'channel', server: 'mc-proof' }, message: { role: 'user', content: c.chText(n) }, ...(extra || {}) }, sid)
+  c.inject = (n, sid) => { c.rawAdd({ type: 'queue-operation', operation: 'enqueue', content: c.chText(n) }, sid); c.chRec(n, sid); c.rawAdd({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: c.chText(n) }] } }, sid) }
   c.read = () => c.add({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Read', input: {} }] } })
   c.say = (t, sid) => c.add({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: t }] } }, sid)
   c.owner = (t) => c.add({ type: 'user', message: { role: 'user', content: t } })
@@ -110,4 +114,58 @@ test('stdio MCP: channel capability 만(권한 중계·tools 없음), 2026-07-28
 test('정적: 프로세스 실행·네트워크·권한 중계 선언·답장 도구가 어댑터 소스에 없다', () => {
   const src = fs.readFileSync(path.join(__dirname, 'adapter.cjs'), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
   for (const bad of [/require\(['"](child_process|net|http|https|dgram|tls)['"]\)/, /claude\/channel\/permission/, /tools\s*:\s*\{/, /CallTool|tools\/call/, /writeFileSync|unlinkSync|renameSync/]) assert.ok(!bad.test(src), String(bad))
+})
+
+// ---- MC-CHANNELS-FIX: 실측 레코드 재현 ----
+function realCtx() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mcproof-real-'))
+  const root = path.join(d, 'run'); const txDir = path.join(d, 'tx'); fs.mkdirSync(txDir); fs.mkdirSync(path.join(root, 'fixtures'), { recursive: true, mode: 0o700 }); fs.chmodSync(root, 0o700)
+  const run = 'c544072f2511'; const sid = 'f838a308-836d-4cb6-97eb-7b9018fb27d2'
+  const w = (n, o) => fs.writeFileSync(path.join(root, n), typeof o === 'string' ? o : JSON.stringify(o), { mode: 0o600 })
+  w('ARM', { schema: P.ARM_SCHEMA, run_id: run, armed_at: '2026-12-14T19:44:50.000Z' })
+  w('fixtures/proof-1.txt', `RUN=${run}\nTOKEN=b8b2058584be4865\n`); w('fixtures/proof-2.txt', `RUN=${run}\nTOKEN=0123456789abcdef\n`)
+  w('sent-1.json', { run_id: run, n: 1, nonce: '643d81680a15', at: '2026-12-14T19:45:08.200Z' })
+  const tx = path.join(txDir, sid + '.jsonl'); fs.copyFileSync(path.join(__dirname, 'fixtures', 'real-proof1-20261215.jsonl'), tx)
+  const sent = []; let now = Date.parse('2026-12-14T19:46:30.000Z')
+  return { root, tx, sid, sent, step: () => P.step({ root, txDir, now: () => now, log: () => {}, notify: (p) => sent.push(p) }) }
+}
+const appendRec = (f, e) => fs.appendFileSync(f, JSON.stringify(e) + '\n')
+
+test('실측 재현: enqueue·blob 사본이 있어도 채널 user 레코드 1개 + Read + 정확 DONE 이면 1 완료, 이어 조용할 때 2 를 1회 발송', () => {
+  const c = realCtx()
+  const lines = fs.readFileSync(c.tx, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(lines.filter((e) => JSON.stringify(e).includes('643d81680a15')).length, 3, '실측: 같은 nonce 가 3개 레코드에')
+  assert.equal(lines.filter((e) => P.isChannelRecord(e)).length, 1)
+  const r = c.step(); assert.equal(r.state, 'done', JSON.stringify(r))
+  const d1 = JSON.parse(fs.readFileSync(path.join(c.root, 'done-1.json'), 'utf8')); assert.deepEqual(d1.tools, ['Read']); assert.equal(d1.session_id, c.sid)
+  assert.equal(c.step().state, 'sent'); assert.equal(c.sent.length, 1); assert.equal(c.sent[0].meta.task, 'MC_CHANNEL_PROOF_2')
+})
+
+test('진짜 중복 전달: 같은 표지의 채널 user 레코드가 uuid 2개 → marker-duplicate HELD, 2 미발송', () => {
+  const c = ctx(); c.step(); c.inject(1); c.chRec(1); c.read(); c.say(P.doneLine(1, c.token(1)))
+  const r = c.step(); assert.equal(r.verdict, 'HELD'); assert.equal(r.reason, '1:marker-duplicate'); assert.equal(c.sent.length, 1)
+  const x = realCtx(); const e = JSON.parse(fs.readFileSync(x.tx, 'utf8').split('\n').find((l) => l.includes('"origin"') && l.includes('643d81680a15')))
+  appendRec(x.tx, { ...e, uuid: 'aaaaaaaa-0000-4000-8000-000000000000' }); assert.equal(x.step().reason, '1:marker-duplicate')
+})
+
+test('다른 출처: 표지 줄을 담은 타이핑 입력·다른 채널 서버·사이드체인·origin 없는 메타 → marker-foreign-source HELD', () => {
+  const variants = [
+    (c) => c.add({ type: 'user', message: { role: 'user', content: c.chText(1) } }),
+    (c) => c.chRec(1, undefined, { origin: { kind: 'channel', server: 'other' } }),
+    (c) => c.chRec(1, undefined, { isSidechain: true }),
+    (c) => c.add({ type: 'user', isMeta: true, message: { role: 'user', content: c.chText(1) } }),
+  ]
+  for (const v of variants) {
+    const c = ctx(); c.step(); c.inject(1); v(c); c.read(); c.say(P.doneLine(1, c.token(1)))
+    const r = c.step(); assert.equal(r.reason, '1:marker-foreign-source'); assert.equal(r.verdict, 'HELD'); assert.equal(c.sent.length, 1)
+  }
+})
+
+test('enqueue·blob 사본만 있고 채널 user 레코드가 없으면 증거 아님(not-injected-yet), 실측 레코드 뒤 대표님 입력 → superseded', () => {
+  const c = ctx(); c.step(); c.rawAdd({ type: 'queue-operation', operation: 'enqueue', content: c.chText(1) }); c.rawAdd({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: c.chText(1) }] } })
+  c.say(P.doneLine(1, c.token(1))); assert.equal(c.step().reason, '1:not-injected-yet')
+  const x = realCtx(); const all = fs.readFileSync(x.tx, 'utf8').trim().split('\n'); const iDone = all.findIndex((l) => l.includes('MC-CHANNEL-PROOF-1 DONE b8b2'))
+  const owner = { ...JSON.parse(all[iDone]), type: 'user', uuid: 'bbbbbbbb-0000-4000-8000-000000000000', message: { role: 'user', content: '대표님 입력' } }
+  fs.writeFileSync(x.tx, [...all.slice(0, iDone), JSON.stringify(owner), ...all.slice(iDone)].join('\n') + '\n')
+  assert.equal(x.step().reason, '1:superseded-by-owner')
 })
