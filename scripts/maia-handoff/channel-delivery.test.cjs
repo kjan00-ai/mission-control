@@ -1,163 +1,257 @@
 'use strict'
-// MC-QUEUE-CANDIDATE-0515 신규 시험(최소): 연결 실패 · 승인 범위 · 실제 착수/완료 증거. 기존 101+16건은 반복하지 않는다.
+// MC-QUEUE-APPROVAL 시험: 서버 진입점(serve().tick) 하나로 — 가시 전용 큐 선택 → 별도 가시 승인 증거 → 검증된 Channels 발송(모의 전송 = 출력 스트림) → 시작·완료 증거.
+// 모든 자료는 시험 전용 임시 폴더의 합성 기록이다(운영 base·승인 폴더·세션 미사용). 기존 101+16건은 반복하지 않는다.
 const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const crypto = require('crypto')
 const { PassThrough } = require('stream')
 const L = require('./live-runner.cjs')
 const H = require('./visible-handoff.cjs')
 const C = require('./channel-delivery.cjs')
 
 const SID = 'f838a308-836d-4cb6-97eb-7b9018fb27d2'
+const OTHER_SID = '99999999-2222-4333-8444-555555555555'
 const PPID = 36787
 const MC = H.ROUTES.MC_DESKTOP.cwd
 const ID1 = 'MC-LIVE-20261215T050000-aaaaaa'
 const ID2 = 'MC-LIVE-20261215T050100-bbbbbb'
-const KIND = 'mc-visible-presence-v1' // 가시 전용 kind(headless CATALOG 밖)
+const ID3 = 'MC-LIVE-20261215T050200-cccccc'
+const KIND = 'mc-visible-presence-v1'
 const SUMMARY = 'mc-verify-summary-v1'
-// 가시 승인 포트 대역: 요청의 kind·spec·해시를 그대로 확인해 주는 정상 승인(실제 승인 아님 — 시험 전용)
-const echoApproval = (q) => ({ ok: true, kind: q.kind, spec_sha: q.spec_sha, request_sha: q.request_sha })
-// 실측 채널 레코드 구조(9055421 고정 자료)를 틀로 쓴다: type=user · isMeta · origin{kind:channel,server} · uuid · 문자열 내용
+const BIG = 2147483000 // 타이머가 시험 중 스스로 돌지 않게(직접 tick 호출)
 const REAL = fs.readFileSync(path.join(__dirname, '..', 'mc-channel-proof', 'fixtures', 'real-proof1-cwd-20261215.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
 const REAL_CH = REAL.find((e) => e.type === 'user' && e.origin && e.origin.kind === 'channel')
+const iso = (ms) => new Date(ms).toISOString()
+// 시험이 만든 서버는 전부 등록해 두고, 단언이 실패해도 afterEach 에서 입력을 닫아 타이머를 정리한다(남은 타이머로 프로세스가 끝나지 않는 것 방지)
+const LIVE = new Set()
+const closeAll = () => { for (const inp of LIVE) { try { inp.end() } catch (e) {} } LIVE.clear() }
+test.afterEach(closeAll)
+const dirHash = (d) => { const h = crypto.createHash('sha256'); for (const n of fs.readdirSync(d).sort()) { const f = path.join(d, n); const st = fs.lstatSync(f); h.update(n + ':' + st.mode + ':' + (st.isFile() ? fs.readFileSync(f, 'utf8') : '-')) } return h.digest('hex') }
 
-function ctx(opt) {
+function world(opt) {
   opt = opt || {}
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-'))
   const base = path.join(d, 'base'); const sessions = path.join(d, 'sessions'); const proc = path.join(d, 'proc'); const tx = path.join(d, 'tx')
+  const appr = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-appr-')) // 기준 폴더 밖·0700
   for (const x of [base, sessions, path.join(proc, String(PPID)), tx]) fs.mkdirSync(x, { recursive: true, mode: 0o700 })
-  // 승인된 요청(형식·해시만 — 승인 사슬 검증은 standing-batch.check 의 몫이며 여기서는 kind·spec·해시 결합만 본다)
-  fs.mkdirSync(L.paths(base).queue, { recursive: true })
-  for (const id of [ID1, ID2]) {
-    const r = Object.fromEntries(L.REQ_FIELDS.map((k) => [k, 'x'])); Object.assign(r, { request_id: id, kind: opt.kind || KIND, spec_sha: opt.spec_sha || C.visibleSpecSha(KIND), approved_at: 'SECRET-APPROVAL-FIELD' })
-    r.request_sha = L.reqSha(r); fs.writeFileSync(path.join(L.paths(base).queue, id + '.json'), JSON.stringify(r))
-  }
   fs.writeFileSync(path.join(base, 'handoff-target.json'), JSON.stringify({ schema: H.TARGET_SCHEMA, route: 'MC_DESKTOP', session_id: SID }), { mode: 0o600 })
   const reg = (pid, o) => fs.writeFileSync(path.join(sessions, pid + '.json'), JSON.stringify({ pid, sessionId: SID, cwd: MC, procStart: '444215', kind: 'interactive', name: 'MC_DESKTOP', status: 'idle', ...(o || {}) }))
   const stat = (pid, start) => { fs.mkdirSync(path.join(proc, String(pid)), { recursive: true }); fs.writeFileSync(path.join(proc, String(pid), 'stat'), `${pid} (claude) S ` + Array.from({ length: 19 }, (_, i) => (i === 18 ? start : '0')).join(' ') + '\n') }
   reg(PPID, opt.reg); stat(PPID, '444215')
-  let now = Date.now(); const entries = []; const sent = []; let init = opt.init !== false
+  let now = Date.parse('2026-12-15T06:00:00Z')
+  const entries = []
   const write = () => fs.writeFileSync(path.join(tx, SID + '.jsonl'), entries.map((e) => JSON.stringify(e)).join('\n') + '\n')
-  const add = (e) => { entries.push({ sessionId: SID, cwd: MC, timestamp: new Date(now).toISOString(), uuid: 'u' + entries.length + '-' + Math.random().toString(16).slice(2), ...e }); write() }
+  const add = (e) => { entries.push({ sessionId: SID, cwd: MC, timestamp: iso(now), uuid: 'u' + entries.length + '-' + Math.random().toString(16).slice(2), ...e }); write() }
   add({ type: 'custom-title', customTitle: 'MC_DESKTOP' }); add({ type: 'assistant', message: { content: [{ type: 'text', text: '이전 답변' }] } })
   now += C.LIMITS.QUIET_MS + 1000
-  const deps = C.makeDeps({ base, ppid: PPID, sessionsDir: sessions, procDir: proc, txDir: tx, now: () => now, initialized: () => init, notify: (p) => sent.push(p), visibleApproval: opt.approval === 'none' ? undefined : (opt.approval || echoApproval) })
-  const plan = { plan_sha: 'a'.repeat(64), policy: H.POLICY_OFFLINE, jobs: [{ seq: 1, request_id: ID1 }, { seq: 2, request_id: ID2 }] }
-  const c = {
-    base, sessions, proc, tx, sent, entries, add, reg, stat, deps,
-    tick: (ms) => { now += ms }, setInit: (v) => { init = v },
-    step: () => H.step({ base, plan, now: () => now, transcriptsDir: tx, deps }),
-    claim: (id) => { try { return JSON.parse(fs.readFileSync(path.join(base, 'handoff', 'claims', id + '.json'), 'utf8')) } catch (e) { return null } },
+  // 합성 가시 요청(시험 전용)
+  const request = (id, o) => {
+    const r = { schema: C.VREQ_SCHEMA, project: 'MC', request_id: id, kind: KIND, spec_sha: C.visibleSpecSha(KIND), created_at: iso(now - 60000), expires_at: iso(now + 2 * 3600 * 1000), ...(o || {}) }
+    if (!('request_sha' in (o || {}))) r.request_sha = C.vreqSha(r)
+    fs.mkdirSync(C.vpaths(base).queue, { recursive: true }); fs.writeFileSync(path.join(C.vpaths(base).queue, id + '.json'), JSON.stringify(r), { mode: 0o600 })
+    return r
   }
-  // 실측 구조의 채널 주입: enqueue 사본 + 채널 user 레코드(isMeta·origin) + blob 사본
-  c.inject = (p, extra) => {
+  // 합성 가시 승인 증거(시험 전용 — 대표님 승인 대역). _file: 다른 이름으로 둘 때
+  const approve = (r, o, dir) => {
+    const { _file, ...rest } = o || {}
+    const a = { schema: C.VAPP_SCHEMA, request_id: r.request_id, kind: r.kind, spec_sha: r.spec_sha, request_sha: r.request_sha, project: 'MC', route: 'MC_DESKTOP', session_id: SID, approved_at: iso(now - 30000), expires_at: iso(now + 3600 * 1000), ...rest }
+    if (!('approval_sha' in rest)) a.approval_sha = C.vappSha(a)
+    fs.writeFileSync(path.join(dir || appr, _file || r.request_id + '.json'), JSON.stringify(a), { mode: 0o600 }); return a
+  }
+  const sent = []
+  const server = (o) => {
+    o = o || {}
+    const inp = new PassThrough(); const out = new PassThrough()
+    out.on('data', (b) => String(b).split('\n').filter(Boolean).forEach((l) => { const m = JSON.parse(l); if (m.method === 'notifications/claude/channel') sent.push(m.params) })) // 모의 전송 콜백
+    const sv = C.serve({ in: inp, out, exitOnEnd: false, pollMs: BIG, enabled: o.enabled !== false, base, approvalDir: 'approvalDir' in o ? o.approvalDir : appr,
+      ppid: PPID, sessionsDir: sessions, procDir: proc, txDir: tx, now: () => now })
+    if (o.init !== false) { inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n'); inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n') }
+    LIVE.add(inp)
+    return { tick: sv.tick, end: () => { LIVE.delete(inp); inp.end() } }
+  }
+  const w = {
+    base, appr, sessions, proc, tx, sent, entries, add, reg, stat, request, approve, server,
+    tick: (ms) => { now += ms }, nowMs: () => now,
+    claim: (id) => { try { return JSON.parse(fs.readFileSync(path.join(base, 'handoff', 'claims', id + '.json'), 'utf8')) } catch (e) { return null } },
+    plans: () => { try { return fs.readdirSync(C.vpaths(base).plans) } catch (e) { return [] } },
+    reserved: () => { try { return fs.readdirSync(L.paths(base).reserved) } catch (e) { return [] } },
+  }
+  w.inject = (p) => {
     add({ type: 'queue-operation', operation: 'enqueue', content: `<channel source="mc-queue">\n${p.content}\n</channel>`, uuid: undefined })
-    add({ ...REAL_CH, sessionId: SID, cwd: MC, timestamp: new Date(now).toISOString(), uuid: 'ch-' + Math.random().toString(16).slice(2), origin: { kind: 'channel', server: 'mc-queue' }, message: { role: 'user', content: `<channel source="mc-queue" request="${p.meta.request}">\n${p.content}\n</channel>` }, ...(extra || {}) })
+    add({ ...REAL_CH, sessionId: SID, cwd: MC, timestamp: iso(now), uuid: 'ch-' + Math.random().toString(16).slice(2), origin: { kind: 'channel', server: 'mc-queue' }, message: { role: 'user', content: `<channel source="mc-queue" request="${p.meta.request}">\n${p.content}\n</channel>` } })
     add({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: p.content }] }, uuid: undefined })
   }
-  c.say = (t) => add({ type: 'assistant', message: { content: [{ type: 'text', text: t }] } })
-  c.tool = (name) => { add({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } }); add({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }) }
-  c.owner = (t) => add({ type: 'user', message: { role: 'user', content: t } })
-  return c
+  w.say = (t) => add({ type: 'assistant', message: { content: [{ type: 'text', text: t }] } })
+  w.tool = (name) => { add({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } }); add({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }) }
+  w.owner = (t) => add({ type: 'user', message: { role: 'user', content: t } })
+  w.nonce = (id) => w.claim(id).nonce
+  w.run = (p) => { w.inject(p); w.say(`MAIA-ACK ${p.meta.request}`) } // 세션이 채널 메시지를 받고 ACK
+  w.finish = (id, verdict, tool) => { w.tool(tool || 'Glob'); w.say(C.doneLine(id, w.nonce(id), verdict || 'PASS')) }
+  return w
 }
-const nonceOf = (c, id) => c.claim(id).nonce
+const zero = (w, label) => { assert.equal(w.sent.length, 0, label + ': 발송 0'); assert.equal(w.claim(ID1), null, label + ': 선점 0') }
 
-test('연결 실패: 초기화 전·등록 없음·pid 재사용·부모 세션≠대상·MC_DESKTOP 둘·이름/cwd 불일치 → adapter-unverified, 발송·선점 0', async () => {
+test('순차 2건: 같은 진입점에서 승인된 가시 요청 2건이 1건씩 발송·착수·완료되고, 반복 tick·계획 종료 뒤에도 재발송 0', async () => {
+  const w = world(); w.approve(w.request(ID1)); w.approve(w.request(ID2))
+  const apprBefore = dirHash(w.appr)
+  const s = w.server()
+  const t1 = await s.tick(); assert.equal(t1.status, 'sent'); assert.equal(t1.request_id, ID1); assert.equal(w.sent.length, 1)
+  assert.equal(w.plans().length, 1); assert.deepEqual(w.reserved().sort(), [ID1 + '.json', ID2 + '.json'])
+  const n1 = w.nonce(ID1)
+  assert.equal(w.sent[0].content, H.handoffText(ID1, n1) + '\n' + C.VISIBLE_TASKS[KIND](ID1, n1)); assert.deepEqual(w.sent[0].meta, { request: ID1 })
+  for (let i = 0; i < 3; i++) { w.tick(30000); assert.match((await s.tick()).reason, /^awaiting-start/) }
+  w.run(w.sent[0]); const h1 = await s.tick(); assert.equal(h1.status, 'handed-off'); assert.equal(h1.request_id, ID1)
+  assert.equal((await s.tick()).reason, 'awaiting-completion')
+  w.finish(ID1, 'PASS'); assert.equal((await s.tick()).reason, 'owner-active:session-not-quiet')
+  w.tick(C.LIMITS.QUIET_MS + 1000); const t2 = await s.tick(); assert.equal(t2.status, 'sent'); assert.equal(t2.request_id, ID2); assert.equal(w.sent.length, 2)
+  w.run(w.sent[1]); assert.equal((await s.tick()).status, 'handed-off'); w.finish(ID2, 'PASS'); w.tick(C.LIMITS.QUIET_MS + 1000)
+  const done = await s.tick(); assert.equal(done.status, 'completed'); assert.ok(fs.existsSync(path.join(C.vpaths(w.base).closed, done.plan_sha + '.json')))
+  for (let i = 0; i < 3; i++) { w.tick(60000); const r = await s.tick(); assert.equal(r.status, 'idle'); assert.equal(r.reason, 'no-approved-visible-request') }
+  assert.equal(w.sent.length, 2); assert.equal(w.plans().length, 1)
+  assert.equal(dirHash(w.appr), apprBefore) // 승인 폴더는 읽기만
+  s.end()
+})
+
+test('무승인: 승인 파일 없음·승인 폴더 미설정·꺼짐·초기화 전 → 발송·선점·계획 0', async () => {
+  const a = world(); a.request(ID1); a.request(ID2); const s = a.server(); const r = await s.tick()
+  assert.equal(r.status, 'idle'); assert.deepEqual(r.skipped.map((x) => x.reason), ['visible-approval-missing', 'visible-approval-missing']); zero(a, 'no-file'); assert.equal(a.plans().length, 0); assert.equal(a.reserved().length, 0); s.end()
+  const b = world(); b.approve(b.request(ID1)); const sb = b.server({ approvalDir: null }); assert.equal((await sb.tick()).reason, 'visible-approval-missing'); zero(b, 'no-dir'); sb.end()
+  const c = world(); c.approve(c.request(ID1)); const sc = c.server({ enabled: false }); assert.equal((await sc.tick()).status, 'disabled'); zero(c, 'disabled'); sc.end()
+  const d = world(); d.approve(d.request(ID1)); const sd = d.server({ init: false }); assert.equal((await sd.tick()).reason, 'not-initialized'); zero(d, 'not-init'); sd.end()
+})
+
+test('기존 승인 재사용 0: 시험 요약 kind·요약 사양 해시·다른 요청의 승인·기존 승인 형식·공용 큐의 요약 요청 → 발송 0', async () => {
   const cases = [
-    ['channel-not-initialized', (c) => c.setInit(false)],
-    ['parent-registry-missing', (c) => fs.unlinkSync(path.join(c.sessions, PPID + '.json'))],
-    ['parent-registry-stale-pid', (c) => c.stat(PPID, '999999')],
-    ['parent-session-not-target', (c) => c.reg(PPID, { sessionId: '99999999-2222-4333-8444-555555555555' })],
-    ['parent-name-mismatch', (c) => c.reg(PPID, { name: 'OTHER' })],
-    ['parent-cwd-mismatch', (c) => c.reg(PPID, { cwd: '/home/bestconsulting/mc-queue-candidate-20261215' })],
-    ['target-ambiguous', (c) => { c.reg(4242, {}); c.stat(4242, '444215') }],
+    ['kind-headless-scope', (w) => w.approve(w.request(ID1, { kind: SUMMARY, spec_sha: L.specSha(SUMMARY) }))],
+    ['kind-headless-scope', (w) => w.approve(w.request(ID1, { kind: SUMMARY }))], // 요약 kind + 가시 해시
+    ['spec-mismatch', (w) => w.approve(w.request(ID1, { spec_sha: L.specSha(SUMMARY) }))],
+    ['visible-approval-mismatch', (w) => { w.request(ID1); w.approve({ ...w.request(ID2), request_id: ID2 }, { _file: ID1 + '.json' }); fs.unlinkSync(path.join(C.vpaths(w.base).queue, ID2 + '.json')) }], // 다른 요청의 승인을 이 이름으로
+    ['visible-approval-mismatch', (w) => w.approve(w.request(ID1), { spec_sha: L.specSha(SUMMARY) })],
+    ['visible-approval-invalid', (w) => { w.request(ID1); fs.writeFileSync(path.join(w.appr, ID1 + '.json'), JSON.stringify({ kinds: [SUMMARY], sha: 'x', approved_at: iso(w.nowMs()) }), { mode: 0o600 }) }], // 기존 승인 형식 흉내
   ]
-  for (const [reason, mut] of cases) {
-    const c = ctx(); mut(c)
-    const r = await c.step(); assert.equal(r.status, 'held', reason); assert.equal(r.reason, 'adapter-unverified:' + reason)
-    assert.equal(c.sent.length, 0); assert.equal(c.claim(ID1), null)
+  for (const [reason, set] of cases) {
+    const w = world(); set(w); const s = w.server(); const r = await s.tick()
+    assert.equal(r.status, 'idle', reason); assert.equal(r.skipped[0].reason, reason); zero(w, reason); s.end()
+  }
+  // 공용 큐에만 있는 headless 요청(요약 승인 사슬 형식): 가시 선택은 보지 않는다
+  const w = world(); fs.mkdirSync(L.paths(w.base).queue, { recursive: true })
+  const q = Object.fromEntries(L.REQ_FIELDS.map((k) => [k, 'x'])); Object.assign(q, { request_id: ID1, kind: SUMMARY, spec_sha: L.specSha(SUMMARY) }); q.request_sha = L.reqSha(q)
+  fs.writeFileSync(path.join(L.paths(w.base).queue, ID1 + '.json'), JSON.stringify(q)); w.approve({ ...q })
+  const s = w.server(); const r = await s.tick(); assert.equal(r.status, 'idle'); assert.deepEqual(r.skipped, []); zero(w, 'shared-queue'); s.end()
+})
+
+test('승인 범위·만료·위조: 다른 세션·프로젝트·경로, 만료·과도한 기간·요청보다 긴 승인·미래 승인, 해시 위조·쓰기 가능 파일·심링크·폴더 위치 → 발송 0', async () => {
+  const cases = [
+    ['visible-approval-scope', { session_id: OTHER_SID }], ['visible-approval-scope', { project: 'BC' }], ['visible-approval-scope', { route: 'BC_DESKTOP' }],
+    ['visible-approval-expired', { approved_at: '2026-12-15T04:00:00.000Z', expires_at: '2026-12-15T05:00:00.000Z' }],
+    ['visible-approval-time', { approved_at: '2026-12-14T00:00:00.000Z', expires_at: '2026-12-15T07:00:00.000Z' }], // 24시간 초과
+    ['visible-approval-time', { expires_at: '2026-12-15T09:00:00.000Z' }], // 요청 만료(08:00:11)보다 길다
+    ['visible-approval-time', { approved_at: '2026-12-15T07:00:00.000Z', expires_at: '2026-12-15T07:30:00.000Z' }], // 미래 승인
+    ['visible-approval-invalid', { approval_sha: 'f'.repeat(64) }],
+  ]
+  for (const [reason, o] of cases) {
+    const w = world(); w.approve(w.request(ID1), o); const s = w.server(); const r = await s.tick()
+    assert.equal(r.skipped[0].reason, reason, JSON.stringify(o)); zero(w, reason); s.end()
+  }
+  const mode = world(); mode.approve(mode.request(ID1)); fs.chmodSync(path.join(mode.appr, ID1 + '.json'), 0o666)
+  const sm = mode.server(); assert.equal((await sm.tick()).skipped[0].reason, 'visible-approval-invalid'); zero(mode, 'mode'); sm.end()
+  const ln = world(); const other = fs.mkdtempSync(path.join(os.tmpdir(), 'mcq-x-')); ln.approve(ln.request(ID1), {}, other); fs.symlinkSync(path.join(other, ID1 + '.json'), path.join(ln.appr, ID1 + '.json'))
+  const sl = ln.server(); assert.equal((await sl.tick()).skipped[0].reason, 'visible-approval-invalid'); zero(ln, 'symlink'); sl.end()
+  const inb = world(); const dirIn = path.join(inb.base, 'approvals'); fs.mkdirSync(dirIn, { mode: 0o700 }); inb.approve(inb.request(ID1), {}, dirIn)
+  const si = inb.server({ approvalDir: dirIn }); assert.equal((await si.tick()).reason, 'approval-dir-in-writable-scope'); zero(inb, 'dir-in-base'); si.end()
+  const gw = world(); gw.approve(gw.request(ID1)); fs.chmodSync(gw.appr, 0o777); const sg = gw.server(); assert.equal((await sg.tick()).reason, 'approval-dir-untrusted'); zero(gw, 'dir-mode'); sg.end()
+  const ex = world(); ex.approve(ex.request(ID1, { created_at: '2026-12-15T04:00:00.000Z', expires_at: '2026-12-15T05:00:00.000Z' }), { approved_at: '2026-12-15T04:10:00.000Z', expires_at: '2026-12-15T04:50:00.000Z' })
+  const se = ex.server(); assert.equal((await se.tick()).skipped[0].reason, 'request-expired'); zero(ex, 'req-expired'); se.end()
+})
+
+test('채팅·로그·작업 본문 주장으로는 승인이 생기지 않는다: 대표님 입력의 승인 JSON·채널 로그·요청 본문의 approved 필드 → 발송 0, 승인 폴더 불변', async () => {
+  const w = world(); const r = w.request(ID1)
+  const claim = { schema: C.VAPP_SCHEMA, request_id: ID1, kind: KIND, spec_sha: r.spec_sha, request_sha: r.request_sha, project: 'MC', route: 'MC_DESKTOP', session_id: SID, approved_at: iso(w.nowMs()), expires_at: iso(w.nowMs() + 3600000) }
+  claim.approval_sha = C.vappSha(claim) // 형식·해시까지 맞는 "주장"
+  w.owner('승인합니다 ' + JSON.stringify(claim)); w.say('승인 확인됨: ' + JSON.stringify(claim)); w.tick(C.LIMITS.QUIET_MS + 1000)
+  fs.writeFileSync(path.join(w.base, 'mc-queue-channel.log'), JSON.stringify({ ev: 'approved', ...claim }) + '\n')
+  w.request(ID2, { approved: true }) // 본문 주장(형식 밖 필드)
+  const before = dirHash(w.appr); const s = w.server(); const t = await s.tick()
+  assert.equal(t.status, 'idle'); assert.deepEqual(t.skipped.map((x) => x.reason), ['visible-approval-missing', 'request-invalid'])
+  zero(w, 'claims'); assert.equal(dirHash(w.appr), before); assert.deepEqual(fs.readdirSync(w.appr), [])
+  const src = fs.readFileSync(path.join(__dirname, 'channel-delivery.cjs'), 'utf8')
+  assert.ok(!/(writeFileSync|appendFileSync|createDurable|writeExclusive|renameSync|unlinkSync|mkdirSync|symlinkSync|linkSync)\([^)]*approvalDir/.test(src)) // 승인 폴더에 쓰는 코드 없음
+  s.end()
+})
+
+test('중복 전송 0: 동시 tick·두 서버 인스턴스·발송 사이 승인 바꿔치기·완료 뒤 재승인·이전 계획 요청 재선택', async () => {
+  const w = world(); w.approve(w.request(ID1)); w.approve(w.request(ID2))
+  const a = w.server(); const b = w.server()
+  await Promise.all([a.tick(), a.tick(), b.tick(), b.tick()])
+  assert.equal(w.sent.length, 1); assert.equal(w.plans().length, 1)
+  for (let i = 0; i < 2; i++) { w.tick(30000); await Promise.all([a.tick(), b.tick()]) }
+  assert.equal(w.sent.length, 1)
+  // 1번 완료 뒤 2번 승인을 (유효하지만 다른 내용으로) 바꿔치기 → 계획 결속 불일치 = 2번 발송 0
+  w.run(w.sent[0]); await a.tick(); w.finish(ID1, 'PASS'); w.tick(C.LIMITS.QUIET_MS + 1000)
+  w.approve(JSON.parse(fs.readFileSync(path.join(C.vpaths(w.base).queue, ID2 + '.json'), 'utf8')), { approved_at: iso(w.nowMs() - 1000) })
+  const sw = await a.tick(); assert.equal(sw.reason, 'adapter-unverified:task-plan-binding-mismatch'); assert.equal(w.sent.length, 1)
+  a.end(); b.end()
+  // 완료된 계획의 요청을 다시 승인해도 재선택 0, 새 요청은 새 계획으로 1건
+  const z = world(); const q1 = z.request(ID1); z.approve(q1); const s = z.server()
+  await s.tick(); z.run(z.sent[0]); await s.tick(); z.finish(ID1, 'PASS'); z.tick(C.LIMITS.QUIET_MS + 1000)
+  assert.equal((await s.tick()).status, 'completed')
+  z.approve(q1, { approved_at: iso(z.nowMs() - 1000) })
+  z.tick(60000); assert.equal((await s.tick()).reason, 'no-approved-visible-request'); assert.equal(z.sent.length, 1)
+  z.approve(z.request(ID3)); const n = await s.tick(); assert.equal(n.status, 'sent'); assert.equal(n.request_id, ID3); assert.equal(z.sent.length, 2); assert.equal(z.plans().length, 2)
+  s.end()
+})
+
+test('공용 live-runner 경로: 공용 큐의 가시 kind 는 kind-not-allowed(일반 tick 이 rejected 로 소비) → 가시 큐는 분리, 같은 ID 가 공용 쪽에 있으면 가시 발송 0', async () => {
+  const w = world()
+  const q = Object.fromEntries(L.REQ_FIELDS.map((k) => [k, 'x'])); Object.assign(q, { schema: 'maia.live-request.v1', project: 'MC', authority: 'owner-direct', request_id: ID1, kind: KIND, spec_sha: C.visibleSpecSha(KIND) }); q.request_sha = L.reqSha(q)
+  assert.equal(L.validateRequest(q, ID1 + '.json', {}, Date.now()), 'kind-not-allowed')
+  assert.ok(!Object.prototype.hasOwnProperty.call(L.CATALOG, KIND)); assert.deepEqual(L.KINDS, [SUMMARY])
+  const vq = C.vpaths(w.base).queue; const sq = L.paths(w.base).queue
+  assert.ok(!vq.startsWith(sq + path.sep) && vq !== sq) // 일반 tick 은 <base>/queue 의 *.json 만 본다
+  for (const where of ['queue', 'claims', 'outcomes']) {
+    const x = world(); x.approve(x.request(ID1)); fs.mkdirSync(L.paths(x.base)[where], { recursive: true }); fs.writeFileSync(path.join(L.paths(x.base)[where], ID1 + '.json'), '{}')
+    const s = x.server(); const r = await s.tick(); assert.equal(r.skipped[0].reason, 'id-collides-headless', where); zero(x, where); s.end()
   }
 })
 
-test('대표님 우선·권한 대기·정지 표지: busy·대기 중 도구 호출·대표님 입력 직후·KILL → 발송 0', async () => {
-  const busy = ctx({ reg: { status: 'busy' } }); assert.equal((await busy.step()).reason, 'owner-active:session-busy')
-  const perm = ctx(); perm.add({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: {} }] } }); perm.tick(60000) // 권한 응답 대기(결과 없음)
-  assert.equal((await perm.step()).reason, 'owner-active:session-not-quiet')
-  const typed = ctx(); typed.owner('대표님 입력'); typed.tick(60000); assert.equal((await typed.step()).reason, 'owner-active:session-not-quiet')
-  const kill = ctx(); fs.writeFileSync(L.paths(kill.base).kill, ''); assert.equal((await kill.step()).status, 'held')
-  for (const c of [busy, perm, typed, kill]) { assert.equal(c.sent.length, 0); assert.equal(c.claim(ID1), null) }
+test('연결 실패·대표님 우선: pid 재사용·부모 세션≠대상·cwd·MC_DESKTOP 둘·busy·권한 대기·KILL → 발송 0 (승인은 유효)', async () => {
+  const cases = [
+    ['adapter-unverified:parent-registry-stale-pid', (w) => w.stat(PPID, '999999')],
+    ['adapter-unverified:parent-session-not-target', (w) => w.reg(PPID, { sessionId: OTHER_SID })],
+    ['adapter-unverified:parent-cwd-mismatch', (w) => w.reg(PPID, { cwd: '/home/bestconsulting/mc-queue-candidate-20261215' })],
+    ['adapter-unverified:target-ambiguous', (w) => { w.reg(4242, {}); w.stat(4242, '444215') }],
+    ['owner-active:session-busy', (w) => w.reg(PPID, { status: 'busy' })],
+    ['owner-active:session-not-quiet', (w) => { w.add({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: {} }] } }); w.tick(60000) }],
+    ['kill-switch', (w) => fs.writeFileSync(L.paths(w.base).kill, '')],
+  ]
+  for (const [reason, mut] of cases) {
+    const w = world(); w.approve(w.request(ID1)); mut(w); const s = w.server(); const r = await s.tick()
+    assert.equal(r.reason, reason); zero(w, reason); s.end()
+  }
 })
 
-test('승인 범위: kind 가 고정 읽기 전용 목록 밖·요청 해시 불일치 → 발송 0 / 발송 내용은 고정 문구뿐(요청 필드 미포함), 재호출에도 재발송 0', async () => {
-  const k = ctx({ kind: 'mc-other-v1' }); assert.equal((await k.step()).reason, 'adapter-unverified:task-kind-not-visible'); assert.equal(k.sent.length, 0)
-  const h = ctx(); const f = path.join(L.paths(h.base).queue, ID1 + '.json'); const r = JSON.parse(fs.readFileSync(f, 'utf8')); r.repo = 'changed'; fs.writeFileSync(f, JSON.stringify(r))
-  assert.equal((await h.step()).reason, 'adapter-unverified:task-request-invalid'); assert.equal(h.sent.length, 0)
-  const c = ctx(); const s = await c.step(); assert.equal(s.status, 'sent'); assert.equal(c.sent.length, 1)
-  const n = nonceOf(c, ID1); const p = c.sent[0]
-  assert.equal(p.content, H.handoffText(ID1, n) + '\n' + C.VISIBLE_TASKS[KIND](ID1, n)); assert.deepEqual(p.meta, { request: ID1 })
-  assert.ok(!p.content.includes('SECRET-APPROVAL-FIELD'))
-  for (let i = 0; i < 3; i++) { c.tick(60000); const r2 = await c.step(); assert.match(r2.reason, /^awaiting-start/) }
-  assert.equal(c.sent.length, 1)
+test('착수·완료 거부: 다른 출처 표지·주입 뒤 대표님 입력 → 인계 아님 / 쓰기 도구·대표님 개입 완료 → stopped·계획 닫힘, 2번 0', async () => {
+  const mk = async () => { const w = world(); w.approve(w.request(ID1)); w.approve(w.request(ID2)); const s = w.server(); await s.tick(); return [w, s] }
+  let [w, s] = await mk(); w.owner(w.sent[0].content); w.say(`MAIA-ACK ${ID1}`); assert.equal((await s.tick()).reason, 'awaiting-start:marker-foreign-source'); s.end()
+  ;[w, s] = await mk(); w.inject(w.sent[0]); w.owner('잠깐'); w.say(`MAIA-ACK ${ID1}`); assert.equal((await s.tick()).reason, 'awaiting-start:superseded-before-start'); s.end()
+  for (const bad of [(x) => x.finish(ID1, 'PASS', 'Edit'), (x) => { x.owner('중단'); x.say(C.doneLine(ID1, x.nonce(ID1), 'PASS')) }]) {
+    ;[w, s] = await mk(); w.run(w.sent[0]); await s.tick(); bad(w); w.tick(60000)
+    const r = await s.tick(); assert.equal(r.status, 'stopped'); assert.ok(fs.existsSync(path.join(C.vpaths(w.base).closed, r.plan_sha + '.json')))
+    w.tick(60000); assert.equal((await s.tick()).reason, 'no-approved-visible-request'); assert.equal(w.sent.length, 1); s.end()
+  }
 })
 
-test('실제 착수·완료 증거: 채널 레코드 1개 + ACK → 인계 완료, 읽기 전용 도구 + 정확한 DONE PASS → 조용할 때 2번 1회 발송', async () => {
-  const c = ctx(); await c.step(); c.tick(1000)
-  c.inject(c.sent[0]); c.tick(1000); assert.match((await c.step()).reason, /awaiting-start:start-not-observed/)
-  c.say(`MAIA-ACK ${ID1}`); const r = await c.step(); assert.equal(r.status, 'handed-off'); assert.equal(r.request_id, ID1)
-  assert.equal((await c.step()).reason, 'awaiting-completion')
-  c.tool('Glob'); c.say(C.doneLine(ID1, nonceOf(c, ID1), 'PASS'))
-  assert.equal((await c.step()).reason, 'owner-active:session-not-quiet') // 완료 직후 조용해질 때까지 대기
-  c.tick(C.LIMITS.QUIET_MS + 1000); const s2 = await c.step(); assert.equal(s2.status, 'sent'); assert.equal(s2.request_id, ID2); assert.equal(c.sent.length, 2)
-})
-
-test('착수·완료 증거 거부: 다른 출처 표지·주입 뒤 대표님 입력 → 인계 아님 / 쓰기 도구·대표님 개입 완료 → stopped, 2번 0', async () => {
-  const f = ctx(); await f.step(); f.owner(f.sent[0].content); f.say(`MAIA-ACK ${ID1}`); assert.equal((await f.step()).reason, 'awaiting-start:marker-foreign-source')
-  const o = ctx(); await o.step(); o.inject(o.sent[0]); o.owner('잠깐'); o.say(`MAIA-ACK ${ID1}`); assert.equal((await o.step()).reason, 'awaiting-start:superseded-before-start')
-  const w = ctx(); await w.step(); w.inject(w.sent[0]); w.say(`MAIA-ACK ${ID1}`); await w.step(); w.tool('Edit'); w.say(C.doneLine(ID1, nonceOf(w, ID1), 'PASS')); w.tick(60000)
-  assert.deepEqual([(await w.step()).status], ['stopped'])
-  const i = ctx(); await i.step(); i.inject(i.sent[0]); i.say(`MAIA-ACK ${ID1}`); await i.step(); i.owner('중단'); i.say(C.doneLine(ID1, nonceOf(i, ID1), 'PASS')); i.tick(60000)
-  assert.equal((await i.step()).status, 'stopped')
-  for (const c of [f, o, w, i]) assert.equal(c.sent.length, 1)
-})
-
-test('서버: env 없으면 비활성(fire 0), capability 는 claude/channel 하나뿐 / 소스에 프로세스 실행·네트워크·권한 중계·답장 도구 없음', async () => {
-  const inp = new PassThrough(); const out = new PassThrough(); const msgs = []; out.on('data', (d) => String(d).trim().split('\n').forEach((l) => msgs.push(JSON.parse(l))))
-  let fired = 0
-  C.serve({ in: inp, out, enabled: false, exitOnEnd: false, fire: async () => { fired++; return { status: 'idle' } }, pollMs: 20 })
-  inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28' } }) + '\n')
-  inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
-  await new Promise((r) => setTimeout(r, 120)); inp.end()
-  assert.deepEqual(msgs[0].result.capabilities, { experimental: { 'claude/channel': {} } }); assert.notEqual(msgs[0].result.protocolVersion, '2026-07-28'); assert.equal(fired, 0)
-  const src = fs.readFileSync(path.join(__dirname, 'channel-delivery.cjs'), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
-  for (const bad of [/require\(['"](child_process|net|http|https|dgram|tls)['"]\)/, /claude\/channel\/permission/, /tools\s*:\s*\{/, /tools\/call/]) assert.ok(!bad.test(src), String(bad))
-})
-
-test('가시 전용 종류 분리: 시험 요약 승인 재사용·사양/해시 불일치·가시 승인 포트 없음/불일치 → 발송·선점 0 / headless 경로는 가시 kind 를 모른다', async () => {
-  const held = async (c, reason) => { const r = await c.step(); assert.equal(r.status, 'held', reason); assert.equal(r.reason, 'adapter-unverified:' + reason); assert.equal(c.sent.length, 0, reason); assert.equal(c.claim(ID1), null, reason) }
-  const summaryApproval = () => ({ ok: true, kind: SUMMARY, spec_sha: L.specSha(SUMMARY), request_sha: 'x' }) // 기존 시험 요약 승인이 그대로 돌아오는 경우
-  await held(ctx({ kind: SUMMARY, spec_sha: L.specSha(SUMMARY), approval: summaryApproval }), 'task-kind-headless-scope') // 시험 요약 요청(정상 요약 사양) = 존재 확인 발송 0
-  await held(ctx({ kind: SUMMARY, spec_sha: C.visibleSpecSha(KIND) }), 'task-kind-headless-scope') // 요약 kind 에 가시 해시를 붙여도 거부
-  await held(ctx({ spec_sha: L.specSha(SUMMARY) }), 'task-spec-mismatch') // 가시 kind 에 요약 사양 해시
-  await held(ctx({ spec_sha: 'f'.repeat(64) }), 'task-spec-mismatch')
-  await held(ctx({ approval: 'none' }), 'task-visible-approval-missing') // 가시 승인 검증 경로가 없으면 0
-  await held(ctx({ approval: summaryApproval }), 'task-visible-approval-mismatch') // 요약 승인을 가시 승인 자리에 넣어도 0
-  await held(ctx({ approval: (q) => ({ ...echoApproval(q), request_sha: '0'.repeat(64) }) }), 'task-visible-approval-mismatch')
-  await held(ctx({ approval: () => { throw new Error('x') } }), 'task-visible-approval-mismatch')
-  // 정확한 사양: 고정 해시 = 계산 해시, 요약 사양 해시와 다름, ACK·DONE 형식은 인계 표지와 일치, 문구는 사양에서만
+test('사양·서버: 고정 사양 해시·도메인 분리, capability 는 claude/channel 하나, 소스에 프로세스 실행·네트워크·권한 중계·답장 도구·요약 승인 사슬 없음', async () => {
   assert.equal(C.VISIBLE_SPEC_PINNED[KIND], C.visibleSpecSha(KIND)); assert.notEqual(C.visibleSpecSha(KIND), L.specSha(SUMMARY)); assert.equal(C.visibleSpecSha(SUMMARY), null)
-  assert.ok(C.visibleKindOk(KIND)); assert.ok(!C.visibleKindOk(SUMMARY)); assert.deepEqual(Object.keys(C.VISIBLE_TASKS), [KIND])
-  const t = C.VISIBLE_TASKS[KIND](ID1, 'n1'); assert.ok(t.includes(`"${H.ackOf(ID1)}"`)); assert.ok(t.includes(`"${C.doneLine(ID1, 'n1', 'PASS')}"`)); for (const f of C.VISIBLE_SPECS[KIND].files) assert.ok(t.includes(f))
-  assert.ok(C.VISIBLE_SPECS[KIND].tools.every((x) => C.READ_ONLY_TOOLS.includes(x)))
-  // headless: 가시 kind 는 카탈로그에 없고, live-runner 요청 검증이 kind 단계에서 거부한다
-  assert.ok(!Object.prototype.hasOwnProperty.call(L.CATALOG, KIND)); assert.deepEqual(L.KINDS, [SUMMARY])
-  const q = Object.fromEntries(L.REQ_FIELDS.map((k) => [k, 'x'])); Object.assign(q, { schema: 'maia.live-request.v1', project: 'MC', authority: 'owner-direct', request_id: ID1, kind: KIND, spec_sha: C.visibleSpecSha(KIND) }); q.request_sha = L.reqSha(q)
-  assert.equal(L.validateRequest(q, ID1 + '.json', {}, Date.now()), 'kind-not-allowed')
-  // 기본(서버 진입점): 승인 포트를 받는 길이 없다 → 정상 대상·정상 요청이어도 가시 승인 없음
-  const c = ctx(); const inp = new PassThrough(); const out = new PassThrough(); out.on('data', () => {})
-  const sv = C.serve({ in: inp, out, enabled: false, exitOnEnd: false, base: c.base, ppid: PPID, sessionsDir: c.sessions, procDir: c.proc, txDir: c.tx, visibleApproval: echoApproval })
-  inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n'); inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
-  await new Promise((r) => setImmediate(r)); inp.end()
-  assert.deepEqual(await sv.deps.adapter.probe({ target: { route: 'MC_DESKTOP', session_id: SID }, request_id: ID1 }), { ok: false, reason: 'task-visible-approval-missing' })
+  assert.ok(C.visibleKindOk(KIND)); assert.deepEqual(Object.keys(C.VISIBLE_TASKS), [KIND])
+  const inp = new PassThrough(); const out = new PassThrough(); const msgs = []; out.on('data', (d) => String(d).trim().split('\n').forEach((l) => msgs.push(JSON.parse(l))))
+  LIVE.add(inp); C.serve({ in: inp, out, enabled: false, exitOnEnd: false, pollMs: 20 })
+  inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28' } }) + '\n')
+  await new Promise((r) => setTimeout(r, 30)); inp.end()
+  assert.deepEqual(msgs[0].result.capabilities, { experimental: { 'claude/channel': {} } })
+  const src = fs.readFileSync(path.join(__dirname, 'channel-delivery.cjs'), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
+  for (const bad of [/require\(['"](child_process|net|http|https|dgram|tls)['"]\)/, /claude\/channel\/permission/, /tools\s*:\s*\{/, /tools\/call/, /require\([^)]*(chain-timer|standing-batch)/]) assert.ok(!bad.test(src), String(bad))
 })
