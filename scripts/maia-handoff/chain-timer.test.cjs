@@ -222,3 +222,21 @@ test('CLI: 꺼짐=2, 사용법=2, 켜도 포인터 없는 HOME 이면 idle=0', (
   const b = run(['fire', 'x'], { [T.ENABLE_ENV]: '1' }); assert.equal(b.status, 2)
   const c = run(['fire'], { [T.ENABLE_ENV]: '1' }); assert.equal(c.status, 0); const j = JSON.parse(c.stdout); assert.equal(j.status, 'idle'); assert.deepEqual(j.calls, { check: 0, run: 0 })
 })
+
+test('기본 실행기 = 가시 인계 step(MC-HANDOFF-0326): 운영 어댑터는 검증 가능한 연결이 없어 발송 0 — 계획 작업은 예약돼 미처리로 남고 포인터는 소비되지 않는다', async () => {
+  const H = require('./visible-handoff.cjs')
+  const J1 = 'MC-LIVE-20261214T120000-aaaaaa'; const J2 = 'MC-LIVE-20261214T120000-bbbbbb'; const SID = '11111111-2222-4333-8444-555555555555'
+  const base = tmp(); const tx = tmp(); place(base, ptr())
+  const check = async () => okCheck({ jobs: [{ seq: 1, request_id: J1, state: 'fresh' }, { seq: 2, request_id: J2, state: 'fresh' }] })
+  const r1 = await T.fire({ enabled: true, base, now: () => NOW, deps: { check }, batchOptions: { transcriptsDir: tx } })
+  assert.equal(r1.status, 'held'); assert.equal(r1.reason, 'batch-held:target-missing'); assert.deepEqual(r1.calls, { check: 1, run: 1 })
+  fs.writeFileSync(path.join(base, 'handoff-target.json'), JSON.stringify({ route: 'MC_DESKTOP', schema: H.TARGET_SCHEMA, session_id: SID }), { mode: 0o600 })
+  fs.writeFileSync(path.join(tx, SID + '.jsonl'), [{ type: 'custom-title', customTitle: 'MC_DESKTOP', sessionId: SID }, { type: 'user', sessionId: SID, cwd: H.ROUTES.MC_DESKTOP.cwd, timestamp: iso(NOW - 60e3), message: { content: 'x' } }].map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const r2 = await T.fire({ enabled: true, base, now: () => NOW, deps: { check }, batchOptions: { transcriptsDir: tx } })
+  assert.equal(r2.status, 'held'); assert.equal(r2.reason, 'batch-held:adapter-unverified:no-verifiable-delivery-channel')
+  for (const id of [J1, J2]) { assert.ok(fs.existsSync(path.join(base, 'reserved', id + '.json'))); for (const d of ['handoff/claims', 'handoff/sent', 'claims', 'outcomes']) assert.equal(fs.existsSync(path.join(base, d, id + '.json')), false) }
+  assert.equal(fs.existsSync(T.files(base).runs), false)
+  // batchOptions 로 기준 폴더·계획을 바꿀 수 없다
+  const other = tmp(); const r3 = await T.fire({ enabled: true, base, now: () => NOW, deps: { check }, batchOptions: { transcriptsDir: tx, base: other, plan: { plan_sha: 'b'.repeat(64) } } })
+  assert.equal(r3.reason, 'batch-held:adapter-unverified:no-verifiable-delivery-channel'); assert.equal(fs.existsSync(path.join(other, 'reserved')), false)
+})

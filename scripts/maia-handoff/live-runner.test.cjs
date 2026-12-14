@@ -667,3 +667,61 @@ test('기존 증거의 명시적 낮은 상한은 그대로 승인된 상한: ma
   const a = c.approve(); const r = await L.tick(c.opt()); assert.equal(r.reason, 'daily-cap'); assert.equal(c.launches(), 2); assert.ok(!hasClaim(c, a.request_id)); assert.ok(!hasOutcome(c, a.request_id))
   assert.ok(c.logText().includes('"daily_cap":2'))
 })
+
+// ---- MC-HANDOFF-0326: 일반 tick 과 사슬(가시 인계) 경로의 공유 잠금·예약 ----
+test('사슬 예약: 일반 tick 은 예약된 요청을 읽지도 기록하지도 않는다(디스크에 미처리로 남음), 예약 없는 요청만 처리', async () => {
+  const c = ctx(); await ready(c)
+  const a = c.approve(); const b = c.approve()
+  const [first, second] = [a.request_id, b.request_id].sort()
+  fs.mkdirSync(c.p.reserved, { recursive: true }); fs.writeFileSync(path.join(c.p.reserved, first + '.json'), JSON.stringify({ request_id: first }))
+  const r = await L.tick(c.opt()); assert.equal(r.status, 'done', JSON.stringify(r)); assert.equal(r.request_id, second); assert.equal(c.launches(), 1)
+  const r2 = await L.tick(c.opt()); assert.equal(r2.status, 'idle'); assert.equal(c.launches(), 1)
+  for (const d of [c.p.claims, c.p.outcomes, c.p.results]) assert.equal(fs.existsSync(path.join(d, first + '.json')), false, d)
+  assert.ok(fs.existsSync(path.join(c.p.queue, first + '.json')))
+})
+
+test('사슬 포인터: 놓여 있고 소비 전이면 일반 tick 은 선택 0(chain-active), 소비 표시 뒤에는 다시 처리; 해시 파일만·읽기 불가도 정지', async () => {
+  const c = ctx(); await ready(c); const a = c.approve()
+  const raw = JSON.stringify({ schema: 'maia.chain-pointer.v1', project: 'MC', plan_sha: 'a'.repeat(64), created_at: '2026-12-14T00:00:00Z', expires_at: '2026-12-14T01:00:00Z' })
+  fs.writeFileSync(c.p.chainPointer, raw, { mode: 0o600 }); fs.writeFileSync(c.p.chainPointerPin, G.sha(raw) + '\n', { mode: 0o600 })
+  const r = await L.tick(c.opt()); assert.equal(r.status, 'held'); assert.equal(r.reason, 'chain-active'); assert.equal(c.launches(), 0)
+  assert.equal(fs.existsSync(path.join(c.p.claims, a.request_id + '.json')), false); assert.equal(fs.existsSync(path.join(c.p.outcomes, a.request_id + '.json')), false)
+  fs.rmSync(c.p.chainPointer); assert.equal((await L.tick(c.opt())).reason, 'chain-active') // 해시 파일만 남음
+  const other = path.join(c.base, 'elsewhere.json'); fs.writeFileSync(other, raw); fs.symlinkSync(other, c.p.chainPointer)
+  assert.equal((await L.tick(c.opt())).reason, 'chain-pointer-unreadable'); assert.equal(c.launches(), 0)
+  fs.rmSync(c.p.chainPointer); fs.writeFileSync(c.p.chainPointer, raw, { mode: 0o600 })
+  fs.mkdirSync(c.p.chainRuns, { recursive: true }); fs.writeFileSync(path.join(c.p.chainRuns, G.sha(raw) + '.json'), '{}')
+  const r3 = await L.tick(c.opt()); assert.equal(r3.status, 'done', JSON.stringify(r3)); assert.equal(c.launches(), 1)
+})
+
+test('공유 잠금: 일반 tick 이 tick.lock 을 쥔 동안 가시 인계 step 은 concurrent-tick(예약·선점·발송 0), 반대로 step 이 쥔 동안 일반 tick 도 concurrent-tick', async () => {
+  const H = require('./visible-handoff.cjs')
+  const c = ctx(); await ready(c); const a = c.approve(); const b = c.approve()
+  let delivered = 0
+  const plan = { plan_sha: 'a'.repeat(64), policy: H.POLICY_OFFLINE, jobs: [{ seq: 1, request_id: a.request_id }, { seq: 2, request_id: b.request_id }] }
+  const deps = { adapter: { kind: 'visible-session', probe: async () => ({ ok: true }), deliver: async () => { delivered++; return { ok: true } } }, ownerGate: async () => ({ ok: true }) }
+  const [x, y] = await Promise.all([L.tick(c.opt()), H.step({ base: c.base, plan, deps })])
+  assert.equal(x.status, 'done'); assert.equal(y.reason, 'concurrent-tick'); assert.equal(fs.existsSync(c.p.reserved), false); assert.equal(delivered, 0)
+  // step 이 잠금을 쥔 동안(잠금 안 예약 기록 시점)에 일반 tick 을 부른다 → concurrent-tick, 기동 0. tick 은 잠금 판정까지 await 없이 동기로 진행한다.
+  const Bus = require('./handoff-bus.cjs'); let tp = null
+  const done1 = x.request_id; const cnew = c.approve() // 일반 tick 이 이미 가져간 요청은 사슬이 가져가지 못한다(consumed-elsewhere)
+  assert.equal((await H.step({ base: c.base, plan: { ...plan, plan_sha: 'b'.repeat(64), jobs: [{ seq: 1, request_id: done1 }] }, deps })).reason, 'consumed-elsewhere')
+  const plan2 = { ...plan, jobs: [{ seq: 1, request_id: cnew.request_id }] }
+  const s = await H.step({ base: c.base, plan: plan2, deps, durFs: { write: (f, rec) => { if (!tp) tp = L.tick(c.opt()); return Bus.writeExclusive(f, rec) } } })
+  const tr = await tp; assert.equal(tr.reason, 'concurrent-tick'); assert.equal(c.launches(), 1); assert.equal(delivered, 0)
+  assert.equal(s.status, 'held'); assert.equal(s.reason, 'target-missing') // 대상 파일이 없으므로 발송 0
+  assert.equal(fs.existsSync(path.join(c.p.claims, cnew.request_id + '.json')), false)
+})
+
+test('선점 직전 재확인: 잠금 안 첫 확인 뒤(선택~claim 사이)에 사슬 포인터가 놓이면 예산·claim·기동 0', async () => {
+  const c = ctx(); await ready(c); const a = c.approve()
+  const raw = JSON.stringify({ schema: 'maia.chain-pointer.v1', project: 'MC', plan_sha: 'a'.repeat(64), created_at: '2026-12-14T00:00:00Z', expires_at: '2026-12-14T01:00:00Z' })
+  const o = c.opt(); let placed = 0; const bin = o.claudeBin; delete o.claudeBin
+  // 첫 사슬 확인 뒤의 첫 옵션 읽기(승인 사슬 재평가의 {...o} 펼침)에서 포인터를 둔다
+  Object.defineProperty(o, 'claudeBin', { enumerable: true, get () { if (!placed++) { fs.writeFileSync(c.p.chainPointer, raw, { mode: 0o600 }); fs.writeFileSync(c.p.chainPointerPin, G.sha(raw) + '\n', { mode: 0o600 }) } return bin } })
+  const st0 = JSON.parse(fs.readFileSync(c.p.state, 'utf8'))
+  const r = await L.tick(o); assert.equal(r.status, 'held'); assert.equal(r.reason, 'chain-active'); assert.equal(r.request_id, a.request_id)
+  assert.ok(placed > 0); assert.equal(c.launches(), 0)
+  assert.equal(fs.existsSync(path.join(c.p.claims, a.request_id + '.json')), false)
+  const st1 = JSON.parse(fs.readFileSync(c.p.state, 'utf8')); assert.equal((st1.daily || {}).runs || 0, (st0.daily || {}).runs || 0)
+})

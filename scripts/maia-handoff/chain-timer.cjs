@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // MC-CHAIN-TIMER — 타이머 진입점 "후보": 미래의 사전 승인된 정확히 2건짜리 MC 사슬(standing-batch)을 타이머가 이어서 진행하게 한다. 후보 파일이며 unit 설치·pin 등재·활성화는 하지 않는다.
-// 한 번 호출(타이머 1회 발화) = 고정 경로의 로컬 신뢰 포인터를 읽고 → 유효하면 standing-batch.check(읽기 전용) → standing-batch.runApprovedBatch 를 각 최대 1회.
+// 한 번 호출(타이머 1회 발화) = 고정 경로의 로컬 신뢰 포인터를 읽고 → 유효하면 standing-batch.check(읽기 전용) → visible-handoff.step(지정 가시 세션 인계 한 걸음)을 각 최대 1회.
+//   (MC-HANDOFF-0326) 기본 실행기는 더 이상 standing-batch.runApprovedBatch(headless Claude 기동)가 아니다. 이 진입점에서 Claude 프로세스를 띄우는 길은 없다.
 //   - 포인터는 고정 경로 2개뿐: <base>/chain-pointer.json (계획 해시·유효기간) + <base>/chain-pointer.sha256 (포인터 원문의 정확한 sha256, 따로 고정).
 //     둘 다 대표님이 직접 둔다. 이 도구는 포인터·승인·요청·계획을 만들지 않는다(자동 승인 생성 없음). 명령줄·환경변수로 경로·해시를 바꾸는 길 없음.
 //   - 포인터가 없으면 아무것도 부르지 않는다(idle). 포인터가 있으나 무효·만료·불완전·신뢰 불가면 아무것도 부르지 않는다(held). 평소 tick 으로 떨어지는 폴백 없음.
-//   - 이 파일은 live-runner.tick 을 직접 부르지 않는다. 요청 선택은 오직 standing-batch 의 정확 선택(only + preLaunchGuard)으로만 일어난다 → 일반 tick 이 둘째 작업을 가로채는 길을 이 진입점이 만들지 않는다.
+//   - 이 파일은 live-runner.tick 을 직접 부르지 않는다. 선택·선점은 visible-handoff.step 이 tick.lock 안에서 하고, 계획 작업은 reserved/ 로 예약돼 일반 tick 이 가로채지 못한다.
 //   - 배타 잠금(<base>/chain-timer.lock, pid·boot 검증): 동시에 두 번 돌면 뒤의 것은 호출 0 으로 held.
 //   - 재생 방지: 끝난(completed·already-complete·stopped) 포인터는 <base>/chain-runs/<포인터 sha>.json 으로 표시하고, 같은 포인터로는 다시 아무것도 부르지 않는다.
 //     held(대표님 활동·진행 중·마감 등)는 표시하지 않는다 → 다음 발화가 standing-batch 의 재개 규칙(closed 재검증·fresh 만 정확 선택)으로 이어 간다.
@@ -20,6 +21,7 @@ const L = require('./live-runner.cjs')
 const A = require('./autopilot.cjs')
 const B = require('./handoff-bus.cjs')
 const S = require('./standing-batch.cjs')
+const H = require('./visible-handoff.cjs')
 
 const ENABLE_ENV = 'MAIA_CHAIN_TIMER_ENABLE'
 const POINTER_SCHEMA = 'maia.chain-pointer.v1'
@@ -80,7 +82,7 @@ async function fire(o) {
   const f = files(o.base || L.DEFAULT_BASE)
   const deps = o.deps || {}
   const doCheck = typeof deps.check === 'function' ? deps.check : S.check
-  const doRun = typeof deps.run === 'function' ? deps.run : S.runApprovedBatch
+  const doRun = typeof deps.run === 'function' ? deps.run : H.step
   const calls = { check: 0, run: 0 }
   const out = (status, reason, extra) => ({ status, reason, calls: { ...calls }, mode: 'chain', ...(extra || {}) })
   if (o.enabled !== true) return out('disabled', 'not-enabled') // 기본값 = 정지
@@ -110,15 +112,17 @@ async function fire(o) {
     const pr2 = readPointer(f, nowFn())
     if (!pr2.pointer || pr2.sha !== pr.sha) return out('held', 'pointer-changed')
     if (L.stopMarker(L.paths(f.base), null)) return out('held', 'stop-marker-before-run')
-    let r; try { calls.run++; r = await doRun({ ...bo, enabled: true, expectedPlanSha: plan }) } catch (e) { r = { status: 'stopped', reason: 'run-error' } } // 이 두 값은 덮어쓸 수 없다
+    const jobs = Array.isArray(ck.jobs) ? ck.jobs.map((j) => ({ seq: j && j.seq, request_id: j && j.request_id })) : []
+    // 계획 해시·enabled·기준 폴더·계획 내용(check 가 확인한 것)은 덮어쓸 수 없다
+    let r; try { calls.run++; r = await doRun({ ...bo, enabled: true, expectedPlanSha: plan, base: f.base, plan: { plan_sha: plan, policy: ck.policy, jobs } }) } catch (e) { r = { status: 'stopped', reason: 'run-error' } }
     if (!r || typeof r.status !== 'string') r = { status: 'stopped', reason: 'run-result-invalid' }
-    const res = { batch_status: r.status, batch_reason: r.reason, dispatched: Number.isInteger(r.dispatched) ? r.dispatched : null, pointer_sha: pr.sha }
+    const res = { batch_status: r.status, batch_reason: r.reason, dispatched: Number.isInteger(r.dispatched) ? r.dispatched : null, pointer_sha: pr.sha, ...(typeof r.request_id === 'string' ? { request_id: r.request_id } : {}), ...(Number.isInteger(r.stage) ? { stage: r.stage } : {}) }
     if (TERMINAL.includes(r.status)) {
       let rec = false
       try { rec = B.writeExclusive(marker, { pointer_sha: pr.sha, plan_sha: plan, batch_status: r.status, batch_reason: String(r.reason || '').slice(0, 96), at: B.utcNow(nowFn()) }) } catch (e) { rec = false }
       return out(r.status, String(r.reason || ''), { ...res, consumed: rec })
     }
-    return out('held', 'batch-' + r.status + (r.reason ? ':' + String(r.reason).slice(0, 48) : ''), res) // held 등 = 다음 발화가 이어 간다
+    return out('held', 'batch-' + r.status + (r.reason ? ':' + String(r.reason).slice(0, 96) : ''), res) // held 등 = 다음 발화가 이어 간다
   } finally { A.releaseLock(f.lock, lk.me) }
 }
 const isPlain = (x) => !!x && typeof x === 'object' && !Array.isArray(x)

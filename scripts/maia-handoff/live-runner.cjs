@@ -108,8 +108,30 @@ const ownerEnd = (ev) => ev.valid_until ? Date.parse(ev.valid_until) : Date.pars
 function paths(base) {
   return { base, queue: path.join(base, 'queue'), claims: path.join(base, 'claims'), outcomes: path.join(base, 'outcomes'), results: path.join(base, 'results'),
     execSessions: path.join(base, 'exec-sessions'), log: path.join(base, 'log'), state: path.join(base, 'state.json'), lock: path.join(base, 'tick.lock'),
-    kill: path.join(base, 'KILL'), halt: path.join(base, 'HALT'), failHold: path.join(base, 'FAIL-HOLD'), pin: path.join(base, 'pin.json'), pinSums: path.join(base, 'pin.sha256'), pinHead: path.join(base, 'pin.head') }
+    kill: path.join(base, 'KILL'), halt: path.join(base, 'HALT'), failHold: path.join(base, 'FAIL-HOLD'), pin: path.join(base, 'pin.json'), pinSums: path.join(base, 'pin.sha256'), pinHead: path.join(base, 'pin.head'),
+    reserved: path.join(base, 'reserved'), chainPointer: path.join(base, 'chain-pointer.json'), chainPointerPin: path.join(base, 'chain-pointer.sha256'), chainRuns: path.join(base, 'chain-runs') }
 }
+// ---- 사슬 예약 (MC-HANDOFF-0326): 일반 tick 이 사슬 작업을 가져가지 않게 한다 ----
+// 판정은 모두 tick 잠금(tick.lock) 안에서 한다 — 사슬 경로(visible-handoff)도 같은 잠금 안에서 예약·선택·선점하므로 두 경로의 "최종 선택 → 선점" 이 직렬화된다.
+// chainHold: 사슬 포인터가 놓여 있고 아직 소비(chain-runs/<포인터 sha>.json)되지 않았으면 일반 tick 은 아무것도 고르지 않는다. 판정 불가 = 정지(fail-closed).
+//   포인터의 유효성은 여기서 보지 않는다(무효 포인터도 '사슬 의도'로 존중 — 치우는 것은 대표님).
+function chainHold(p) {
+  const a = probe(p.chainPointer); const b = probe(p.chainPointerPin)
+  if (a === null || b === null) return 'chain-state-unprobeable'
+  if (!a && !b) return null
+  if (!a) return 'chain-active' // 해시 고정 파일만 있음 = 불완전한 사슬 의도 → 정지
+  let fd = null; let raw = null
+  try {
+    fd = fs.openSync(p.chainPointer, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    const s = fs.fstatSync(fd); if (s.isFile() && s.size <= 1024) raw = fs.readFileSync(fd, 'utf8')
+  } catch (e) { raw = null } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+  if (raw == null) return 'chain-pointer-unreadable'
+  const used = probe(path.join(p.chainRuns, sha(raw) + '.json'))
+  if (used === null) return 'chain-state-unprobeable'
+  return used ? null : 'chain-active'
+}
+// 예약된 요청 ID: reserved/<id>.json 이 있거나 판정 불가면 일반 tick 은 그 요청을 읽지도, 거부·만료 기록도 만들지 않는다(디스크에 미처리로 남는다).
+const isReserved = (p, n) => probe(path.join(p.reserved, n)) !== false
 // 정지 표지: KILL·HALT·FAIL-HOLD. ownId 와 같은 작업이 스스로 만든 검증된-FAIL 보류만 그 작업의 요약 1회 발송을 막지 않는다(다른 작업·손상 표지는 모두 정지).
 // 표지 존재 확인 오류(ENOENT 외)는 '표지 없음'이 아니라 정지: 'stop-marker-unprobeable'.
 function stopMarker(p, ownId) {
@@ -346,6 +368,8 @@ async function tick(o) {
   try {
     // 잠금을 잡은 뒤 정지 표지 재확인(잠금 전 확인과 사이에 생긴 KILL·HALT·FAIL-HOLD)
     const sm0 = stopMarker(p, null); if (sm0) { log('hold', { reason: sm0 }); return { status: 'held', reason: sm0 } }
+    // 사슬 진행 중이면 일반 tick 은 선택 자체를 하지 않는다(정확 선택 only 는 사슬 경로의 것이라 제외).
+    if (!only) { const ch = chainHold(p); if (ch) { log('hold', { reason: ch }); return { status: 'held', reason: ch } } }
     // 상태 파일이 있는데 읽을 수 없으면(손상·잘림) 일일 예산을 0 으로 되돌리지 않고 정지한다
     const st0 = readJson(p.state); if (st0 === null) { log('hold', { reason: 'state-unreadable' }); return { status: 'held', reason: 'state-unreadable' } }
     const st = st0 || {}
@@ -373,6 +397,7 @@ async function tick(o) {
     const heldSel = (reason) => { log('hold', { request: only.request_id, reason }); return { status: 'held', reason, request_id: only.request_id } }
     for (const n of names) {
       const id = n.slice(0, -5)
+      if (!only && isReserved(p, n)) continue // 사슬 예약 요청: 일반 tick 은 건드리지 않는다(기록도 만들지 않음)
       // outcome·claim 이 이미 있거나 판정 불가이면 건너뜀(중단 claim 은 위 recoverOrphans 가 처리 — 여기서는 어떤 경우에도 재발송 대상이 되지 않는다)
       if (probe(path.join(p.outcomes, n)) !== false || probe(path.join(p.claims, n)) !== false) { if (only) return heldSel('selected-consumed'); continue }
       const raw = readReq(path.join(p.queue, n))
@@ -408,6 +433,8 @@ async function tick(o) {
     const sid = crypto.randomUUID()
     const txDir = o.execTranscriptsDir || A.transcriptsDirFor(repo)
     if (fs.existsSync(path.join(txDir, sid + '.jsonl'))) { log('hold', { request: pick.id, reason: 'exec-session-exists' }); return { status: 'held', reason: 'exec-session-exists', request_id: pick.id } }
+    // 선점 직전 재확인(잠금 안, 이후 claim 까지 await 없음): 잠금 밖에서 놓일 수 있는 사슬 포인터·예약을 다시 본다. 걸리면 예산·claim 0.
+    if (!only) { const ch2 = chainHold(p) || (isReserved(p, pick.id + '.json') ? 'chain-reserved' : null); if (ch2) { log('hold', { request: pick.id, reason: ch2 }); return { status: 'held', reason: ch2, request_id: pick.id } } }
     // ① 일일 예산 예약(내구) — 검사·claim·발송보다 먼저. 파일·디렉터리 fsync 후 다시 읽어 확인하지 못하면 아무것도 보내지 않고 종결 기록도 만들지 않는다(예약은 소비된 것으로 본다 = 보수적).
     st.daily.runs++
     if (!writeStateDurable(p.state, st, o.durFs)) { log('hold', { request: pick.id, reason: 'budget-unwritable' }); return { status: 'held', reason: 'budget-unwritable', request_id: pick.id } }
@@ -591,7 +618,7 @@ function selftest(o) {
     claude_cli: A.resolveClaude(process.env) ? 'found' : 'not-found', pid_ns: (() => { try { return fs.readlinkSync('/proc/self/ns/pid') } catch (e) { return null } })() }
 }
 
-module.exports = { verifiedReuse, tick, pin, approve, revoke, status, selftest, stopMarker, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE, readPin, readJson, readReq, probe, REQ_RE }
+module.exports = { chainHold, isReserved, createDurable, fsyncDir, verifiedReuse, tick, pin, approve, revoke, status, selftest, stopMarker, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE, readPin, readJson, readReq, probe, REQ_RE }
 
 // ---- CLI ----
 // tick                                     (MAIA_LIVE_RUNNER_ENABLE=1 일 때만; unit 파일이 부른다)
