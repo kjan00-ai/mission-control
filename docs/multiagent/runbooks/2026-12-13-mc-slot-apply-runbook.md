@@ -502,3 +502,10 @@ rm ~/.config/systemd/user/maia-live-runner.{service,timer} && systemctl --user d
 정상(도구 0개 argv·고정 필드 증거·로그에 원문 없음·재실행 재발송 0) / FAIL 증거 요약 / 동시 tick 2개 → 기동 1·중단 claim 재발송 0 / 변조·kind·필드 추가·만료·TTL·미래 승인·추적 변경 보류·HEAD 이동·다른 호스트·철회 → 기동 0 / 대표님 활동·진행 중·권한 대기·상태 불명·≥60%·측정 불가(WSL·Windows)·세션 바뀜(다음 tick 진행)·자기 실행 세션 제외(대조군 포함) / 첫 tick 미확인 정지 / 시계 역행 / 시작 타임아웃·판정 불일치 → 재발송 0·HALT·halted / 다른 ID·도구 부여·오류 결과·형식 초과·저장소 변경 / 하루 상한·KILL / CLI 스위치 / 정적 경계(금지 경로·unit 설정).
 **변이(단일, 19건)**: 요청 해시·만료·미래 승인·활동 창·60%·권한 대기·지문 변화·자기 세션 제외·시계·중단 claim·하루 상한·HEAD 이동·추적 변경·판정 일치·HALT·KILL·Claude 중 저장소 변경·요약 줄 수 → 18건 검출. 1건(Windows 사용자 폴더 판독 실패 분기 제거)은 다음 단계 폴더 읽기에서 같은 `owner-unmeasurable` 로 막히는 동등 변이.
 **전체 회귀**: maia-handoff 시험 9개 파일 109건 순차 실행 모두 통과(autopilot 28 포함, `launch` 에 결과 본문 선택 캡처만 추가 — 기본 꺼짐).
+
+### 15.10 수동 1회 실제 CLI 스모크 (2026-12-14 04:45–04:48 UTC, HEAD `54b844f`, 예약기·unit 미사용)
+- 먼저 실제 게이트(기본 폴더·Windows 포함)를 읽기만 했다: 이 작업 세션이 활동 중이라 `owner-active` 로 정지 — 의도대로.
+- 그다음 **스모크 전용**으로 모듈 API 를 직접 불렀다: 상태 폴더 `~/.maia/live-runner-smoke-1326`(운영 폴더와 분리), 대표님 폴더 = 빈 폴더(이 세션 게이트를 피하려는 스모크 전용 설정 — CLI·unit 에는 이 경로가 없다).
+- 흐름: 빈 큐 tick(`owner-session-unconfirmed` 지문 기록) → approve(`MC-LIVE-20261214T044532-6c0b73`, TTL 30분, HEAD 고정) → tick = claim → runner 검증 149초(문법 8/8, 시험 9개 파일 109건 모두 exit 0·fail 0) → Claude 착수(`claude-haiku-5-5`, CLI 2.1.346, 도구 0) → `done / PASS` → 같은 tick 다시 = `idle/queue-empty`(재발송 0).
+- 응답 형식: 1행 헤더·2행 `판정: PASS`(runner 계산과 일치)·요약 2줄, 형식 검사 통과. 실행 세션 `f487f7e2-56f8-46a7-86ab-9d3f58040bf7` 트랜스크립트 독립 대조: 세션 ID 단일, 도구 사용 0, 마지막 `end_turn`, cwd = 허용 저장소. 실행 전후 HEAD 동일·추적 변경 없음.
+- 로그 `~/.maia/live-runner-smoke-1326/log/runner-20261214.jsonl`: `idle→claim→verify-start→verify-done→started→done→idle`, 원문 없음(해시만).
