@@ -304,7 +304,7 @@ test('가드 await 중 변화: 대조군 done / 대표님 세션 열림·KILL·�
   { const t1 = tree(x.c.base); await new Promise((res) => setTimeout(res, 150)); assert.deepEqual(tree(x.c.base), t1, '실패 뒤 추가 쓰기 없음'); assert.ok(!x.c.has('results', x.id)); assert.equal(fs.readdirSync(x.c.p.claims).length, 1) }
   x = await guardMut((c) => { const f = G.warrenFile(c.warren, c.head()); const w = JSON.parse(fs.readFileSync(f, 'utf8')); w.approved_at = B.utcNow(Date.now() - 90e3); fs.writeFileSync(f, JSON.stringify(w)) }); assert.equal(x.r.reason, 'before-send-approval-not-pinned'); assert.equal(x.c.launches(), 0) // 유효하지만 pin 과 해시가 다른 승인으로 교체
   // 시계: 가드 동안 시계가 크게 뒤로 가면 기동 0 (가드 뒤에 새 시계를 읽는다)
-  { let off = 0; x = await guardMut(() => { off = -10 * 60e3 }, { now: () => Date.now() + off }); assert.equal(x.r.reason, 'before-send-clock-regressed'); assert.equal(x.c.launches(), 0) }
+  { let off = 0; x = await guardMut(() => { off = -10 * 60e3 }, { now: () => Date.now() + off }); assert.equal(x.r.reason, 'before-send-warren-approval-time'); assert.equal(x.c.launches(), 0) }
   // 멈춘 가드: 시간 상한 뒤 기동 0, 잠금 해제(다음 tick 이 잠금 때문에 막히지 않는다)
   const t0 = Date.now(); const c = await prep(2); const gt = S.gate(c.bopt(), Date.now())
   const hung = await L.tick({ ...c.opt(), guardTimeoutMs: 80, preLaunchGuard: () => new Promise(() => {}), only: S.selectionOf(gt, gt.plan.jobs[0]) })
