@@ -51,7 +51,7 @@ const realOr = (p) => { try { return fs.realpathSync(p) } catch (e) { return nul
 
 function dirs(root, project) {
   const base = path.join(B.areaDir(root, AREA, project), 'next')
-  return { bind: path.join(base, 'exec-bind'), bySession: path.join(base, 'exec-by-session'), lock: path.join(base, 'autopilot.lock'), receipts: path.join(base, 'receipts') }
+  return { bind: path.join(base, 'exec-bind'), bySession: path.join(base, 'exec-by-session'), lock: path.join(base, 'autopilot.lock'), chainLock: path.join(base, 'autopilot-chain.lock'), cancel: path.join(base, 'autopilot.cancel'), chains: path.join(base, 'chains'), receipts: path.join(base, 'receipts') }
 }
 const evidencePaths = (root, project, linkId) => {
   const rp = N.receiptPaths(root, project, linkId)
@@ -135,19 +135,33 @@ function acquireLock(file) {
 function releaseLock(file, me) { const cur = readJson(file); if (cur && cur.pid === me.pid && cur.start === me.start) try { fs.unlinkSync(file) } catch (e) {} }
 
 // ---- 실제 기동 + 시작 근거 ----
-// 근거로 인정하는 것: 스트림의 system/init 이벤트 — session_id 가 바인딩된 실행 세션 ID 와 같고, cwd 실경로가 허용 저장소이며, 도구 수가 카탈로그와 같을 때.
-// init 전에 다른 session_id 를 가진 이벤트가 오면 가짜·다른 세션으로 보고 중단한다. 원문(프롬프트·응답)은 저장하지 않는다.
+// init(system/init) 은 "바인딩"에만 쓴다: session_id == 바인딩 실행 세션, cwd 실경로 == 허용 저장소, 도구 수 == 카탈로그. init 만으로는 착수가 아니다.
+// 착수(started) = 같은 세션의 첫 실제 모델 출력(assistant 텍스트)이 이 작업 ID 를 담거나 검증된 ACK 와 정확히 같을 때. 그 전에 끝나면 미착수:
+//   init 없음(start-missing) / init 뒤 출력 없이 결과·종료(start-no-output) / 다른 작업 ID·다른 ACK(start-output-mismatch) / init 전 출력(start-output-before-init)
+//   / 텍스트 없는 출력만 계속되다 시간 초과(start-timeout). init 전에 다른 session_id 이벤트가 오면 가짜로 본다. 원문은 저장하지 않고 이벤트 종류만 추적한다.
+const textOf = (m) => (m && Array.isArray(m.content) ? m.content.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('') : '')
+function judgeOutput(text, taskId, ack) {
+  const t = text.trim(); if (!t) return null // 텍스트 없음 = 아직 판단 불가
+  if (t === ack) return 'ack-exact'
+  const acks = t.match(/MAIA-ACK\s+\S+/g) || []
+  if (acks.some((x) => x.replace(/\s+/, ' ') !== ack)) return 'mismatch'
+  const esc = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp('(^|[^A-Za-z0-9._-])' + esc + '($|[^A-Za-z0-9._-])').test(t) ? 'task-id' : 'mismatch'
+}
 function launch(o) {
   return new Promise((resolve) => {
-    const out = { init: null, result: null, fail: null, foreign: 0 }
+    const out = { init: null, output: null, result: null, fail: null, foreign: 0, trace: [] }
+    const t0 = Date.now()
     let child
     try { child = spawn(o.claudeBin, o.argv, { cwd: o.repo, stdio: ['pipe', 'pipe', 'ignore'], env: o.env }) } catch (e) { out.fail = 'spawn-error'; return resolve(out) }
     let buf = ''; let done = false
     const finish = (fail) => { if (fail && !out.fail) out.fail = fail; if (!done) { done = true; clearTimeout(t1); clearTimeout(t2); try { child.kill('SIGTERM') } catch (e) {} setTimeout(() => { try { child.kill('SIGKILL') } catch (e) {} }, 2000).unref() } }
-    const t1 = setTimeout(() => { if (!out.init) finish('start-timeout') }, o.startTimeoutMs)
+    const t1 = setTimeout(() => { if (!out.output) finish('start-timeout') }, o.startTimeoutMs)
     const t2 = setTimeout(() => finish('run-timeout'), o.runTimeoutMs)
+    if (o.cancelSignal) o.cancelSignal.onCancel = () => finish(out.output ? 'cancelled-after-start' : 'cancelled-before-start')
     const onEvent = (j) => {
       if (!j || typeof j !== 'object') return
+      if (out.trace.length < 60) out.trace.push({ t: String(j.type || '').slice(0, 24), s: String(j.subtype || '').slice(0, 24), own: j.session_id == null ? null : j.session_id === o.sessionId, ms: Date.now() - t0 })
       if (!out.init && j.session_id != null && j.session_id !== o.sessionId) return finish('start-session-mismatch')
       if (j.type === 'system' && j.subtype === 'init' && !out.init) {
         if (j.session_id !== o.sessionId) return finish('start-session-mismatch')
@@ -155,18 +169,27 @@ function launch(o) {
         if (!Array.isArray(j.tools) || j.tools.length !== o.toolsCount) return finish('start-tools-mismatch')
         out.init = { session_id: j.session_id, model: String(j.model || '').slice(0, 64), claude_code_version: String(j.claude_code_version || '').slice(0, 32),
           permission_mode: String(j.permissionMode || '').slice(0, 32), tools_count: j.tools.length, init_uuid: /^[0-9a-f-]{36}$/.test(j.uuid || '') ? j.uuid : null, observed_at: B.utcNow() }
-        try { o.onStart(out.init) } catch (e) { return finish('start-record-error') }
-        return
+        return // 바인딩만. 착수 기록 없음
       }
       if (out.init && j.session_id != null && j.session_id !== o.sessionId) { out.foreign++; return }
-      if (j.type === 'result' && out.init) {
+      if (j.type === 'assistant' && !out.output) {
+        if (!out.init) return finish('start-output-before-init')
+        const kind = judgeOutput(textOf(j.message), o.taskId, o.ack)
+        if (kind === null) return // 텍스트 없는 출력(생각·도구 등): 아직 착수로 세지 않는다
+        if (kind === 'mismatch') return finish('start-output-mismatch')
+        out.output = { kind, observed_at: B.utcNow(), message_uuid: /^[0-9a-f-]{36}$/.test(j.uuid || '') ? j.uuid : null }
+        try { o.onStart(out.init, out.output) } catch (e) { return finish('start-record-error') }
+        return
+      }
+      if (j.type === 'result') {
+        if (!out.output) return finish(out.init ? 'start-no-output' : 'start-missing')
         out.result = { subtype: String(j.subtype || ''), is_error: j.is_error === true, num_turns: Number.isInteger(j.num_turns) ? j.num_turns : null, ack_ok: j.result === o.ack, session_ok: j.session_id === o.sessionId }
         // 결과 뒤에는 죽이지 않고 스스로 끝나기를 기다린다(트랜스크립트 마무리 기록 보존). 실행 상한(t2)은 그대로 유효.
       }
     }
     child.stdout.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line.trim()) { let j; try { j = JSON.parse(line) } catch (e) { continue } if (!done) onEvent(j) } } })
     child.on('error', () => finish('spawn-error'))
-    child.on('close', (code) => { if (!done) finish(out.result ? null : out.init ? 'exited-without-result' : 'start-missing'); out.exit_code = code; resolve(out) })
+    child.on('close', (code) => { if (!done) finish(out.result ? null : out.output ? 'exited-without-result' : out.init ? 'start-no-output' : 'start-missing'); out.exit_code = code; if (o.cancelSignal) o.cancelSignal.onCancel = null; resolve(out) })
     try { child.stdin.end(o.prompt) } catch (e) {}
   })
 }
@@ -181,8 +204,10 @@ async function execute(o, linkId, bindRec, nowFn) {
   if (fs.existsSync(path.join(o.execTranscriptsDir || transcriptsDirFor(bindRec.repo), bindRec.exec_session_id + '.jsonl'))) return { status: 'held', reason: 'exec-session-exists', link_id: linkId } // 기존 세션 재사용 금지
   if (!o.claudeBin) return { status: 'held', reason: 'claude-cli-not-found', link_id: linkId }
   // 단계 슬롯: 이 작업의 완료를 게시할 자리(엄격: 실행 세션·HEAD·저장소). 기동 전에 무장해 창 안에 게시가 끝나게 한다.
+  // 시계가 뒤로 움직여도(WSL 시간 동기화 등) arm ≤ 완료 이벤트 ≤ 게시 순서가 깨지지 않게 단조 시각을 쓴다(stale-event 오거부 방지).
+  const armMs = nowFn()
   if (bindRec.step_slot_id) {
-    const a = S.armSlot(bindRec.slot_root, bindRec.step_slot_id, { project: o.project, taskId: bindRec.task_id, approvalRef: bindRec.approval_ref, windowSec: STEP_WINDOW_SEC, armedAtMs: nowFn(), sessionId: bindRec.exec_session_id, commit: bindRec.commit, repo: bindRec.repo })
+    const a = S.armSlot(bindRec.slot_root, bindRec.step_slot_id, { project: o.project, taskId: bindRec.task_id, approvalRef: bindRec.approval_ref, windowSec: STEP_WINDOW_SEC, armedAtMs: armMs, sessionId: bindRec.exec_session_id, commit: bindRec.commit, repo: bindRec.repo })
     if (a.status !== 'armed') return { status: 'held', reason: 'step-slot-' + a.status, link_id: linkId }
   }
   // 보내기 "직전" 발송 기록(독점). 이미 있으면 = 재발송 금지.
@@ -194,34 +219,35 @@ async function execute(o, linkId, bindRec, nowFn) {
   const startRef = 'run-' + hex16('start', linkId, bindRec.exec_session_id)
   let started = null
   const lr = await launch({ claudeBin: o.claudeBin, argv: claudeArgv(spec, bindRec.exec_session_id), repo: bindRec.repo, env: o.env || process.env, sessionId: bindRec.exec_session_id,
-    prompt: fill(spec.template, bindRec.task_id), ack: fill(spec.ack, bindRec.task_id), toolsCount: spec.tools === '' ? 0 : spec.tools.split(',').length,
+    prompt: fill(spec.template, bindRec.task_id), ack: fill(spec.ack, bindRec.task_id), toolsCount: spec.tools === '' ? 0 : spec.tools.split(',').length, taskId: bindRec.task_id, cancelSignal: o.cancelSignal,
     startTimeoutMs: o.startTimeoutMs || START_TIMEOUT_MS, runTimeoutMs: o.runTimeoutMs || RUN_TIMEOUT_MS,
-    onStart: (init) => {
+    onStart: (init, output) => {
       const ev = { schema: B.SCHEMA + '.exec-start', link_id: linkId, project: o.project, task_id: bindRec.task_id, exec_session_id: init.session_id, spec_sha: bindRec.spec_sha, commit: bindRec.commit, host: bindRec.host,
-        model: init.model, claude_code_version: init.claude_code_version, permission_mode: init.permission_mode, tools_count: init.tools_count, init_uuid: init.init_uuid, observed_at: init.observed_at, source: 'claude-cli-stream-json-init' }
+        model: init.model, claude_code_version: init.claude_code_version, permission_mode: init.permission_mode, tools_count: init.tools_count, init_uuid: init.init_uuid, init_observed_at: init.observed_at,
+        output_kind: output.kind, output_uuid: output.message_uuid, observed_at: output.observed_at, source: 'claude-cli-stream-json-first-output' }
       if (!B.writeExclusive(ep.evidence, ev)) throw new Error('evidence-exists')
       const cs = N.confirmStart({ root: o.root, project: o.project, linkId, startedTaskId: bindRec.task_id, startRef, nowMs: nowFn() })
       if (cs.status !== 'start-confirmed') throw new Error('confirm-' + cs.status)
       started = ev
     } })
   if (!started) {
-    B.writeExclusive(ep.failed, { link_id: linkId, task_id: bindRec.task_id, reason: lr.fail || 'start-unconfirmed', at: B.utcNow(nowFn()) })
+    B.writeExclusive(ep.failed, { link_id: linkId, task_id: bindRec.task_id, reason: lr.fail || 'start-unconfirmed', init_seen: !!lr.init, trace: lr.trace, at: B.utcNow(nowFn()) })
     return { status: 'start-failed', reason: lr.fail || 'start-unconfirmed', link_id: linkId, recovery: 'do-not-resend: 발송 기록 있음·착수 미확인 — 사람이 확인' }
   }
   const head1 = headOf(bindRec.repo); const tree1 = treeOf(bindRec.repo)
   const unchanged = head1 === bindRec.commit && tree1 === tree0
-  const res = { link_id: linkId, task_id: bindRec.task_id, exec_session_id: bindRec.exec_session_id, fail: lr.fail, result: lr.result, foreign_events: lr.foreign, repo_unchanged: unchanged, at: B.utcNow(nowFn()) }
+  const res = { link_id: linkId, task_id: bindRec.task_id, exec_session_id: bindRec.exec_session_id, fail: lr.fail, result: lr.result, foreign_events: lr.foreign, repo_unchanged: unchanged, trace: lr.trace, at: B.utcNow(nowFn()) }
   B.writeExclusive(ep.result, res)
   const ok = !lr.fail && lr.result && lr.result.subtype === 'success' && !lr.result.is_error && lr.result.ack_ok && lr.result.session_ok && lr.foreign === 0
   let completion = null
   if (spec.noop && ok && unchanged && bindRec.step_slot_id) {
     const pr = B.promoteCompletion({ project: o.project, session_id: bindRec.exec_session_id, task_id: bindRec.task_id, synthetic: false, commit: bindRec.commit,
-      evidence: ['claude result success', 'ack line matched', 'head unchanged', 'worktree unchanged'], at: B.utcNow(nowFn()) }, bindRec.repo)
-    completion = pr.ok ? S.publishToSlot(bindRec.slot_root, bindRec.step_slot_id, pr.event, nowFn()) : { status: 'rejected', reason: pr.reason }
+      evidence: ['claude result success', 'ack line matched', 'head unchanged', 'worktree unchanged'], at: B.utcNow(Math.max(nowFn(), armMs)) }, bindRec.repo)
+    completion = pr.ok ? S.publishToSlot(bindRec.slot_root, bindRec.step_slot_id, pr.event, Math.max(nowFn(), Date.parse(pr.event.at), armMs)) : { status: 'rejected', reason: pr.reason }
     if (completion.status === 'published') completion.event_id = pr.event.event_id
   }
   return { status: 'started', link_id: linkId, task_id: bindRec.task_id, exec_session_id: bindRec.exec_session_id, start_evidence: started,
-    outcome: ok ? (unchanged ? 'ack-ok' : 'repo-changed') : (lr.fail || 'result-not-ok'), completion: completion ? { status: completion.status, reason: completion.reason || null, event_id: completion.event_id || null, slot_id: bindRec.step_slot_id } : null }
+    outcome: ok ? (head1 == null || tree1 == null ? 'repo-unreadable-after' : unchanged ? 'ack-ok' : 'repo-changed') : (lr.fail || 'result-not-ok'), completion: completion ? { status: completion.status, reason: completion.reason || null, event_id: completion.event_id || null, slot_id: bindRec.step_slot_id } : null }
 }
 
 // ---- 2) 제한된 1회 실행 ----
@@ -240,6 +266,7 @@ async function run(o) {
     if (cand.err === 'vetoed') return { status: 'stopped', reason: 'vetoed' }
     if (cand.err) return { status: 'held', reason: cand.err }
     const taskId = cand.next_task_id
+    if (o.expectTask && taskId !== o.expectTask) return { status: 'held', reason: 'chain-changed', task_id: taskId } // 시작 때 스냅숏과 다르면 따르지 않는다
     const bb = readBind(o.root, o.project, taskId); if (bb.err) return { status: 'held', reason: bb.err, task_id: taskId }
     const b = bb.bind
     const bad = envCheck({ ...o, repo: b.repo }); if (bad) return { status: 'rejected', reason: bad, task_id: taskId }
@@ -275,6 +302,77 @@ async function seed(o) {
   } finally { releaseLock(d.lock, lk.me) }
 }
 
+// ---- 3) 한 명령 안의 제한된 자동 반복(chain) ----
+// 시작 때 등록·승인·바인딩되어 있던 사슬만 스냅숏으로 잡고, 그 순서대로 run 을 반복한다(새로 등록된 작업은 따르지 않음).
+// 끝나는 이유(명확히 하나): queue-empty / snapshot-end(시작 뒤 등록된 작업은 실행 안 함) / max-steps / chain-timeout / cancelled
+//   / held:<이유>(직접 지시·60%·불명·재발송 금지 등) / stopped:vetoed / start-failed:<이유> / completion-not-published.
+// 방어: 사슬 잠금 1개 + 단계 잠금 + 발송 기록(재발송 0) + 단계 상한(CHAIN_MAX_STEPS) + 전체 시간 상한(CHAIN_MAX_SEC) + 순환 차단.
+const CHAIN_MAX_STEPS = 5
+const CHAIN_MAX_SEC = 1200
+const MIN_STEP_BUDGET_MS = 30 * 1000
+function chainPlan(root, project, afterSlotId, maxSteps) {
+  const plan = []; const seen = new Set([afterSlotId]); let slot = afterSlotId; let end = 'queue-empty'
+  for (;;) {
+    const cand = N.registeredNextFor(root, project, slot)
+    if (cand.err) { end = cand.err === 'not-registered' ? 'queue-empty' : cand.err === 'vetoed' ? 'stopped:vetoed' : 'held:' + cand.err; break }
+    if (plan.length >= maxSteps) { end = 'max-steps'; break }
+    const bb = readBind(root, project, cand.next_task_id)
+    if (bb.err) { plan.push({ task: cand.next_task_id, after: slot, step_slot: null }); end = 'held:' + bb.err; break }
+    const next = bb.bind.step_slot_id
+    plan.push({ task: cand.next_task_id, after: slot, step_slot: next })
+    if (!next) { end = 'no-step-slot'; break }
+    if (seen.has(next)) { end = 'held:cycle'; break }
+    seen.add(next); slot = next
+  }
+  return { plan, end }
+}
+async function chain(o) {
+  const nowFn = o.now || Date.now; const t0 = nowFn()
+  if (!PROJECTS.includes(o.project)) return { status: 'rejected', reason: 'project-not-allowed' }
+  if (!S.SLOT_RE.test(o.afterSlotId || '') || S.slotProject(o.afterSlotId) !== o.project) return { status: 'rejected', reason: 'after-slot' }
+  const maxSteps = Math.min(Number.isInteger(o.maxSteps) && o.maxSteps > 0 ? o.maxSteps : CHAIN_MAX_STEPS, CHAIN_MAX_STEPS)
+  const deadline = t0 + Math.min(Number(o.maxSec) > 0 ? Number(o.maxSec) : CHAIN_MAX_SEC, CHAIN_MAX_SEC) * 1000
+  const d = dirs(o.root, o.project)
+  fs.mkdirSync(path.dirname(d.chainLock), { recursive: true })
+  const lk = acquireLock(d.chainLock); if (!lk.ok) return { status: 'held', reason: 'concurrent-chain' }
+  const chainId = 'CHAIN-' + hex16(o.afterSlotId, t0, process.pid)
+  const steps = []; let reason = null
+  const cancelled = () => (o.cancelSignal && o.cancelSignal.cancelled) || (() => { const c = readJson(d.cancel); return !!(c && Date.parse(c.at) >= Math.floor(t0 / 1000) * 1000) })()
+  try {
+    const { plan, end } = chainPlan(o.root, o.project, o.afterSlotId, maxSteps)
+    if (!plan.length) reason = end
+    for (let i = 0; i < plan.length && !reason; i++) {
+      if (cancelled()) { reason = 'cancelled'; break }
+      const remaining = deadline - nowFn()
+      if (remaining < MIN_STEP_BUDGET_MS) { reason = 'chain-timeout'; break }
+      const r = await run({ ...o, afterSlotId: plan[i].after, expectTask: plan[i].task, startTimeoutMs: Math.min(o.startTimeoutMs || START_TIMEOUT_MS, remaining), runTimeoutMs: Math.min(o.runTimeoutMs || RUN_TIMEOUT_MS, remaining) })
+      steps.push({ i, completion_reason: r.completion ? r.completion.reason : null, after_slot_id: plan[i].after, task_id: r.task_id || plan[i].task, status: r.status, reason: r.reason || null, outcome: r.outcome || null, exec_session_id: r.exec_session_id || null,
+        link_id: r.link_id || null, started_kind: r.start_evidence ? r.start_evidence.output_kind : null, completion: r.completion ? r.completion.status : null })
+      if (r.status === 'idle') { reason = 'queue-empty'; break }
+      if (r.status === 'done') { reason = 'already-started'; break }
+      if (r.status === 'stopped') { reason = 'stopped:' + r.reason; break }
+      if (r.status !== 'started') { reason = (r.status === 'held' ? 'held:' : r.status + ':') + (r.reason || '?'); break }
+      if ((o.cancelSignal && o.cancelSignal.cancelled)) { reason = 'cancelled'; break }
+      if (r.outcome !== 'ack-ok' || !r.completion || r.completion.status !== 'published') { reason = 'completion-not-published'; break }
+      if (i === plan.length - 1) {
+        if (end !== 'queue-empty') reason = end
+        else { const more = N.registeredNextFor(o.root, o.project, plan[i].step_slot); reason = more.err === 'not-registered' ? 'queue-empty' : 'snapshot-end' }
+      }
+    }
+    const rec = { schema: B.SCHEMA + '.chain', chain_id: chainId, project: o.project, after_slot_id: o.afterSlotId, planned: plan.map((x) => x.task), steps, reason, max_steps: maxSteps,
+      started_at: B.utcNow(t0), ended_at: B.utcNow(nowFn()) }
+    B.writeExclusive(path.join(d.chains, chainId + '.json'), rec)
+    return { status: 'chain-ended', ...rec }
+  } finally { releaseLock(d.chainLock, lk.me) }
+}
+// 취소: 다음 단계 전에 멈춘다(진행 중 단계는 CLI 신호로 끝낸다). 파일 하나만 쓴다 — 시작 시각 이후 취소만 유효.
+function cancel(root, project) {
+  if (!PROJECTS.includes(project)) return { status: 'rejected', reason: 'project-not-allowed' }
+  const d = dirs(root, project); fs.mkdirSync(path.dirname(d.cancel), { recursive: true })
+  fs.writeFileSync(d.cancel, JSON.stringify({ at: B.utcNow() }), { mode: 0o600 })
+  return { status: 'cancel-requested' }
+}
+
 // 읽기 전용 상태
 function status(root, project, taskId) {
   if (!PROJECTS.includes(project)) return { status: 'rejected', reason: 'project-not-allowed' }
@@ -282,12 +380,14 @@ function status(root, project, taskId) {
   return { status: 'ok', task_id: taskId, exec_session_id: bb.bind.exec_session_id, spec_id: bb.bind.spec_id, step_slot_id: bb.bind.step_slot_id }
 }
 
-module.exports = { ENABLE_ENV, PROJECTS, ALLOWED_HOSTS, ALLOWED_REPOS, CATALOG, specSha, claudeArgv, bind, readBind, run, seed, status, launch, acquireLock, releaseLock, evidencePaths, resolveClaude, transcriptsDirFor }
+module.exports = { chain, chainPlan, cancel, CHAIN_MAX_STEPS, CHAIN_MAX_SEC, judgeOutput, ENABLE_ENV, PROJECTS, ALLOWED_HOSTS, ALLOWED_REPOS, CATALOG, specSha, claudeArgv, bind, readBind, run, seed, status, launch, acquireLock, releaseLock, evidencePaths, resolveClaude, transcriptsDirFor }
 
 // ---- CLI (기본 꺼짐: 쓰기·실행은 MAIA_AUTOPILOT_ENABLE=1, status 는 읽기 전용) ----
 // bind   --root <abs> --project MC --task <id> --spec mc-noop-ack-v1 --repo <허용 저장소> --approval-ref mock-.. [--step-slot MC-SLOT-.. --slot-root <abs maia-mc-*>] [--seed yes]
 // seed   --root <abs> --project MC --task <id>
 // run    --root <abs> --project MC --after-slot <MC-SLOT-..> --slot-root <abs> --transcripts-dir <abs> --window-tokens <n>
+// chain  --root <abs> --project MC --after-slot <MC-SLOT-..> --slot-root <abs> --transcripts-dir <abs> --window-tokens <n> [--max-steps ≤5] [--max-sec ≤1200]
+// cancel --root <abs> --project MC   (다음 단계 전에 멈춤)
 // status --root <abs> --project MC --task <id>
 // 종료 코드: 0 started·bound·idle·done·status / 2 꺼짐·사용법 / 3 보류·중단 / 4 거부·오류·시작 실패
 if (require.main === module) {
@@ -296,20 +396,30 @@ if (require.main === module) {
     let res
     try {
       const a = C.parseArgs(process.argv.slice(2)); const cmd = a._[0]
-      if (!['bind', 'seed', 'run', 'status'].includes(cmd)) res = { status: 'usage', reason: 'command' }
+      if (!['bind', 'seed', 'run', 'chain', 'cancel', 'status'].includes(cmd)) res = { status: 'usage', reason: 'command' }
       else if (cmd !== 'status' && process.env[ENABLE_ENV] !== '1') res = { status: 'disabled', reason: ENABLE_ENV + '!=1' }
       else if (typeof a.root !== 'string' || !path.isAbsolute(a.root)) res = { status: 'rejected', reason: 'root-not-absolute' }
       else if (cmd === 'status') res = status(a.root, a.project, a.task)
+      else if (cmd === 'cancel') res = cancel(a.root, a.project)
       else if (cmd === 'bind') res = bind({ root: a.root, project: a.project, taskId: a.task, specId: a.spec, repo: a.repo, approvalRef: a['approval-ref'], stepSlotId: a['step-slot'], slotRoot: a['slot-root'], seed: a.seed === 'yes', nowMs: Date.now() })
       else {
         const claudeBin = resolveClaude(process.env)
         if (cmd === 'seed') res = await seed({ root: a.root, project: a.project, taskId: a.task, claudeBin })
         else if (typeof a['slot-root'] !== 'string' || !path.isAbsolute(a['slot-root']) || !path.basename(a['slot-root']).startsWith('maia-mc-')) res = { status: 'rejected', reason: 'slot-root' }
         else if (typeof a['transcripts-dir'] !== 'string' || !path.isAbsolute(a['transcripts-dir'])) res = { status: 'rejected', reason: 'transcripts-dir' }
-        else res = await run({ root: a.root, project: a.project, afterSlotId: a['after-slot'], slotRoot: a['slot-root'], transcriptsDir: a['transcripts-dir'], windowTokens: Number(a['window-tokens']) || null, claudeBin })
+        else {
+          const base = { root: a.root, project: a.project, afterSlotId: a['after-slot'], slotRoot: a['slot-root'], transcriptsDir: a['transcripts-dir'], windowTokens: Number(a['window-tokens']) || null, claudeBin }
+          if (cmd === 'run') res = await run(base)
+          else {
+            const sig = { cancelled: false, onCancel: null }
+            const stop = () => { sig.cancelled = true; if (sig.onCancel) sig.onCancel() } // 진행 중 단계: 착수 전이면 미착수로 끝냄(재발송 0)
+            process.on('SIGINT', stop); process.on('SIGTERM', stop)
+            res = await chain({ ...base, maxSteps: Number(a['max-steps']) || undefined, maxSec: Number(a['max-sec']) || undefined, cancelSignal: sig })
+          }
+        }
       }
     } catch (e) { res = { status: 'rejected', reason: 'error-' + String(e.message).slice(0, 40) } }
     console.log(JSON.stringify(res))
-    process.exitCode = ['started', 'bound', 'idle', 'done', 'ok'].includes(res.status) ? 0 : ['disabled', 'usage'].includes(res.status) ? 2 : ['held', 'stopped'].includes(res.status) ? 3 : 4
+    process.exitCode = ['started', 'bound', 'idle', 'done', 'ok', 'cancel-requested'].includes(res.status) || (res.status === 'chain-ended' && res.reason === 'queue-empty') ? 0 : res.status === 'chain-ended' ? 3 : ['disabled', 'usage'].includes(res.status) ? 2 : ['held', 'stopped'].includes(res.status) ? 3 : 4
   })()
 }

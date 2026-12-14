@@ -385,3 +385,34 @@ MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs run --root $R --
 - 즉시 정지: 스위치를 붙이지 않으면 아무것도 하지 않는다. 기록 파일은 지우지 않고 보존.
 - 코드: 이 커밋을 `git revert`. 훅·스케줄러·설정 변경 없음.
 - 한계: test 영역(mock 승인)만, 실행 카탈로그는 무변경 시험 작업 하나뿐이다. 실제 업무 작업을 카탈로그에 넣는 것, 상시 활성화, AIV(Windows) 확대는 워렌 독립 검증 뒤 별도 승인 대상이다.
+
+
+## 14. 착수 판정 강화 + 한 명령 안의 자동 반복 (MC-AUTO-CHAIN-1236, §13 후속)
+
+L2 지적 두 가지를 고쳤다. ① §13 은 `system/init` 만으로 started 를 기록했다(프로세스 기동 ≠ 실제 작업). ② run 한 번에 한 단계라, 같은 운영 명령으로는 다음 단계를 다시 무장할 수 없었다. 2d78e46·f17a25b 는 그대로 두고 그 위에 커밋했다.
+
+### 14.1 착수(started) 기준
+- init 은 **바인딩에만** 쓴다: session_id = 바인딩 실행 세션, cwd 실경로 = 허용 저장소, 도구 수 = 카탈로그. init 만으로는 착수 기록·confirm-start 를 하지 않는다.
+- 착수 = 같은 세션의 **첫 실제 모델 출력**(assistant 텍스트)이 ACK 와 정확히 같거나(`ack-exact`) 이 작업 ID 를 경계 있게 담을 때(`task-id`). 이때만 `start-evidence`(source `claude-cli-stream-json-first-output`, init·출력 관측 시각, 출력 uuid) 저장 + confirm-start.
+- 미착수(발송 기록은 남고 재발송 0, `exec-failed` 에 이벤트 종류만 담은 추적 저장): `start-missing`(init 없음) · `start-no-output`(init 뒤 출력 없이 결과·종료) · `start-output-mismatch`(다른 ACK·다른 작업 ID, 예: `MC-A-10` 은 `MC-A-1` 이 아님) · `start-output-before-init` · `start-timeout`(텍스트 없는 출력만 계속 = 상태 불명) · `cancelled-before-start`.
+
+### 14.2 chain — 시작 때 등록된 승인 사슬만 한 명령에서 반복
+```
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs chain --root $R --project MC --after-slot MC-SLOT-…-s0 --slot-root $SR \
+  --transcripts-dir ~/.claude/projects/-home-bestconsulting-mc-maia-autopilot --window-tokens 200000 [--max-steps ≤5] [--max-sec ≤1200]
+MAIA_AUTOPILOT_ENABLE=1 node scripts/maia-handoff/autopilot.cjs cancel --root $R --project MC   # 다음 단계 전에 멈춤
+```
+- 시작할 때 `after-slot` 부터 등록·승인·바인딩된 사슬을 스냅숏으로 잡는다. 각 단계는 §13 run 과 같다(완료 검증·세션 게이트·발송 1회·착수 근거·무변경 완료 게시). 단계가 스냅숏과 다른 작업을 고르면 `held:chain-changed`.
+- 끝나는 이유는 하나로 기록(`next/chains/CHAIN-….json`): `queue-empty`(정상 끝) · `snapshot-end`(시작 뒤 등록된 작업은 실행 안 함) · `max-steps`(상한 5) · `chain-timeout`(전체 상한 1200초, 남은 시간 30초 미만이면 새 단계 안 염) · `cancelled`(취소 파일 또는 SIGINT/SIGTERM — 진행 중 단계는 출력 전이면 미착수로 끝냄) · `held:<이유>`(대표님 직접 지시·60%·불명·`do-not-resend` 등) · `stopped:vetoed` · `start-failed:<이유>` · `completion-not-published` · `already-started`.
+- 중복 방어: 사슬 잠금 1개(`autopilot-chain.lock`) + 단계 잠금 + 발송 기록 + 순환 차단. 같은 명령을 다시 실행해도 이미 보낸 단계는 다시 보내지 않는다.
+- 종료 코드: `queue-empty` 0 / 그 밖의 끝 3 / 거부 4.
+
+### 14.3 시험
+`autopilot.test.cjs` — 착수 판정(init 만·출력 없음·다른 ID·init 전 출력·텍스트 없는 출력 타임아웃·판정 함수 경계) + chain(2단계 무개입 → `queue-empty`·재실행 재발송 0, `snapshot-end`, `max-steps`·상한 고정, 중간 미착수 → 끝·재발송 0, 직접 지시 보류, 취소 파일·신호, 시간 상한, 큐 빔, 동시 chain). + 스냅숏 뒤 등록 변조 → `held:chain-changed`, 저장소 변경 → `completion-not-published`, 뒤로 가는 시계 → 게시 정상. 결과·변이·실제 실행 로그는 결과 보고(MC-AUTO-CHAIN-1236)와 `docs/multiagent/runbooks/evidence/` 에 남긴다.
+
+### 14.4 상시 구동 검토 메모 (운영 검토용 — 이번에 설치·가동하지 않음)
+- **구동 단위**: 지금은 사람이 부르는 1회 명령(chain)이다. 상시 구동은 "정해진 간격으로 chain 1회"를 부르는 외부 스케줄러(예: hermes cron, systemd user timer)가 필요하다. 그 등록은 설정 변경이라 별도 승인.
+- **재시작 경계**: 상태는 모두 파일(발송·착수·실패·완료·사슬 기록)이다. 프로세스·WSL 이 어느 시점에 죽어도 재시작 뒤 발송 기록이 있는 단계는 `do-not-resend`, 착수 기록이 있으면 `already-started`. 죽은 프로세스의 잠금만 넘겨받는다(pid + 부팅 ID + 시작 시각). 발송 기록 직후·출력 전 사망 = `sent-unconfirmed` 로 남아 사람 확인 전까지 그 사슬은 멈춘다.
+- **중지**: 스위치(`MAIA_AUTOPILOT_ENABLE`) 미설정 = 아무것도 안 함. 진행 중이면 `cancel` 또는 SIGTERM. 기록은 지우지 않는다.
+- **장애 경계**: 단계 상한 150초·전체 1200초·단계 5개. Claude CLI 실패·인증 만료·요금 한도는 `start-*`/`result-not-ok` 로 그 단계에서 멈추고 재시도하지 않는다. WSL 온디맨드라 꺼져 있으면 아무것도 돌지 않는다(정상).
+- **미해결**: ① 운영(live) 승인 채널 미정 — 지금은 test 영역·mock 승인뿐 ② 실행 카탈로그가 무변경 시험 하나뿐 — 실제 업무 작업의 완료 판정(무엇을 증거로 완료라 할지)이 정해지지 않음 ③ `sent-unconfirmed` 복구는 사람 몫(자동 대조 없음) ④ 단계 슬롯 창 180초 안에 끝나는 작업만 연쇄 가능 — 긴 작업은 §12 연결안이 필요 ⑤ AIV(Windows)·다른 프로젝트 미적용 ⑥ (해결) 시험 전체 실행에서 드물게 한 건이 흔들렸다. 반복 실행으로 재현해 보니 단계 완료가 `stale-event` 로 거부된 것이었다: 완료 이벤트 시각이 무장 시각보다 이르거나 게시 시각보다 늦게 찍혔다. 같은 시계로 차례대로 잰 값이라 WSL 시계가 뒤로 움직인 것으로 추정한다(직접 관측은 못 함). 무장 ≤ 이벤트 ≤ 게시를 단조 시각으로 고정하고, 뒤로 가는 시계로 시험을 추가했다. 상시 구동 시에도 같은 위험이 있으므로 사슬 기록의 `completion_reason` 을 본다.

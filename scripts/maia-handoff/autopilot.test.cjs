@@ -57,7 +57,7 @@ test('2단계 연속: seed → 자동 선택·기동 T1 → 자동 선택·기�
     assert.equal(r.selected.next_task_id, t[i].task)
     assert.equal(r.task_id, t[i].task); assert.equal(r.exec_session_id, t[i].sid)
     const ev = readJ(ep(c, r.link_id).evidence)
-    assert.equal(ev.task_id, t[i].task); assert.equal(ev.exec_session_id, t[i].sid); assert.equal(ev.source, 'claude-cli-stream-json-init')
+    assert.equal(ev.task_id, t[i].task); assert.equal(ev.exec_session_id, t[i].sid); assert.equal(ev.source, 'claude-cli-stream-json-first-output'); assert.equal(ev.output_kind, 'ack-exact'); assert.ok(ev.init_observed_at)
     assert.ok(!JSON.stringify(ev).includes('MAIA 무변경') && !JSON.stringify(ev).includes(c.R.dir), '원문·경로 미저장')
     assert.equal(N.linkState(c.root, 'MC', r.link_id).state, 'started')
     assert.equal(readJ(N.receiptPaths(c.root, 'MC', r.link_id).started).task_id, t[i].task)
@@ -72,7 +72,7 @@ test('2단계 연속: seed → 자동 선택·기동 T1 → 자동 선택·기�
   assert.equal(c.launches(), 3)
 })
 
-for (const [mode, reason] of [['missing-init', 'start-missing'], ['fake-session', 'start-session-mismatch'], ['foreign-first', 'start-session-mismatch'], ['init-no-session', 'start-session-mismatch'], ['wrong-cwd', 'start-cwd-mismatch'], ['tools', 'start-tools-mismatch']]) {
+for (const [mode, reason] of [['missing-init', 'start-output-before-init'], ['output-before-init', 'start-output-before-init'], ['init-only', 'start-no-output'], ['no-output', 'start-no-output'], ['other-id', 'start-output-mismatch'], ['fake-session', 'start-session-mismatch'], ['foreign-first', 'start-session-mismatch'], ['init-no-session', 'start-session-mismatch'], ['wrong-cwd', 'start-cwd-mismatch'], ['tools', 'start-tools-mismatch']]) {
   test(`시작 근거 ${mode} → ${reason}, 착수 확인 없음, 재실행해도 재발송 없음`, async () => {
     const c = ctx(); const t = chain(c, 1)
     assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
@@ -85,6 +85,27 @@ for (const [mode, reason] of [['missing-init', 'start-missing'], ['fake-session'
     assert.equal(c.launches(), 2) // seed 1 + 실패 1, 재발송 0
   })
 }
+
+test('init 뒤 텍스트 없는 출력만(상태 불명) → 착수 아님, start-timeout, 재발송 없음', async () => {
+  const c = ctx(); const t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const r = await A.run({ ...c.opt('empty-output', { startTimeoutMs: 600 }), afterSlotId: t[0].slot })
+  assert.deepEqual([r.status, r.reason], ['start-failed', 'start-timeout'])
+  const f = readJ(ep(c, r.link_id).failed); assert.equal(f.init_seen, true); assert.ok(f.trace.some((x) => x.t === 'assistant'))
+  assert.ok(!fs.existsSync(ep(c, r.link_id).started))
+  assert.equal((await A.run({ ...c.opt(), afterSlotId: t[0].slot })).reason, 'do-not-resend')
+  assert.equal(c.launches(), 2)
+})
+
+test('출력 판정: ACK 정확 일치·작업 ID 포함만 착수, 다른 ACK·다른 ID·빈 텍스트는 아님', () => {
+  const ack = 'MAIA-ACK MC-A-1'
+  assert.equal(A.judgeOutput(ack, 'MC-A-1', ack), 'ack-exact')
+  assert.equal(A.judgeOutput('작업 MC-A-1 시작', 'MC-A-1', ack), 'task-id')
+  assert.equal(A.judgeOutput('MAIA-ACK MC-A-2', 'MC-A-1', ack), 'mismatch')
+  assert.equal(A.judgeOutput('MC-A-10 시작', 'MC-A-1', ack), 'mismatch')
+  assert.equal(A.judgeOutput('MC-A-1 그리고 MAIA-ACK MC-A-2', 'MC-A-1', ack), 'mismatch')
+  assert.equal(A.judgeOutput('  ', 'MC-A-1', ack), null)
+})
 
 test('시작 타임아웃: init 이 없으면 프로세스를 끝내고 start-timeout, 재발송 없음', async () => {
   const c = ctx(); const t = chain(c, 1)
@@ -205,4 +226,117 @@ test('CLI: 기본 꺼짐, 실행 인자에 프롬프트·명령 필드 없음, �
   assert.ok(/--output-format stream-json/.test(argv)); assert.equal(av[av.indexOf('--tools') + 1], '')
   assert.equal(A.bind({ root: '/tmp/x', project: 'AIV', taskId: 'T', specId: 'mc-noop-ack-v1' }).reason, 'project-not-allowed')
   assert.equal(A.bind({ root: '/tmp/x', project: 'MC', taskId: 'T', specId: 'free-text' }).reason, 'spec-not-allowed')
+})
+
+// ---- 한 명령 안의 자동 반복(chain) ----
+const chainOpt = (c, mode, extra) => ({ ...c.opt(mode), ...(extra || {}) })
+test('chain: T0 완료 → T1 실제 출력 착수·완료 → T2 실제 출력 착수·완료, 사람 개입 없이 한 명령, 끝 = queue-empty', async () => {
+  const c = ctx(); const t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const r = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot })
+  assert.equal(r.status, 'chain-ended'); assert.equal(r.reason, 'queue-empty', JSON.stringify(r))
+  assert.deepEqual(r.planned, [t[1].task, t[2].task])
+  assert.deepEqual(r.steps.map((x) => [x.task_id, x.status, x.started_kind, x.completion, x.exec_session_id]), [[t[1].task, 'started', 'ack-exact', 'published', t[1].sid], [t[2].task, 'started', 'ack-exact', 'published', t[2].sid]])
+  assert.equal(c.launches(), 3)
+  // 같은 명령 재실행 = 재발송 0
+  const again = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot })
+  assert.equal(again.reason, 'already-started'); assert.equal(c.launches(), 3)
+  // 기록 남김
+  assert.ok(fs.readdirSync(path.join(B.areaDir(c.root, 'test', 'MC'), 'next', 'chains')).length >= 1)
+})
+
+test('chain: 시작 뒤 등록된 작업은 따르지 않음(snapshot-end), 단계 상한(max-steps)', async () => {
+  let c = ctx(); let t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const late = { task: 'T-LATE-' + n, sid: uuid(), slot: slot() }
+  const r = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, beforeSend: () => {
+    N.register({ root: c.root, project: 'MC', nextTaskId: late.task, afterSlotId: t[1].slot, sessionId: t[1].sid, commit: c.R.sha, approvalRef: 'mock-late', nowMs: Date.now() - 1000 })
+    A.bind(c.bindOpt({ taskId: late.task, execSessionId: late.sid, stepSlotId: late.slot })) } })
+  assert.equal(r.reason, 'snapshot-end'); assert.equal(r.steps.length, 1); assert.equal(c.launches(), 2)
+  c = ctx(); t = chain(c, 3)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const m = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, maxSteps: 2 })
+  assert.equal(m.reason, 'max-steps', JSON.stringify(m.steps)); assert.equal(m.steps.length, 2); assert.equal(c.launches(), 3)
+  assert.equal((await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, maxSteps: 99 })).max_steps, A.CHAIN_MAX_STEPS)
+})
+
+test('chain: 중간 단계 미착수(init 만) → start-failed 로 끝, 다음 단계 없음, 재실행해도 재발송 0', async () => {
+  const c = ctx(); const t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const o = chainOpt(c); o.env.FAKE_MODE_BY_TASK = JSON.stringify({ [t[2].task]: 'init-only' })
+  const r = await A.chain({ ...o, afterSlotId: t[0].slot })
+  assert.equal(r.reason, 'start-failed:start-no-output'); assert.equal(r.steps.length, 2); assert.equal(c.launches(), 3)
+  const again = await A.chain({ ...chainOpt(c), afterSlotId: t[1].slot })
+  assert.equal(again.reason, 'held:do-not-resend'); assert.equal(c.launches(), 3)
+})
+
+test('chain: 보류(대표님 직접 지시)·취소(파일·신호)·시간 상한·큐 빔·동시 chain', async () => {
+  // 직접 지시: T1 실행 뒤 T1 세션에 사람 지시 → chain 은 T2 로 넘어가지 않음
+  let c, t, r
+  c = ctx(); t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const o = chainOpt(c); o.env.FAKE_MODE_BY_TASK = '{}'
+  const realRun = await A.run({ ...o, afterSlotId: t[0].slot }); assert.equal(realRun.status, 'started')
+  const f = path.join(c.tx, t[1].sid + '.jsonl')
+  fs.appendFileSync(f, JSON.stringify({ type: 'user', message: { role: 'user', content: '대표님 직접 지시' }, timestamp: new Date(Date.now() + 2000).toISOString(), sessionId: t[1].sid }) + '\n' +
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }, timestamp: new Date(Date.now() + 3000).toISOString(), sessionId: t[1].sid }) + '\n')
+  r = await A.chain({ ...chainOpt(c), afterSlotId: t[1].slot })
+  assert.equal(r.reason, 'held:user-directed'); assert.equal(c.launches(), 2)
+  // 취소 파일: 1단계 뒤 멈춤
+  c = ctx(); t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  r = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, beforeSend: () => A.cancel(c.root, 'MC') })
+  assert.equal(r.reason, 'cancelled'); assert.equal(r.steps.length, 1); assert.equal(c.launches(), 2)
+  // 취소 신호: 진행 중 단계(출력 전)를 미착수로 끝냄
+  c = ctx(); t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const sig = { cancelled: false, onCancel: null }
+  setTimeout(() => { sig.cancelled = true; if (sig.onCancel) sig.onCancel() }, 500)
+  r = await A.chain({ ...chainOpt(c, 'hang'), afterSlotId: t[0].slot, cancelSignal: sig })
+  assert.equal(r.reason, 'start-failed:cancelled-before-start'); assert.equal(N.linkState(c.root, 'MC', r.steps[0].link_id).state, 'sent-unconfirmed')
+  // 시간 상한
+  c = ctx(); t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  r = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, maxSec: 5 })
+  assert.equal(r.reason, 'chain-timeout'); assert.equal(r.steps.length, 0); assert.equal(c.launches(), 1)
+  // 큐 빔
+  r = await A.chain({ ...chainOpt(c), afterSlotId: t[1].slot })
+  assert.deepEqual([r.reason, r.steps.length], ['queue-empty', 0])
+  // 동시 chain 2개 → 하나는 concurrent-chain, 기동은 1단계분만
+  c = ctx(); t = chain(c, 1)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const oo = chainOpt(c); oo.env.FAKE_DELAY_MS = '300'
+  const rs = await Promise.all([A.chain({ ...oo, afterSlotId: t[0].slot }), A.chain({ ...oo, afterSlotId: t[0].slot })])
+  assert.deepEqual(rs.map((x) => x.reason || x.status).sort(), ['concurrent-chain', 'queue-empty'].sort())
+  assert.equal(c.launches(), 2)
+})
+
+test('chain: 스냅숏 뒤 등록 파일이 바뀌어 다른 작업을 가리키면 따르지 않음(held:chain-changed)', async () => {
+  const c = ctx(); const t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const nextDir = path.join(B.areaDir(c.root, 'test', 'MC'), 'next')
+  const r = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, beforeSend: () => {
+    if (fs.existsSync(path.join(nextDir, 'reg', 'T-SWAP.json'))) return
+    const reg = readJ(path.join(nextDir, 'reg', t[2].task + '.json')); reg.next_task_id = 'T-SWAP'
+    fs.writeFileSync(path.join(nextDir, 'reg', 'T-SWAP.json'), JSON.stringify(reg))
+    B.recordApproval(c.root, 'test', 'MC', 'task', 'T-SWAP', 'approved', 'mock-swap', Date.now())
+    A.bind(c.bindOpt({ taskId: 'T-SWAP', execSessionId: uuid(), stepSlotId: slot() }))
+    fs.writeFileSync(path.join(nextDir, 'reg-by-slot', t[1].slot + '.json'), JSON.stringify({ next_task_id: 'T-SWAP' }))
+  } })
+  assert.equal(r.reason, 'held:chain-changed', JSON.stringify(r.steps)); assert.equal(r.steps.length, 2); assert.equal(c.launches(), 2)
+})
+
+test('chain: 단계가 저장소를 바꾸면 완료 게시 없이 그 자리에서 끝(completion-not-published), 다음 단계 기동 0', async () => {
+  const c = ctx(); const t = chain(c, 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const o = chainOpt(c); o.env.FAKE_MODE_BY_TASK = JSON.stringify({ [t[1].task]: 'modify' })
+  const r = await A.chain({ ...o, afterSlotId: t[0].slot })
+  assert.equal(r.reason, 'completion-not-published', JSON.stringify(r.steps)); assert.equal(r.steps.length, 1); assert.equal(r.steps[0].outcome, 'repo-changed'); assert.equal(c.launches(), 2)
+})
+
+test('시계가 뒤로 움직여도 완료 게시가 stale-event 로 거부되지 않음', async () => {
+  const c = ctx(); const t = chain(c, 1)
+  let k = 0; const base = Date.now() // 호출마다 2초씩 뒤로 가는 시계
+  const r = await A.seed({ ...c.opt(), taskId: t[0].task, now: () => base - 2000 * (k++) })
+  assert.equal(r.status, 'started'); assert.equal(r.completion.status, 'published', JSON.stringify(r.completion))
 })
