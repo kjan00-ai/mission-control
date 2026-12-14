@@ -160,6 +160,28 @@ test('세션 상태(fail closed): 직접 지시·진행 중·권한 불명·상�
   assert.equal(prep(f).status, 'prepared')
 })
 
+test('sessionGate settled: 끝난 자기 선행 세션은 종료 지문과 바이트 단위로 같을 때만 "더 최신" 비교에서 빠진다(그 밖은 모두 newer-session)', () => {
+  const crypto = require('crypto')
+  const dir = tmp('maia-nl-settled-'); transcript(dir, SID)
+  const P = '84c4f4a8-0000-4000-8000-0000000000a1'; const fp = transcript(dir, P) // 이미 끝난 선행 세션
+  const fut = new Date(Date.now() + 5000); fs.utimesSync(fp, fut, fut) // 벽시계 역행으로 선행 세션이 '더 최신'으로 찍힌 상황
+  const buf = fs.readFileSync(fp); const good = { [P]: { sha256: crypto.createHash('sha256').update(buf).digest('hex'), size: buf.length } }
+  const gate = (settled) => N.sessionGate(dir, SID, T0, 100000, settled)
+  assert.deepEqual([gate(undefined).reason, gate(undefined).newer], ['newer-session', P]) // 기존 거동(지문 없음)
+  assert.equal(gate(good).ok, true, JSON.stringify(gate(good)))
+  assert.equal(gate({ [P]: { ...good[P], size: good[P].size + 1 } }).reason, 'newer-session')
+  assert.equal(gate({ [P]: { ...good[P], sha256: 'f'.repeat(64) } }).reason, 'newer-session')
+  for (const bad of [{ [P]: null }, { [P]: { sha256: 'x', size: 1 } }, { [P]: { sha256: good[P].sha256, size: '1' } }, 'str', 5]) assert.equal(gate(bad).reason, 'newer-session')
+  assert.equal(gate({ [SID]: good[P] }).reason, 'newer-session') // 확인 대상 자신의 키는 다른 세션을 빼 주지 않는다
+  fs.appendFileSync(fp, '{"type":"user"}\n'); fs.utimesSync(fp, fut, fut); assert.equal(gate(good).reason, 'newer-session') // 끝난 뒤 바뀜
+  const H = '84c4f4a8-0000-4000-8000-0000000000b2'; const fh = path.join(dir, H + '.jsonl'); fs.writeFileSync(fh, '{}\n'); fs.utimesSync(fh, fut, new Date(Date.now() + 9000))
+  const reread = fs.readFileSync(fp); const good2 = { [P]: { sha256: crypto.createHash('sha256').update(reread).digest('hex'), size: reread.length } }
+  assert.deepEqual([gate(good2).reason, gate(good2).newer], ['newer-session', H]) // 지문에 없는 다른 세션은 그대로 비교
+  // 내용 판정은 그대로: 확인 대상 세션의 직접 지시는 지문과 무관하게 보류
+  fs.unlinkSync(fh); transcript(dir, SID, { tail: [{ type: 'user', message: { role: 'user', content: '직접 지시' }, ts: T0 + 15000 }] }); fs.utimesSync(fp, fut, fut)
+  assert.equal(gate(good2).reason, 'user-directed')
+})
+
 test('임의 프롬프트·명령 불가: 자유 문장 필드 넣은 등록은 무효, ID 형식 고정, 링크 ID 경로 고정, 모듈은 프로세스를 띄우지 않음', () => {
   let f = fixture(); reg(f)
   const rf = path.join(B.areaDir(f.root, 'test', 'MC'), 'next', 'reg', 'T-NEXT-1.json')

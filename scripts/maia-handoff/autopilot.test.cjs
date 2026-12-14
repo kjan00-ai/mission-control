@@ -260,6 +260,47 @@ test('chain: 시작 뒤 등록된 작업은 따르지 않음(snapshot-end), 단�
   assert.equal((await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, maxSteps: 99 })).max_steps, A.CHAIN_MAX_STEPS)
 })
 
+// ---- Dec14 회귀: 'max-steps' 기대인데 held:newer-session ----
+// 원인: 세션 게이트는 트랜스크립트 파일 수정 시각(벽시계)으로 "더 최신 세션"을 고른다. 사슬 2단계(T1 → T2)에서 이미 끝난 T0(seed) 파일의 수정 시각이
+// T1 보다 같거나 늦게 찍히면(WSL 벽시계 역행, 같은 coarse 시각 + 디렉터리 순서) T0 가 '더 최신'으로 뽑혀 자기 사슬의 선행 세션 때문에 보류됐다.
+// 아래는 T0 수정 시각을 미래로 옮겨 그 상황을 결정적으로 만든다(수정 전 코드에서는 항상 held:newer-session).
+const FUT = () => { const t = new Date(Date.now() + 5000); return t }
+const finFile = (c, sid) => path.join(B.areaDir(c.root, 'test', 'MC'), 'next', 'exec-finished', sid + '.json')
+async function afterT1(len) {
+  const c = ctx(); const t = chain(c, len || 2)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const r1 = await A.run({ ...c.opt(), afterSlotId: t[0].slot }); assert.equal(r1.status, 'started', JSON.stringify(r1))
+  const f0 = path.join(c.tx, t[0].sid + '.jsonl'); const f = FUT(); fs.utimesSync(f0, f, f)
+  assert.ok(fs.statSync(f0).mtimeMs > fs.statSync(path.join(c.tx, t[1].sid + '.jsonl')).mtimeMs, '선행의 선행(T0)이 수정 시각상 더 최신')
+  return { c, t, f0 }
+}
+test('Dec14 회귀: 끝난 자기 선행 세션(T0)의 수정 시각이 더 늦어도 다음 단계는 기동(종료 지문과 바이트 단위 일치일 때만)', async () => {
+  const { c, t } = await afterT1()
+  const fin = readJ(finFile(c, t[0].sid)); assert.equal(fin.exec_session_id, t[0].sid); assert.equal(fin.task_id, t[0].task); assert.match(fin.sha256, /^[0-9a-f]{64}$/)
+  assert.deepEqual(Object.keys(A.settledAncestors(c.root, 'MC', t[2].task)), [t[0].sid]) // 확인 대상 T1 자신은 들어가지 않는다
+  const r = await A.run({ ...c.opt(), afterSlotId: t[1].slot })
+  assert.equal(r.status, 'started', JSON.stringify(r)); assert.equal(r.task_id, t[2].task); assert.equal(c.launches(), 3)
+})
+test('Dec14 회귀(보호 유지): 끝난 뒤 T0 내용이 바뀜·지문 없음·지문 위조·사슬 밖 다른 최신 세션 → 그대로 held:newer-session, 기동 0', async () => {
+  const held = async (x, newer) => { const r = await A.run({ ...x.c.opt(), afterSlotId: x.t[1].slot }); assert.deepEqual([r.status, r.reason, r.newer], ['held', 'newer-session', newer], JSON.stringify(r)); assert.equal(x.c.launches(), 2) }
+  let x = await afterT1() // 사람이 끝난 T0 를 재개(한 줄 추가)
+  fs.appendFileSync(x.f0, JSON.stringify({ type: 'user', message: { role: 'user', content: '대표님 재개' }, timestamp: new Date().toISOString(), sessionId: x.t[0].sid }) + '\n'); { const f = FUT(); fs.utimesSync(x.f0, f, f) }
+  await held(x, x.t[0].sid)
+  x = await afterT1(); fs.unlinkSync(finFile(x.c, x.t[0].sid)); await held(x, x.t[0].sid) // 근거 없음
+  x = await afterT1(); { const ff = finFile(x.c, x.t[0].sid); const j = readJ(ff); j.sha256 = 'f'.repeat(64); fs.writeFileSync(ff, JSON.stringify(j)) } await held(x, x.t[0].sid) // 지문 불일치
+  x = await afterT1(); { const ff = finFile(x.c, x.t[0].sid); const j = readJ(ff); j.extra = 1; fs.writeFileSync(ff, JSON.stringify(j)) } await held(x, x.t[0].sid) // 형식 위반(필드 추가)
+  x = await afterT1(); { const ff = finFile(x.c, x.t[0].sid); const j = readJ(ff); j.task_id = x.t[1].task; fs.writeFileSync(ff, JSON.stringify(j)) } await held(x, x.t[0].sid) // 다른 작업 바인딩
+  x = await afterT1(); const other = uuid(); { const f = path.join(x.c.tx, other + '.jsonl'); fs.writeFileSync(f, '{}\n'); const ft = new Date(Date.now() + 9000); fs.utimesSync(f, ft, ft) }
+  await held(x, other) // 사슬 밖 세션(대표님 새 세션 등)은 절대 빼지 않는다
+})
+test('Dec14 회귀(chain): T0 수정 시각이 늦어도 max-steps 로 끝남(결정적)', async () => {
+  const c = ctx(); const t = chain(c, 3)
+  assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')
+  const f0 = path.join(c.tx, t[0].sid + '.jsonl'); const f = FUT(); fs.utimesSync(f0, f, f)
+  const m = await A.chain({ ...chainOpt(c), afterSlotId: t[0].slot, maxSteps: 2 })
+  assert.equal(m.reason, 'max-steps', JSON.stringify(m.steps)); assert.equal(m.steps.length, 2); assert.equal(c.launches(), 3)
+})
+
 test('chain: 중간 단계 미착수(init 만) → start-failed 로 끝, 다음 단계 없음, 재실행해도 재발송 0', async () => {
   const c = ctx(); const t = chain(c, 2)
   assert.equal((await A.seed({ ...c.opt(), taskId: t[0].task })).status, 'started')

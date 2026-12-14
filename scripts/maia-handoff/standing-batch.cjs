@@ -176,7 +176,8 @@ async function secondGate(g, done, next, o, nowMs) {
 // ---- 기동 직전 가드(tick 잠금 안, 느린 검증 뒤, 시계 재측정 직전에 live-runner 가 부른다) ----
 // 지금 이 순간의 계획(외부 pin 해시·파일 동결)·선행 작업 증거 해시·거부권/영수증·마감을 처음부터 다시 본다. 어느 하나라도 어긋나면 { ok:false } → 발송 0.
 // 느린 영수증 검증 뒤에는 같은 점검을 한 번 더 하고 선행 증거 해시가 앞 점검과 같은지 대조한다.
-function makeGuard(o, i, frozen, t0, dl) {
+// reuse: 둘째 작업이 첫 작업의 검증 결과를 재사용할 때 tick 에 넘긴 정확한 근거 해시. 가드는 지금 다시 읽은 선행 증거 해시가 그것과 같을 때만 통과시킨다.
+function makeGuard(o, i, frozen, t0, dl, reuse) {
   const nowFn = o.now || Date.now
   const room = (o.startTimeoutMs || L.LIMITS.START_TIMEOUT_MS) + (o.runTimeoutMs || L.LIMITS.RUN_TIMEOUT_MS)
   const look = (ownId) => {
@@ -196,7 +197,8 @@ function makeGuard(o, i, frozen, t0, dl) {
       const own = info && typeof info.request_id === 'string' ? info.request_id : null
       const a = look(own); if (a.reason) return { ok: false, reason: a.reason }
       if (own !== a.job.request_id) return { ok: false, reason: 'guard-request-mismatch' }
-      if (i === 0) return { ok: true }
+      if (i === 0) return reuse ? { ok: false, reason: 'reuse-not-allowed-first' } : { ok: true } // 첫 작업은 언제나 새로 검증
+      if (reuse && (a.v.request_id !== reuse.request_id || a.v.result_sha !== reuse.result_sha || a.v.outcome_sha !== reuse.outcome_sha)) return { ok: false, reason: 'reuse-evidence-mismatch' }
       const sg = await secondGate(a.g, a.v, a.job, o, nowFn()); if (sg) return { ok: false, reason: sg }
       const b = look(own); if (b.reason) return { ok: false, reason: b.reason }
       if (b.v.result_sha !== a.v.result_sha || b.v.outcome_sha !== a.v.outcome_sha || b.g.plan_file_sha !== a.g.plan_file_sha) return { ok: false, reason: 'evidence-changed-during-guard' }
@@ -237,13 +239,20 @@ async function runApprovedBatch(o) {
       continue
     }
     // fresh: 둘째 요청이면 호출 직전에 선행 작업을 다시 읽어 증명한다(앞 단계 결과를 캐시로 믿지 않는다)
+    let reuse = null
     if (i > 0) {
       const prev = g.plan.jobs[i - 1]
       if (stateOf(g.p, prev.request_id) !== 'closed') return out('stopped', 'predecessor-not-closed', { stage: i + 1 })
       const v = validateDone(g, prev, now); if (!v.ok) return out('stopped', 'prior-' + v.reason, { stage: i + 1, request_id: prev.request_id })
       const sg = await secondGate(g, v, job, o, now); if (sg) return out('held', sg, { stage: i + 1, request_id: job.request_id })
+      // 고정 검증 재사용(offline 무변경 정책 전용): 첫 작업을 "이번 실행에서" 보내 새로 검증·PASS 로 끝냈고, 그 완료 기록 해시가 지금 독립 재검증한 해시와 같을 때만.
+      // tick 은 이 해시를 근거로 믿지 않고 파일을 직접 다시 읽어 확인한다(같은 pin·같은 목록·새 검증·최근). 이전 실행에서 끝난 첫 작업(재개)·require-l2 는 언제나 새로 검증.
+      const first = completed.length === 1 ? completed[0] : null
+      if (g.plan.predecessor_policy === POLICY_OFFLINE && dispatched === 1 && first && first.request_id === v.request_id && first.result_sha === v.result_sha && first.outcome_sha === v.outcome_sha) {
+        reuse = { outcome_sha: v.outcome_sha, request_id: v.request_id, result_sha: v.result_sha }
+      }
     }
-    const r = await L.tick({ ...o, only: selectionOf(g, job), preLaunchGuard: makeGuard(o, i, frozen, t0, dl) }) // 가드는 호출자 입력으로 덮어쓸 수 없다(항상 이 가드)
+    const r = await L.tick({ ...o, only: selectionOf(g, job), preLaunchGuard: makeGuard(o, i, frozen, t0, dl, reuse), reuseChecks: reuse }) // 가드·재사용 근거는 호출자 입력으로 덮어쓸 수 없다(항상 이 값)
     if (r.status !== 'done' || r.request_id !== job.request_id) return out(r.status === 'halted' ? 'stopped' : 'held', 'tick-' + r.status + (r.reason ? ':' + String(r.reason).slice(0, 48) : ''), { stage: i + 1, request_id: job.request_id })
     dispatched++
     const g2 = gate(o, nowFn(), frozen); if (g2.err) return out('stopped', 'after-run-' + g2.err, { stage: i + 1, request_id: job.request_id })

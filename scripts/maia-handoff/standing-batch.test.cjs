@@ -316,6 +316,86 @@ test('가드 await 중 변화: 대조군 done / 대표님 세션 열림·KILL·�
   }
 })
 
+// ---- Dec14: offline 무변경 2건 배치의 둘째 작업은 첫 작업이 이번 실행에서 새로 돌린 PASS 검증을 재사용(10개 검증 반복 없음) ----
+// 세는 시험 파일: 실행될 때마다 저장소 밖 카운터에 한 글자. 저장소에 커밋한 뒤 pin 한다(무변경·pin 일치 유지).
+async function prepCounting(policy) {
+  const c = ctx(); c.cntChecks = path.join(tmp('maia-sb-chk-'), 'n')
+  fs.writeFileSync(path.join(c.repo, 'cnt.test.cjs'), `require('fs').appendFileSync(${JSON.stringify(c.cntChecks)}, 'x'); require('node:test')('ok', () => {})\n`); commit(c.repo, 'cnt')
+  await ready(c); c.ids = [c.approve().request_id, c.approve().request_id]; c.plan = c.writePlan(c.ids, policy)
+  c.checks = () => { try { return fs.readFileSync(c.cntChecks, 'utf8').length } catch (e) { return 0 } }
+  c.cntOpt = { checksOverride: { syntax: ['a.cjs'], tests: ['cnt.test.cjs'] } }
+  return c
+}
+const resultOf = (c, id) => JSON.parse(fs.readFileSync(path.join(c.p.results, id + '.json'), 'utf8'))
+test('Dec14 재사용: offline 배치 둘째 작업은 첫 작업의 새 PASS 검증을 재사용 — 검증 실행 1회·결과에 출처 해시 결속·첫 작업은 새로 검증', async () => {
+  const c = await prepCounting(); const r = await S.runApprovedBatch(c.bopt('ok', c.cntOpt))
+  assert.equal(r.status, 'completed', JSON.stringify(r)); assert.equal(c.launches(), 2); assert.equal(c.checks(), 1, '고정 검증은 첫 작업에서만 실행')
+  const r0 = resultOf(c, c.ids[0]); const r1 = resultOf(c, c.ids[1])
+  assert.ok(!('checks_from' in r0.evidence), '첫 작업 = 새 검증')
+  assert.deepEqual(r1.evidence.checks_from, { request_id: c.ids[0], result_sha: G.sha(fs.readFileSync(path.join(c.p.results, c.ids[0] + '.json'), 'utf8')) })
+  assert.equal(r1.evidence.task, c.ids[1]); assert.deepEqual(r1.evidence.tests, r0.evidence.tests); assert.deepEqual(r1.evidence.syntax, r0.evidence.syntax)
+  assert.equal(r.completed[1].result_sha, G.sha(fs.readFileSync(path.join(c.p.results, c.ids[1] + '.json'), 'utf8')))
+})
+test('Dec14 재사용 범위: 이전 실행에서 끝난 첫 작업(재개)·require-l2 정책·평소 tick 은 언제나 새로 검증', async () => {
+  let c = await prepCounting() // 재개: 첫 작업은 이전 호출에서 끝남 → 이번 실행은 둘째를 새로 검증
+  const gt = S.gate(c.bopt(), Date.now()); assert.equal((await L.tick({ ...c.opt('ok', c.cntOpt), ...OKG, only: S.selectionOf(gt, gt.plan.jobs[0]) })).status, 'done'); assert.equal(c.checks(), 1)
+  let r = await S.runApprovedBatch(c.bopt('ok', c.cntOpt)); assert.equal(r.status, 'completed', JSON.stringify(r)); assert.equal(r.dispatched, 1); assert.equal(c.checks(), 2)
+  assert.ok(!('checks_from' in resultOf(c, c.ids[1]).evidence))
+  c = await prepCounting('require-l2')
+  const gt2 = S.gate(c.bopt(), Date.now()); assert.equal((await L.tick({ ...c.opt('ok', c.cntOpt), ...OKG, only: S.selectionOf(gt2, gt2.plan.jobs[0]) })).status, 'done')
+  const v = S.validateDone(S.gate(c.bopt(), Date.now()), gt2.plan.jobs[0], Date.now()); assert.ok(v.ok)
+  const completion = { project: 'MC', task_id: v.request_id, session_id: v.exec_session_id, commit: v.commit, completed_at: v.completed_at, evidence_sha: v.result_sha }
+  const rc = { author: 'claude', chain_sha: gt2.plan.plan_sha, commit: v.commit, completion_sha: Bridge.completionSha(completion), independent: true, issued_at: B.utcNow(Date.now()), predecessor_task_id: v.request_id, project: 'MC',
+    receipt_sha: '', reviewer: 'warren', schema: Bridge.RECEIPT_SCHEMA, successor_task_id: c.ids[1], valid_until: B.utcNow(Date.now() + 10 * 60e3), verdict: 'PASS' }; rc.receipt_sha = Bridge.receiptSha(rc)
+  r = await S.runApprovedBatch(c.bopt('ok', { ...c.cntOpt, deps: { readReceipt: async () => rc, verifyReceipt: async () => ({ ok: true, verifier: 'w' }) } }))
+  assert.equal(r.status, 'completed', JSON.stringify(r)); assert.equal(c.checks(), 2); assert.ok(!('checks_from' in resultOf(c, c.ids[1]).evidence))
+  // 평소 tick(정확 선택 아님)은 재사용 요청 자체를 받지 않는다(쓰기·잠금 전 거부)
+  assert.deepEqual(await L.tick({ ...c.opt(), reuseChecks: { outcome_sha: 'a'.repeat(64), request_id: c.ids[0], result_sha: 'a'.repeat(64) } }), { status: 'held', reason: 'reuse-invalid' })
+})
+test('Dec14 재사용 거부(fail closed): 형식·자기 자신·해시 불일치·재사용본 재사용·실패 선행·목록 불일치·오래됨 → 소비 없이 held(기동 0), 대조군은 재사용 완료', async () => {
+  const c = await prepCounting(); const gt = S.gate(c.bopt(), Date.now()); const [j0, j1] = gt.plan.jobs
+  assert.equal((await L.tick({ ...c.opt('ok', c.cntOpt), ...OKG, only: S.selectionOf(gt, j0) })).status, 'done'); assert.equal(c.launches(), 1); assert.equal(c.checks(), 1)
+  const v = S.validateDone(S.gate(c.bopt(), Date.now()), j0, Date.now()); assert.ok(v.ok, JSON.stringify(v))
+  const good = { outcome_sha: v.outcome_sha, request_id: v.request_id, result_sha: v.result_sha }
+  const t1 = (reuse, extra) => L.tick({ ...c.opt('ok', { ...c.cntOpt, ...(extra || {}) }), ...OKG, only: S.selectionOf(gt, j1), reuseChecks: reuse })
+  const untouched = () => { assert.equal(c.launches(), 1); assert.ok(!c.has('claims', j1.request_id) && !c.has('outcomes', j1.request_id)) }
+  for (const bad of [{ ...good, extra: 1 }, { request_id: good.request_id, result_sha: good.result_sha }, { ...good, request_id: j1.request_id }, { ...good, result_sha: 'X'.repeat(64) }, 'yes', true]) {
+    assert.equal((await t1(bad)).reason, 'reuse-invalid', JSON.stringify(bad)); untouched()
+  }
+  assert.equal((await t1({ ...good, result_sha: 'f'.repeat(64) })).reason, 'reuse-digest-mismatch'); untouched()
+  assert.equal((await t1({ ...good, outcome_sha: 'f'.repeat(64) })).reason, 'reuse-digest-mismatch'); untouched()
+  assert.equal((await t1(good, { checksOverride: { syntax: ['a.cjs'], tests: ['t.test.cjs'] } })).reason, 'reuse-checks-mismatch'); untouched() // 지금 돌릴 목록과 다르면 재사용 불가
+  // 파일을 바꾸고 해시까지 새로 맞춰도 내용 판정이 닫는다(해시는 출처 결속일 뿐 근거가 아니다)
+  const rf = path.join(c.p.results, j0.request_id + '.json'); const of = path.join(c.p.outcomes, j0.request_id + '.json'); const rRaw = fs.readFileSync(rf, 'utf8'); const oRaw = fs.readFileSync(of, 'utf8')
+  const swap = (file, obj) => { fs.writeFileSync(file, JSON.stringify(obj)); return G.sha(fs.readFileSync(file, 'utf8')) }
+  const rj = JSON.parse(rRaw)
+  let rs = swap(rf, { ...rj, evidence: { ...rj.evidence, checks_from: { request_id: 'MC-LIVE-20000101T000000-000000', result_sha: 'a'.repeat(64) } } })
+  assert.equal((await t1({ ...good, result_sha: rs })).reason, 'reuse-evidence-not-fresh'); untouched()
+  rs = swap(rf, { ...rj, evidence: { ...rj.evidence, tests: rj.evidence.tests.map((x) => ({ ...x, fail: 1 })) } })
+  assert.equal((await t1({ ...good, result_sha: rs })).reason, 'reuse-checks-mismatch'); untouched()
+  rs = swap(rf, { ...rj, commit: '0'.repeat(40) }); assert.equal((await t1({ ...good, result_sha: rs })).reason, 'reuse-scope-mismatch'); untouched()
+  fs.writeFileSync(rf, rRaw)
+  const os2 = swap(of, { ...JSON.parse(oRaw), outcome: 'failed' }); assert.equal((await t1({ ...good, outcome_sha: os2 })).reason, 'reuse-not-done-pass'); untouched()
+  fs.writeFileSync(of, oRaw)
+  // 오래됨·미래·pin 이전: 시각 판정만 직접(전체 tick 시계를 옮기면 다른 게이트가 먼저 닫힌다)
+  const pin = L.readPin(c.p).pin; const x = { selfId: j1.request_id, kind: 'mc-verify-summary-v1', lists: { syntax: ['a.cjs'], tests: ['cnt.test.cjs'] } }
+  assert.equal(L.verifiedReuse(c.p, pin, good, { ...x, nowMs: Date.now() }).ok, true)
+  assert.equal(L.verifiedReuse(c.p, pin, good, { ...x, nowMs: Date.now() + L.LIMITS.REUSE_MAX_AGE_MS + 60e3 }).reason, 'reuse-stale')
+  assert.equal(L.verifiedReuse(c.p, pin, good, { ...x, nowMs: Date.now() - 60 * 60e3 }).reason, 'reuse-stale')
+  assert.equal(L.verifiedReuse(c.p, { ...pin, pinned_at: B.utcNow(Date.now() + 60e3) }, good, { ...x, nowMs: Date.now() }).reason, 'reuse-stale')
+  fs.unlinkSync(path.join(c.p.execSessions, JSON.parse(rRaw).exec_session_id)); assert.equal(L.verifiedReuse(c.p, pin, good, { ...x, nowMs: Date.now() }).reason, 'reuse-session-mismatch')
+  // 가드 결속: 재사용 해시가 가드가 지금 다시 읽은 선행 증거와 다르면 거부, 첫 작업에 재사용이 붙으면 거부
+  const c2 = await prepCounting(); const g2 = S.gate(c2.bopt(), Date.now())
+  assert.equal((await L.tick({ ...c2.opt('ok', c2.cntOpt), ...OKG, only: S.selectionOf(g2, g2.plan.jobs[0]) })).status, 'done')
+  const v2 = S.validateDone(S.gate(c2.bopt(), Date.now()), g2.plan.jobs[0], Date.now()); const good2 = { outcome_sha: v2.outcome_sha, request_id: v2.request_id, result_sha: v2.result_sha }
+  assert.deepEqual(await S.makeGuard(c2.bopt(), 1, null, Date.now(), 60000, { ...good2, result_sha: 'f'.repeat(64) })({ request_id: c2.ids[1] }), { ok: false, reason: 'reuse-evidence-mismatch' })
+  assert.deepEqual(await S.makeGuard(c2.bopt(), 0, null, Date.now(), 60000, good2)({ request_id: c2.ids[0] }), { ok: false, reason: 'reuse-not-allowed-first' })
+  assert.deepEqual(await S.makeGuard(c2.bopt(), 1, null, Date.now(), 60000, good2)({ request_id: c2.ids[1] }), { ok: true })
+  // 대조군: 올바른 근거면 둘째는 검증 실행 없이 완료
+  const ok = await L.tick({ ...c2.opt('ok', c2.cntOpt), preLaunchGuard: S.makeGuard(c2.bopt(), 1, null, Date.now(), 60000, good2), only: S.selectionOf(g2, g2.plan.jobs[1]), reuseChecks: good2 })
+  assert.equal(ok.status, 'done', JSON.stringify(ok)); assert.equal(c2.checks(), 1); assert.equal(c2.launches(), 2); assert.equal(resultOf(c2, c2.ids[1]).evidence.checks_from.request_id, c2.ids[0])
+})
+
 test('핀 폐포: REQUIRED_PINNED 는 소스에서 다시 계산한 require 폐포와 정확히 같다 / 의존 모듈 하나만 빠져도 기동 0 / 착수 종류는 정확히 두 값', async () => {
   const seen = new Set(); const walk = (f) => { if (seen.has(f)) return; seen.add(f); const src = fs.readFileSync(path.join(__dirname, f), 'utf8').replace(/\/\/.*$/gm, ''); for (const m of src.matchAll(/require\('\.\/([a-z-]+\.cjs)'\)/g)) walk(m[1]) }
   walk('standing-batch.cjs')

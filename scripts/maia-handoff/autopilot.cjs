@@ -51,7 +51,7 @@ const realOr = (p) => { try { return fs.realpathSync(p) } catch (e) { return nul
 
 function dirs(root, project) {
   const base = path.join(B.areaDir(root, AREA, project), 'next')
-  return { bind: path.join(base, 'exec-bind'), bySession: path.join(base, 'exec-by-session'), lock: path.join(base, 'autopilot.lock'), chainLock: path.join(base, 'autopilot-chain.lock'), cancel: path.join(base, 'autopilot.cancel'), chains: path.join(base, 'chains'), receipts: path.join(base, 'receipts') }
+  return { bind: path.join(base, 'exec-bind'), bySession: path.join(base, 'exec-by-session'), finished: path.join(base, 'exec-finished'), lock: path.join(base, 'autopilot.lock'), chainLock: path.join(base, 'autopilot-chain.lock'), cancel: path.join(base, 'autopilot.cancel'), chains: path.join(base, 'chains'), receipts: path.join(base, 'receipts') }
 }
 const evidencePaths = (root, project, linkId) => {
   const rp = N.receiptPaths(root, project, linkId)
@@ -116,6 +116,33 @@ function readBind(root, project, taskId) {
   if (!bs || bs.task_id !== taskId) return { err: 'exec-bind-invalid' }
   if (!CATALOG[r.spec_id] || specSha(r.spec_id) !== r.spec_sha) return { err: 'spec-hash-mismatch' } // 카탈로그가 바뀌었으면 실행 안 함
   return { bind: r }
+}
+
+// ---- 끝난 자기 선행 세션 지문 (세션 게이트의 '더 최신' 오판 방지) ----
+const transcriptPrint = (file) => { try { const b = fs.readFileSync(file); return { sha256: crypto.createHash('sha256').update(b).digest('hex'), size: b.length } } catch (e) { return null } }
+const FIN_FIELDS = ['at', 'exec_session_id', 'link_id', 'project', 'schema', 'sha256', 'size', 'task_id']
+// 확인 대상 세션(이 작업 등록의 session_id)에서 등록 사슬을 거슬러 올라가며, 이 autopilot 이 직접 기동·착수시킨 실행 세션(바인딩·세션 색인·착수 receipt 일치)이고
+// 종료 지문이 있는 선행 세션만 모은다. 확인 대상 세션 자신·사람 세션·지문 없는 세션은 넣지 않는다(→ 기존 newer-session 판정 그대로). 형식이 하나라도 틀리면 거기서 멈춘다.
+function settledAncestors(root, project, taskId) {
+  const d = dirs(root, project); const out = Object.create(null)
+  const rr = N.readReg(root, project, taskId); if (rr.err) return out
+  let sid = rr.reg.session_id; const seen = new Set([sid])
+  for (let i = 0; i < 32; i++) {
+    const bs = readJson(path.join(d.bySession, sid + '.json')); if (!bs || !B.RE.task.test(bs.task_id || '')) break
+    const pr = N.readReg(root, project, bs.task_id); if (pr.err) break // seed(등록 없음) = 사슬 시작
+    const prev = pr.reg.session_id
+    if (!UUID_RE.test(prev || '') || seen.has(prev)) break
+    seen.add(prev)
+    const fin = readJson(path.join(d.finished, prev + '.json'))
+    const pb = fin && readBind(root, project, fin.task_id)
+    const ok = fin && Object.keys(fin).sort().join() === FIN_FIELDS.join() && fin.schema === B.SCHEMA + '.exec-finished' && fin.project === project && fin.exec_session_id === prev &&
+      /^[0-9a-f]{64}$/.test(fin.sha256 || '') && Number.isInteger(fin.size) && fin.size >= 0 && pb && pb.bind && pb.bind.exec_session_id === prev &&
+      (() => { try { const st = readJson(N.receiptPaths(root, project, fin.link_id).started); return !!st && st.task_id === fin.task_id } catch (e) { return false } })()
+    if (!ok) break
+    out[prev] = { sha256: fin.sha256, size: fin.size }
+    sid = prev
+  }
+  return out
 }
 
 // ---- 동시 실행 잠금: 1개. 죽은 프로세스(같은 부팅에서 pid 없음·다른 시작 시각, 또는 다른 부팅)의 잠금만 인수 ----
@@ -231,6 +258,13 @@ async function execute(o, linkId, bindRec, nowFn) {
       if (cs.status !== 'start-confirmed') throw new Error('confirm-' + cs.status)
       started = ev
     } })
+  // 착수한 실행 세션이 끝난(프로세스 종료) 직후의 트랜스크립트 지문. 다음 단계 세션 게이트가 이 세션을 '더 최신'으로 오판하지 않게 하는 유일한 근거이며,
+  // 이후 한 바이트라도 바뀌면(사람의 재개 등) 맞지 않아 다시 '더 최신' 후보가 된다. 읽기 실패면 기록하지 않는다(= 근거 없음 → 기존대로 보류).
+  if (started) {
+    const fp = transcriptPrint(path.join(o.execTranscriptsDir || transcriptsDirFor(bindRec.repo), bindRec.exec_session_id + '.jsonl'))
+    if (fp) B.writeExclusive(path.join(dirs(o.root, o.project).finished, bindRec.exec_session_id + '.json'), { schema: B.SCHEMA + '.exec-finished', project: o.project, task_id: bindRec.task_id,
+      exec_session_id: bindRec.exec_session_id, link_id: linkId, sha256: fp.sha256, size: fp.size, at: B.utcNow(nowFn()) })
+  }
   if (!started) {
     B.writeExclusive(ep.failed, { link_id: linkId, task_id: bindRec.task_id, reason: lr.fail || 'start-unconfirmed', init_seen: !!lr.init, trace: lr.trace, at: B.utcNow(nowFn()) })
     return { status: 'start-failed', reason: lr.fail || 'start-unconfirmed', link_id: linkId, recovery: 'do-not-resend: 발송 기록 있음·착수 미확인 — 사람이 확인' }
@@ -274,7 +308,7 @@ async function run(o) {
     if (b.host !== (o.hostname || os.hostname())) return { status: 'rejected', reason: 'host-mismatch', task_id: taskId }
     // 검증된 완료 + 세션 상태(직접 지시·60%·불명·진행 중이면 보류) + 인계함 1회 — next-link 규칙 그대로
     const p = N.prepare({ root: o.root, project: o.project, nextTaskId: taskId, slotRoot: o.slotRoot, repo: o.verifyRepo || b.repo, verifyCommit: (c) => B.verifyCommit(o.verifyRepo || b.repo, c),
-      transcriptsDir: o.transcriptsDir, windowTokens: o.windowTokens, nowMs: nowFn() })
+      transcriptsDir: o.transcriptsDir, windowTokens: o.windowTokens, nowMs: nowFn(), settledSessions: settledAncestors(o.root, o.project, taskId) })
     if (p.status === 'already-sent-unconfirmed') return { status: 'held', reason: 'do-not-resend', link_id: p.link_id, task_id: taskId }
     if (p.status === 'already-started') return { status: 'done', reason: 'already-started', link_id: p.link_id, task_id: taskId }
     if (p.status !== 'prepared' && p.status !== 'already-prepared') return { ...p, task_id: taskId }
@@ -381,7 +415,7 @@ function status(root, project, taskId) {
   return { status: 'ok', task_id: taskId, exec_session_id: bb.bind.exec_session_id, spec_id: bb.bind.spec_id, step_slot_id: bb.bind.step_slot_id }
 }
 
-module.exports = { chain, chainPlan, cancel, CHAIN_MAX_STEPS, CHAIN_MAX_SEC, judgeOutput, ENABLE_ENV, PROJECTS, ALLOWED_HOSTS, ALLOWED_REPOS, CATALOG, specSha, claudeArgv, bind, readBind, run, seed, status, launch, acquireLock, releaseLock, evidencePaths, resolveClaude, transcriptsDirFor }
+module.exports = { settledAncestors, chain, chainPlan, cancel, CHAIN_MAX_STEPS, CHAIN_MAX_SEC, judgeOutput, ENABLE_ENV, PROJECTS, ALLOWED_HOSTS, ALLOWED_REPOS, CATALOG, specSha, claudeArgv, bind, readBind, run, seed, status, launch, acquireLock, releaseLock, evidencePaths, resolveClaude, transcriptsDirFor }
 
 // ---- CLI (기본 꺼짐: 쓰기·실행은 MAIA_AUTOPILOT_ENABLE=1, status 는 읽기 전용) ----
 // bind   --root <abs> --project MC --task <id> --spec mc-noop-ack-v1 --repo <허용 저장소> --approval-ref mock-.. [--step-slot MC-SLOT-.. --slot-root <abs maia-mc-*>] [--seed yes]

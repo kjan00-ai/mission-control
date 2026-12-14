@@ -8,6 +8,7 @@
 'use strict'
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 const B = require('./handoff-bus.cjs')
 const S = require('./slot-waiter.cjs')
 
@@ -67,14 +68,32 @@ function readReg(root, project, nextTaskId) {
 const isToolResult = (m) => Array.isArray(m.content) && m.content.some((x) => x && x.type === 'tool_result')
 const isHumanText = (r) => r.type === 'user' && r.message && !r.isMeta && !isToolResult(r.message) &&
   (typeof r.message.content === 'string' || (Array.isArray(r.message.content) && r.message.content.some((x) => x && x.type === 'text')))
-function sessionGate(transcriptsDir, sessionId, sinceMs, windowTokens) {
+// settled(선택): 확인 대상 세션의 "선행 사슬"에서 이미 끝난 자기 실행 세션의 종료 지문 { [sessionId]: { sha256, size } } — autopilot 이 기동 프로세스가 끝난 직후 남긴 기록.
+// "더 최신" 순위는 파일 수정 시각(벽시계)이라, WSL 시계가 뒤로 뛰거나 같은 시각이 찍히면 먼저 끝난 선행 세션이 확인 대상보다 '더 최신'으로 보인다(MC Dec14 chain 오판).
+// 그런 세션은 지문과 현재 내용이 바이트 단위로 같을 때만 순위 비교에서 뺀다. 끝난 뒤 한 바이트라도 바뀌었거나(사람의 재개 등) 지문이 없거나 형식이 틀리면 그대로 더 최신 후보(fail closed).
+// 확인 대상 세션 자신은 절대 빠지지 않고(내용 판정은 아래 그대로), 지문에 없는 다른 세션(대표님 세션 등)도 그대로 비교된다.
+const FP_RE = /^[0-9a-f]{64}$/
+function settledUnchanged(settled, dir, name) {
+  if (!settled || typeof settled !== 'object') return false
+  const sid = name.slice(0, -'.jsonl'.length)
+  if (!Object.prototype.hasOwnProperty.call(settled, sid)) return false
+  const fp = settled[sid]
+  if (!fp || typeof fp !== 'object' || !FP_RE.test(fp.sha256 || '') || !Number.isInteger(fp.size) || fp.size < 0) return false
+  let buf; try { buf = fs.readFileSync(path.join(dir, name)) } catch (e) { return false }
+  return buf.length === fp.size && crypto.createHash('sha256').update(buf).digest('hex') === fp.sha256
+}
+function sessionGate(transcriptsDir, sessionId, sinceMs, windowTokens, settled) {
   const hold = (reason, extra) => ({ ok: false, reason, ...(extra || {}) })
   if (typeof transcriptsDir !== 'string' || !path.isAbsolute(transcriptsDir) || !B.RE.session.test(sessionId || '')) return hold('session-unreadable')
   let names; try { names = fs.readdirSync(transcriptsDir).filter((n) => n.endsWith('.jsonl')) } catch (e) { return hold('session-unreadable') }
   const file = sessionId + '.jsonl'
   if (!names.includes(file)) return hold('session-unreadable')
   let newest = null; let newestM = -1
-  for (const n of names) { let m; try { m = fs.statSync(path.join(transcriptsDir, n)).mtimeMs } catch (e) { return hold('session-unreadable') } if (m > newestM) { newestM = m; newest = n } }
+  for (const n of names) {
+    let m; try { m = fs.statSync(path.join(transcriptsDir, n)).mtimeMs } catch (e) { return hold('session-unreadable') }
+    if (n !== file && settledUnchanged(settled, transcriptsDir, n)) continue // 이미 끝나고 그 뒤 바뀌지 않은 자기 선행 세션: 시각 순위에서 제외
+    if (m > newestM) { newestM = m; newest = n }
+  }
   if (newest !== file) return hold('newer-session', { newer: newest.replace(/\.jsonl$/, '') })
   let text; try { text = fs.readFileSync(path.join(transcriptsDir, file), 'utf8') } catch (e) { return hold('session-unreadable') }
   const conv = []
@@ -134,7 +153,7 @@ function prepare(o) {
   }
   // 수신 기록(멱등): 검증된 완료를 이 연결이 받았다는 사실만. 이후 세션 상태로 보류돼도 남는다.
   B.writeExclusive(rp.received, { schema: B.SCHEMA + '.next-received', link_id: linkId, project: o.project, after_event_id: c.event_id, after_slot_id: reg.after_slot_id, session_id: c.session_id, commit: c.commit, at: B.utcNow(o.nowMs) })
-  const g = sessionGate(o.transcriptsDir, reg.session_id, Date.parse(c.event_at), o.windowTokens)
+  const g = sessionGate(o.transcriptsDir, reg.session_id, Date.parse(c.event_at), o.windowTokens, o.settledSessions)
   if (!g.ok) return hold(g.reason, { link_id: linkId, received: true, ...(g.used_pct != null ? { used_pct: g.used_pct } : {}), ...(g.newer ? { newer: g.newer } : {}) })
   const dr = B.dispatch(o.root, AREA, { project: o.project, next_task_id: o.nextTaskId, after_event_id: c.event_id, synthetic: true }, o.nowMs) // 인계함 = 준비
   if (dr.id !== linkId) throw new Error('link-id-drift')

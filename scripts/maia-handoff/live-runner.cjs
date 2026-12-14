@@ -29,6 +29,7 @@ const LIMITS = Object.freeze({
   DEFAULT_TTL_MIN: 360, MAX_TTL_MIN: 1440, FUTURE_TOL_MS: 5 * 60 * 1000, CLOCK_BACK_TOL_MS: 2 * 60 * 1000,
   MAX_DAILY_RUNS: 4, HALT_AFTER_FAILS: 2, MAX_QUEUE_SCAN: 50, MAX_REQ_BYTES: 4096,
   START_TIMEOUT_MS: 60 * 1000, RUN_TIMEOUT_MS: 150 * 1000, CHECK_TIMEOUT_MS: 240 * 1000, SUMMARY_MAX_CHARS: 600, GUARD_TIMEOUT_MS: 30 * 1000,
+  REUSE_MAX_AGE_MS: 30 * 60 * 1000, MAX_EVIDENCE_BYTES: 65536,
 })
 
 // ---- 고정 작업 카탈로그 (초기 허용: MC 자신 검증 결과 요약 1개) ----
@@ -197,9 +198,9 @@ function validateRequest(r, file, pinRec, nowMs) {
 }
 
 // ---- 고정 검증 실행 (runner 가 직접, 저장소 무변경) ----
+const checkLists = (spec, o) => ({ syntax: (o.checksOverride && o.checksOverride.syntax) || spec.syntax, tests: (o.checksOverride && o.checksOverride.tests) || spec.tests })
 function runChecks(repo, spec, o) {
-  const syntaxList = (o.checksOverride && o.checksOverride.syntax) || spec.syntax
-  const testList = (o.checksOverride && o.checksOverride.tests) || spec.tests
+  const { syntax: syntaxList, tests: testList } = checkLists(spec, o)
   const env = { PATH: process.env.PATH || '/usr/bin:/bin', HOME: os.homedir(), LANG: 'C.UTF-8' }
   let ok = 0
   for (const f of syntaxList) { const r = spawnSync(process.execPath, ['--check', path.join(repo, f)], { cwd: repo, env, timeout: 30000 }); if (r.status === 0) ok++ }
@@ -222,6 +223,53 @@ function checkSummary(text, header, expected) {
   if (lines[1] !== '판정: ' + expected) return 'summary-verdict'
   if (lines.some((l) => l.length > 200)) return 'summary-format'
   return null
+}
+
+// ---- 고정 검증 결과 재사용 (standing-batch 의 offline 무변경 2건 배치 둘째 작업 전용) ----
+// 둘째 작업이 같은 pin(실행 HEAD·manifest 파일 해시) 위에서 고정 검증 10개를 다시 돌리지 않도록, 바로 앞 작업이 "새로 실행해 PASS 로 끝낸" 검증 결과만 그대로 쓴다.
+// 호출자 입력은 근거가 아니다: { request_id, result_sha, outcome_sha } 는 어느 파일을 볼지·어떤 해시여야 하는지만 정하고, 실제 근거는 이 함수가 results/outcomes/claims 를
+// 직접 다시 읽어(링크 거부·크기 상한) 해시 일치·필드 정확성·같은 커밋·같은 종류·done+PASS+착수·요약 결속·실행 세션 표지·새 검증(재사용본이 아님)·
+// 지금 돌릴 검증 목록과의 정확한 일치·pin 이후·최근(REUSE_MAX_AGE_MS)을 모두 확인한 것이다. 하나라도 어긋나면 이유를 돌려주고 재사용하지 않는다(발송 0).
+const REUSE_FIELDS = ['outcome_sha', 'request_id', 'result_sha']
+const RS_FIELDS = ['at', 'commit', 'evidence', 'exec_session_id', 'kind', 'request_id', 'started_at', 'summary', 'verdict']
+const OC_FIELDS = ['at', 'completed', 'exec_session_id', 'outcome', 'request_id', 'start_kind', 'started', 'summary_sha', 'verdict']
+const CL_FIELDS = ['at', 'commit', 'exec_session_id', 'request_id']
+const EV_FIELDS = ['commit12', 'syntax', 'task', 'tests', 'tracked_clean'] // 재사용 표지(checks_from)가 있는 결과는 다시 재사용할 수 없다 = 새로 돌린 첫 결과만
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
+const keysAre = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.join()
+const validReuse = (q, selfId) => keysAre(q, REUSE_FIELDS) && REQ_RE.test(q.request_id) && q.request_id !== selfId && HEX64.test(q.result_sha) && HEX64.test(q.outcome_sha)
+function readBounded(file) {
+  let fd = null
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    const s = fs.fstatSync(fd); if (!s.isFile() || s.size > LIMITS.MAX_EVIDENCE_BYTES) return null
+    return fs.readFileSync(fd, 'utf8')
+  } catch (e) { return null } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
+}
+const isoMs = (s) => (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(s) ? Date.parse(s) : NaN)
+// x: { selfId, kind, lists:{syntax,tests}, nowMs }
+function verifiedReuse(p, pinRec, q, x) {
+  if (!validReuse(q, x.selfId)) return { reason: 'reuse-invalid' }
+  const id = q.request_id
+  const rsRaw = readBounded(path.join(p.results, id + '.json')); const ocRaw = readBounded(path.join(p.outcomes, id + '.json')); const clRaw = readBounded(path.join(p.claims, id + '.json'))
+  if (rsRaw == null || ocRaw == null || clRaw == null) return { reason: 'reuse-evidence-missing' }
+  if (sha(rsRaw) !== q.result_sha || sha(ocRaw) !== q.outcome_sha) return { reason: 'reuse-digest-mismatch' }
+  let rs = null; let oc = null; let cl = null; try { rs = JSON.parse(rsRaw); oc = JSON.parse(ocRaw); cl = JSON.parse(clRaw) } catch (e) {}
+  if (!keysAre(rs, RS_FIELDS) || !keysAre(oc, OC_FIELDS) || !keysAre(cl, CL_FIELDS)) return { reason: 'reuse-evidence-shape' }
+  if (rs.request_id !== id || oc.request_id !== id || cl.request_id !== id) return { reason: 'reuse-id-mismatch' }
+  if (oc.outcome !== 'done' || oc.verdict !== 'PASS' || oc.started !== true || oc.completed !== true || (oc.start_kind !== 'ack-exact' && oc.start_kind !== 'task-id')) return { reason: 'reuse-not-done-pass' }
+  if (rs.verdict !== 'PASS' || rs.kind !== x.kind || !CATALOG[rs.kind] || rs.commit !== pinRec.exec_commit || cl.commit !== pinRec.exec_commit) return { reason: 'reuse-scope-mismatch' }
+  if (typeof rs.exec_session_id !== 'string' || oc.exec_session_id !== rs.exec_session_id || cl.exec_session_id !== rs.exec_session_id || probe(path.join(p.execSessions, rs.exec_session_id)) !== true) return { reason: 'reuse-session-mismatch' }
+  if (typeof rs.summary !== 'string' || checkSummary(rs.summary, 'MAIA-SUMMARY ' + id, 'PASS') || oc.summary_sha !== sha(rs.summary).slice(0, 16)) return { reason: 'reuse-summary-invalid' }
+  const ev = rs.evidence
+  if (!keysAre(ev, EV_FIELDS) || ev.task !== id || ev.commit12 !== pinRec.exec_commit.slice(0, 12) || ev.tracked_clean !== true) return { reason: 'reuse-evidence-not-fresh' }
+  const sl = x.lists.syntax; const tl = x.lists.tests
+  if (!keysAre(ev.syntax, ['ok', 'total']) || ev.syntax.total !== sl.length || ev.syntax.ok !== sl.length) return { reason: 'reuse-checks-mismatch' }
+  if (!Array.isArray(ev.tests) || ev.tests.length !== tl.length || ev.tests.some((t, i) => !keysAre(t, ['exit', 'fail', 'file', 'pass']) || t.file !== path.basename(tl[i]) || t.exit !== 0 || t.fail !== 0 || !Number.isInteger(t.pass) || t.pass < 0)) return { reason: 'reuse-checks-mismatch' }
+  if (verdictOf(ev) !== 'PASS') return { reason: 'reuse-checks-mismatch' }
+  const at = isoMs(rs.at); const started = isoMs(rs.started_at); const pinnedAt = Date.parse(pinRec.pinned_at)
+  if (!Number.isFinite(at) || !Number.isFinite(started) || !Number.isFinite(pinnedAt) || started < pinnedAt || started > at || at > x.nowMs + LIMITS.FUTURE_TOL_MS || x.nowMs - at > LIMITS.REUSE_MAX_AGE_MS) return { reason: 'reuse-stale' }
+  return { ok: true, request_id: id, result_sha: q.result_sha, outcome_sha: q.outcome_sha, syntax: { ok: ev.syntax.ok, total: ev.syntax.total }, tests: ev.tests.map((t) => ({ file: t.file, exit: t.exit, pass: t.pass, fail: t.fail })) }
 }
 
 // ---- 2) approve: 승인 사슬이 지금 유효하고 pin 과 같을 때만 요청 1건 ----
@@ -276,6 +324,9 @@ async function tick(o) {
   if (only && !validSelection(only)) return { status: 'held', reason: 'selection-invalid' } // 쓰기·잠금 이전에 닫힘
   // 정확 선택 모드는 기동 직전 재검증 훅(preLaunchGuard)이 없으면 시작하지 않는다(가드를 생략하는 길 없음). 쓰기·잠금 이전에 닫힘.
   if (only && typeof o.preLaunchGuard !== 'function') return { status: 'held', reason: 'selection-guard-missing' }
+  // 검증 결과 재사용 요청은 정확 선택(가드 필수) 모드에서만, 형식이 정확할 때만 받는다. 평소 tick·첫 작업은 언제나 새로 검증한다. 쓰기·잠금 이전에 닫힘.
+  const reuseReq = o.reuseChecks == null ? null : o.reuseChecks
+  if (reuseReq && (!only || !validReuse(reuseReq, only.request_id))) return { status: 'held', reason: 'reuse-invalid' }
   const tickId = 'TICK-' + crypto.randomBytes(5).toString('hex')
   fs.mkdirSync(p.base, { recursive: true, mode: 0o700 })
   const log = logger(p, tickId, nowFn)
@@ -343,6 +394,13 @@ async function tick(o) {
     if (!tr0) { log('hold', { request: pick.id, reason: 'repo-unreadable' }); return { status: 'held', reason: 'repo-unreadable', request_id: pick.id } }
     if (!tr0.clean) { log('hold', { request: pick.id, reason: 'repo-tracked-dirty' }); return { status: 'held', reason: 'repo-tracked-dirty', request_id: pick.id } }
     bad = integrity(o, pinRec); if (bad) return halt(bad)
+    // 재사용 근거 확인: 예산 예약·claim 전에 한다(어긋나면 요청을 소비하지 않고 held). 무결성(pin 과 같은 HEAD·파일)이 방금 확인된 뒤라야 의미가 있다.
+    let reused = null
+    if (reuseReq) {
+      const rv = verifiedReuse(p, pinRec, reuseReq, { selfId: pick.id, kind: r.kind, lists: checkLists(CATALOG[r.kind], o), nowMs: nowFn() })
+      if (!rv.ok) return heldSel(rv.reason)
+      reused = rv
+    }
     const claudeBin = o.claudeBin === undefined ? A.resolveClaude(process.env) : o.claudeBin
     if (!claudeBin) { log('hold', { request: pick.id, reason: 'claude-cli-not-found' }); return { status: 'held', reason: 'claude-cli-not-found', request_id: pick.id } }
     const sid = crypto.randomUUID()
@@ -364,12 +422,17 @@ async function tick(o) {
       bumpFail(p, st, log); log('fail', { request: pick.id, reason }); return { status: 'failed', reason, request_id: pick.id, exec_session_id: sid }
     }
     const spec = CATALOG[r.kind]
-    log('verify-start', { request: pick.id })
-    const ck = runChecks(repo, spec, o)
+    log('verify-start', { request: pick.id, reuse: reused ? reused.request_id : null })
+    let ck
+    if (reused) { // claim 뒤 다시 읽어 같은 해시·같은 판정인지 확인(그 사이 교체 = 실패 종결, 발송 0)
+      const rv2 = verifiedReuse(p, pinRec, reuseReq, { selfId: pick.id, kind: r.kind, lists: checkLists(spec, o), nowMs: nowFn() })
+      if (!rv2.ok || rv2.result_sha !== reused.result_sha || rv2.outcome_sha !== reused.outcome_sha) return fail('reuse-changed-' + (rv2.reason || 'digest'))
+      ck = { syntax: rv2.syntax, tests: rv2.tests }
+    } else ck = runChecks(repo, spec, o)
     const tr1 = trackedState(repo)
     bad = integrity(o, pinRec); if (bad) { fail('integrity-' + bad); return halt(bad) }
     if (!tr1 || tr1.hash !== tr0.hash) return fail('repo-changed-during-verify')
-    const evidence = { task: pick.id, commit12: r.commit.slice(0, 12), tracked_clean: tr0.clean, syntax: ck.syntax, tests: ck.tests }
+    const evidence = { task: pick.id, commit12: r.commit.slice(0, 12), tracked_clean: tr0.clean, syntax: ck.syntax, tests: ck.tests, ...(reused ? { checks_from: { request_id: reused.request_id, result_sha: reused.result_sha } } : {}) }
     const expected = verdictOf(evidence)
     const evJson = JSON.stringify(evidence)
     log('verify-done', { request: pick.id, verdict: expected, evidence_sha: sha(evJson).slice(0, 16), syntax_ok: ck.syntax.ok, syntax_total: ck.syntax.total, tests: ck.tests.length })
@@ -526,7 +589,7 @@ function selftest(o) {
     claude_cli: A.resolveClaude(process.env) ? 'found' : 'not-found', pid_ns: (() => { try { return fs.readlinkSync('/proc/self/ns/pid') } catch (e) { return null } })() }
 }
 
-module.exports = { tick, pin, approve, revoke, status, selftest, stopMarker, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE, readPin, readJson, readReq, probe, REQ_RE }
+module.exports = { verifiedReuse, tick, pin, approve, revoke, status, selftest, stopMarker, integrity, approvalChain, validateRequest, checkSummary, verdictOf, runChecks, reqSha, specSha, paths, CATALOG, KINDS, LIMITS, ENABLE_ENV, APPROVE_ENV, REQ_FIELDS, DEFAULT_BASE, readPin, readJson, readReq, probe, REQ_RE }
 
 // ---- CLI ----
 // tick                                     (MAIA_LIVE_RUNNER_ENABLE=1 일 때만; unit 파일이 부른다)
