@@ -26,6 +26,7 @@ const crypto = require('crypto')
 const L = require('./live-runner.cjs')
 const A = require('./autopilot.cjs')
 const B = require('./handoff-bus.cjs')
+const AL = require('./assign-label.cjs')
 
 const TARGET_SCHEMA = 'maia.handoff-target.v1'
 const TARGET_FIELDS = ['route', 'schema', 'session_id']
@@ -52,7 +53,8 @@ const hpaths = (base) => {
 const marker = (id, nonce) => `MAIA-HANDOFF ${id} ${nonce}`
 const ackOf = (id) => `MAIA-ACK ${id}`
 // 가시 세션에 보낼 고정 문구(작업 내용은 요청 ID 로만 가리킨다 — 임의 프롬프트 없음)
-const handoffText = (id, nonce) => `${marker(id, nonce)}\n사전 승인된 MC 사슬 작업 ${id} 를 인계합니다. 첫 출력은 정확히 "${ackOf(id)}" 한 줄로 시작하세요.`
+// 첫 줄 = 워렌 배정 출처 표시(assign-label, 별도 줄 — 표지 줄 일치 판정 불변). 승인·서명·표지와 무관.
+const handoffText = (id, nonce) => AL.withAssignLabel(`${marker(id, nonce)}\n사전 승인된 MC 사슬 작업 ${id} 를 인계합니다. 첫 출력은 정확히 "${ackOf(id)}" 한 줄로 시작하세요.`, id)
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 const keysAre = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
 const uid = () => (typeof process.getuid === 'function' ? process.getuid() : -1)

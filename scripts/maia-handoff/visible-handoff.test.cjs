@@ -72,7 +72,8 @@ test('정상(L2 불필요 정책): 발송 ≠ 인계 완료 — 시작 증거 �
   const c = ctx()
   const r1 = await c.step(); assert.equal(r1.status, 'sent'); assert.equal(r1.request_id, J1); assert.equal(c.delivered.length, 1)
   assert.equal(c.has(c.p.hstarts, J1), false, '발송만으로 시작 기록이 생기면 안 된다')
-  assert.equal(c.delivered[0].text.split('\n')[0], H.marker(J1, c.rec(c.p.hclaims, J1).nonce))
+  assert.equal(c.delivered[0].text.split('\n')[0], `[워렌 배정] ${J1}`) // MC-ASSIGN-LABEL-1559: 첫 줄 = 출처 표시
+  assert.equal(c.delivered[0].text.split('\n')[1], H.marker(J1, c.rec(c.p.hclaims, J1).nonce))
   c.untouched(J2)
   const r2 = await c.step(); assert.equal(r2.status, 'handed-off'); assert.equal(r2.start_kind, 'ack-exact')
   const st = c.rec(c.p.hstarts, J1); assert.equal(st.session_id, SID); assert.equal(st.sent_recorded, true)
