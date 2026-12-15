@@ -304,7 +304,8 @@ function startEvidence(entries, t, id, nonce, sinceMs, scope) {
 }
 // ---- 완료 판정 기준 v2(MC-OPS-L2-FIX-0743) ----
 // DONE 줄만으로 완료 처리하지 않는다. PASS = 아래가 모두 참일 때만:
-//   (1) 턴 종료 확정: 표지 뒤 첫 턴 종료 표지(system/stop_hook_summary, preventedContinuation≠true)의 parentUuid = 직전 본선 assistant 레코드 uuid,
+//   (1) 턴 종료 확정: 표지 뒤 첫 턴 종료 표지(system/stop_hook_summary, preventedContinuation≠true)의 parentUuid = 직전 본선 assistant 레코드 uuid
+//       (또는 그 사이 검증된 네이티브 prompt_snapshot 정확히 1개 경유 — turnEndLinked, MC-SNAPSHOT-1301),
 //       그 assistant 메시지(같은 message.id 의 모든 레코드)의 stop_reason = end_turn · 도구 호출 없음. 표지가 없거나 연결이 안 되면 "턴 종료 불명" = 대기 → 시간 초과 = 정지.
 //       (실측 2026-12-15: end_turn 뒤 stop_hook_summary 207/208, parentUuid 연결 204/207 — 연결 안 되는 드문 경우는 대기→TIMEOUT 으로 fail-closed)
 //   (2) DONE 은 그 최종 메시지의 마지막 비어 있지 않은 줄(같은 턴 중간 메시지의 DONE·다른 턴·다른 세션 = 증거 아님).
@@ -312,6 +313,21 @@ function startEvidence(entries, t, id, nonce, sinceMs, scope) {
 //   (4) 고정 파일: 사양의 모든 파일이 성공한 결과(Glob/Grep 결과 줄 또는 Read 대상)로 확인됨. 일부만 = PASS-UNVERIFIED.
 const CRITERIA = 'maia.mc-visible-completion-criteria.v2'
 const TURN_END = Object.freeze({ type: 'system', subtype: 'stop_hook_summary' })
+// 턴 종료 표지와 최종 assistant 사이에 하네스가 끼워 넣는 네이티브 메타데이터(MC-SNAPSHOT-1301 실측: 로컬 기록 80개의 턴 종료 260건 중
+// 직접 연결 234 · prompt_snapshot attachment 1개 경유 23 · 그 밖 user 3, 그 외 종류·2단 이상 0). 허용은 이 한 종류·정확히 1단뿐이다.
+const TURN_END_BRIDGE = Object.freeze(['prompt_snapshot'])
+// 표지 es[i] 가 최종 assistant last(es 안 위치 li)에 연결되는가: 직접(parentUuid = last.uuid) 또는
+// 같은 세션·같은 작업 폴더·본선의 prompt_snapshot attachment 정확히 1개(last 뒤·표지 앞, uuid 유일, 그 parentUuid = last.uuid)를 거쳐서.
+// 다른 종류 attachment·사용자·도구·다른 턴·다른 세션·사이드체인·누락·uuid 중복·2단 이상 = 연결 아님(→ 대기 → TIMEOUT).
+function turnEndLinked(es, i, last, li, sid) {
+  const e = es[i]; if (!e || !last || typeof last.uuid !== 'string' || !last.uuid) return false
+  if (e.parentUuid === last.uuid) return true
+  if (typeof e.parentUuid !== 'string' || !e.parentUuid || !(li >= 0 && li < i)) return false
+  const hits = es.filter((x) => x && x.uuid === e.parentUuid); if (hits.length !== 1) return false
+  const x = hits[0]; const k = es.indexOf(x); if (!(k > li && k < i)) return false
+  return x.type === 'attachment' && x.isSidechain !== true && x.sessionId === sid && (x.session_id === undefined || x.session_id === sid) &&
+    x.cwd === MC_CWD && !('message' in x) && isObj(x.attachment) && TURN_END_BRIDGE.includes(x.attachment.type) && x.parentUuid === last.uuid
+}
 const resultText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
 const inMc = (p) => typeof p === 'string' && path.isAbsolute(p) && !p.split(/[\\/]/).includes('..') && inside(path.normalize(p), MC_CWD)
 // 도구 입력이 MC 작업 폴더 안을 가리키는지(경로 인자 없음 = 세션 cwd = 이미 확인한 MC 작업 폴더)
@@ -344,7 +360,7 @@ function completionOf(entries, sid, id, nonce, sinceMs, scope, kind) {
   if (!spec) return { done: true, verdict: 'SPEC-UNAVAILABLE', ...tl }
   const vs = PX.verifyTargetScoped((scope || entries).filter((e) => e.sessionId === sid), sinceMs); if (vs) return { done: true, verdict: 'TARGET-CHANGED', reason: vs, ...tl }
   const wanted = spec.files.map((f) => path.join(spec.cwd, f))
-  const tools = []; const uses = new Map(); let last = null; let doneSeen = false
+  const tools = []; const uses = new Map(); let last = null; let lastIdx = -1; let doneSeen = false
   const end = (verdict, e, extra) => ({ done: true, verdict, at: e ? e.timestamp : null, tools, ...tl, ...(extra || {}) })
   for (let j = h.idx + 1; j < es.length; j++) {
     const e = es[j]; if (e.isSidechain) continue
@@ -363,7 +379,7 @@ function completionOf(entries, sid, id, nonce, sinceMs, scope, kind) {
     if (e.type === TURN_END.type && e.subtype === TURN_END.subtype) {
       if (e.preventedContinuation === true) continue // Stop 훅이 종료를 막음 = 턴 계속
       if (!last) return end('ENDED-WITHOUT-DONE', e) // 출력 없이 끝난 턴
-      if (e.parentUuid !== last.uuid) return { done: false, reason: 'turn-end-unlinked', ...tl } // 턴 종료 불명 = 대기
+      if (!turnEndLinked(es, j, last, lastIdx, sid)) return { done: false, reason: 'turn-end-unlinked', ...tl } // 턴 종료 불명 = 대기(허용 메타데이터 1단 외)
       // 최종 메시지 = 직전 assistant 와 같은 message.id 의 모든 본선 레코드(병렬 블록이 사이에 끼어 기록될 수 있다)
       const mid = isObj(last.message) ? last.message.id : undefined
       const fin = mid === undefined ? [last] : es.slice(h.idx + 1, j).filter((x) => !x.isSidechain && x.type === 'assistant' && isObj(x.message) && x.message.id === mid)
@@ -395,7 +411,7 @@ function completionOf(entries, sid, id, nonce, sinceMs, scope, kind) {
     }
     const txt = textOf(e.message.content); if (txt.trim() && !tl.first_output_at) tl.first_output_at = e.timestamp
     if (txt.split('\n').map((l) => l.trim()).some((l) => l === doneLine(id, nonce, 'PASS') || l === doneLine(id, nonce, 'FAIL'))) doneSeen = true
-    last = e
+    last = e; lastIdx = j
   }
   return { done: false, reason: doneSeen ? 'turn-end-unconfirmed' : 'not-done-yet', ...tl }
 }
@@ -693,7 +709,7 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { CRITERIA, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)

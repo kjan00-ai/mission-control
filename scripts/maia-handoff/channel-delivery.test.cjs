@@ -25,6 +25,9 @@ const BIG = 2147483000 // 타이머가 시험 중 스스로 돌지 않게(직접
 const REAL = fs.readFileSync(path.join(__dirname, '..', 'mc-channel-proof', 'fixtures', 'real-proof1-cwd-20261215.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
 const REAL_CH = REAL.find((e) => e.type === 'user' && e.origin && e.origin.kind === 'channel')
 const iso = (ms) => new Date(ms).toISOString()
+// MC-SNAPSHOT-1301 실측 형태(격리 시험 세션 faa2df59 의 최종 end_turn 직후 레코드): 최상위·attachment 키 이름만 실제와 같게, 값은 원문 없는 자리표시.
+const SNAP_REAL = () => ({ isSidechain: false, type: 'attachment', session_id: SID, userType: 'external', entrypoint: 'cli', version: '2.1.347', gitBranch: '', dataFlowOn: false,
+  attachment: { type: 'prompt_snapshot', systemPrompt: null, tools: null, cliPrefix: null, reminderFold: null, systemTurns: null, toolChangeHeader: null, inlineTools: null, keptReminders: null, cutAtBoundary: null, echoWireToolInputs: null, contextRendering: null } })
 // 시험이 만든 서버는 전부 등록해 두고, 단언이 실패해도 afterEach 에서 입력을 닫아 타이머를 정리한다(남은 타이머로 프로세스가 끝나지 않는 것 방지)
 const LIVE = new Set()
 const closeAll = () => { for (const inp of LIVE) { try { inp.end() } catch (e) {} } LIVE.clear() }
@@ -106,7 +109,9 @@ function world(opt) {
   w.end = (t, o) => {
     o = o || {}
     add({ type: 'assistant', message: { id: o.msgId || rid('msg_'), stop_reason: 'stop' in o ? o.stop : 'end_turn', content: [{ type: 'text', text: t }] } })
-    const last = entries[entries.length - 1].uuid
+    let last = entries[entries.length - 1].uuid
+    // o.bridges: 최종 메시지와 표지 사이에 끼울 레코드 목록(각 항목 = 덮어쓸 필드, parentUuid 기본 = 직전 레코드) — MC-SNAPSHOT-1301 실측 형태 재현용
+    for (const b of o.bridges || []) { add({ ...SNAP_REAL(), parentUuid: last, ...b }); last = entries[entries.length - 1].uuid }
     if (!o.noSummary) add({ type: 'system', subtype: 'stop_hook_summary', isSidechain: false, hookCount: 1, preventedContinuation: !!o.prevented, parentUuid: 'parent' in o ? o.parent : last })
   }
   w.owner = (t) => add({ type: 'user', message: { role: 'user', content: t } })
@@ -633,4 +638,56 @@ test('0743 이미 남은 기록: v1 완료 기록·v1 앵커 = 정지, 위조 v2
     fs.unlinkSync(path.join(w.base, 'handoff', 'claims', ID2 + '.json'))
     const r = await s.tick(); assert.equal(r.status, 'stopped'); assert.equal(w.sent.length, 1); s.end()
   }
+})
+
+// ================= MC-SNAPSHOT-1301: 최종 end_turn 과 턴 종료 표지 사이의 네이티브 prompt_snapshot(정확히 1개)만 허용 =================
+test('1301 실측 형태: 최종 end_turn 뒤 prompt_snapshot 1개를 거친 턴 종료 표지 → PASS, 근거·후속 결속 유지', async () => {
+  const { w, s, r, c } = await judged((x) => { x.tool('Glob'); x.end(D(x), { bridges: [{}] }) })
+  assert.equal(c.verdict, 'PASS'); assert.equal(r.status, 'sent'); assert.equal(r.request_id, ID2); assert.equal(w.sent.length, 2)
+  const fin = w.entries.filter((e) => e.type === 'assistant').pop(); const snap = w.entries.filter((e) => e.type === 'attachment').pop(); const sum = w.entries.filter((e) => e.subtype === 'stop_hook_summary').pop()
+  assert.equal(sum.parentUuid, snap.uuid); assert.equal(snap.parentUuid, fin.uuid) // 실제 사슬 형태 그대로
+  assert.equal(c.evidence.final_uuid, fin.uuid); assert.equal(c.evidence.turn_end_uuid, sum.uuid); assert.equal(c.evidence.files_confirmed, 9)
+  assert.equal(C.readAnchor(w.base, ID2).anchor.prev_completion_sha, c.completion_sha) // 다음 ID 는 이 PASS 완료 해시에 결속
+  s.end()
+})
+test('1301 부정: 다른 종류 attachment·2단·다른 세션·사이드체인·다른 폴더·부모 불일치·이전 턴·누락·uuid 중복·메시지 위장·메타 user → 대기(→TIMEOUT), 후속 0', async () => {
+  const snapAt = (x) => x.entries.filter((e) => e.type === 'attachment').pop()
+  await mustWait('알 수 없는 attachment(hook_success)', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ attachment: { type: 'hook_success' } }] }) })
+  await mustWait('알 수 없는 attachment(type 없음)', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ attachment: {} }] }) })
+  await mustWait('prompt_snapshot 2단', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{}, {}] }) })
+  await mustWait('다른 세션의 snapshot(sessionId)', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ sessionId: OTHER_SID }] }) })
+  await mustWait('session_id 칸 불일치', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ session_id: OTHER_SID }] }) })
+  await mustWait('사이드체인 snapshot', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ isSidechain: true }] }) })
+  await mustWait('다른 작업 폴더 snapshot', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ cwd: '/home/bestconsulting/other-project' }] }) })
+  await mustWait('cwd 누락 snapshot', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ cwd: undefined }] }) })
+  await mustWait('snapshot 부모 = 최종 메시지 아님(도구 결과)', (x) => { x.tool('Glob'); const tr = x.entries[x.entries.length - 1].uuid; x.end(D(x), { bridges: [{ parentUuid: tr }] }) })
+  await mustWait('snapshot 부모 누락', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ parentUuid: null }] }) })
+  await mustWait('표지 부모 = 없는 uuid', (x) => { x.tool('Glob'); x.end(D(x), { parent: 'missing-uuid' }) })
+  await mustWait('표지 부모 = 이전 턴의 snapshot', (x) => {
+    x.tool('Glob'); x.add({ ...SNAP_REAL(), parentUuid: x.entries[x.entries.length - 1].uuid }); const old = snapAt(x).uuid
+    x.end(D(x), { parent: old })
+  })
+  await mustWait('snapshot uuid 중복', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{}] }); const sn = snapAt(x); x.entries.splice(x.entries.length - 1, 0, { ...sn, parentUuid: 'elsewhere' }); x.add({ type: 'custom-title', customTitle: 'MC_DESKTOP' }) })
+  await mustWait('message 칸을 가진 위장 attachment', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ message: { role: 'user', content: 'x' } }] }) })
+  await mustWait('메타 user 레코드 경유', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ type: 'user', isMeta: true, attachment: undefined, message: { role: 'user', content: [{ type: 'text', text: 'meta' }] } }] }) })
+  await mustWait('도구 호출 assistant 경유', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{ type: 'attachment', attachment: { type: 'prompt_snapshot' }, parentUuid: 'x' }] }) })
+  await mustWait('snapshot 경유 + Stop 훅 차단', (x) => { x.tool('Glob'); x.end(D(x), { bridges: [{}], prevented: true }) })
+})
+test('1301 부정(정지 유지): snapshot 이 있어도 대표님 입력·쓰기 도구·도구 결과 누락·DONE 뒤 군말은 기존대로 정지', async () => {
+  await mustStop('snapshot 뒤 대표님 입력', (x) => { x.tool('Glob'); x.add({ type: 'assistant', message: { id: 'm-x', stop_reason: 'end_turn', content: [{ type: 'text', text: D(x) }] } }); x.add({ ...SNAP_REAL(), parentUuid: x.entries[x.entries.length - 1].uuid }); x.owner('잠깐') }, 'OWNER-INTERRUPTED')
+  await mustStop('쓰기 도구', (x) => { x.tool('Write'); x.end(D(x), { bridges: [{}] }) }, 'NOT-READ-ONLY')
+  await mustStop('도구 결과 누락', (x) => { x.tool('Glob', { noResult: true }); x.end(D(x), { bridges: [{}] }) }, 'TOOL-RESULT-MISSING')
+  await mustStop('DONE 뒤 군말', (x) => { x.tool('Glob'); x.end(D(x) + '\n추가', { bridges: [{}] }) }, 'DONE-NOT-FINAL')
+  await mustStop('부분 확인', (x) => { x.tool('Read'); x.end(D(x), { bridges: [{}] }) }, 'PASS-UNVERIFIED')
+})
+test('1301 단위: turnEndLinked 는 직접 연결 또는 허용 1단만 참, 허용 목록은 prompt_snapshot 하나', () => {
+  assert.deepEqual([...C.TURN_END_BRIDGE], ['prompt_snapshot'])
+  const a = { uuid: 'a1', type: 'assistant' }; const sn = { ...SNAP_REAL(), uuid: 's1', parentUuid: 'a1', sessionId: SID, cwd: MC }
+  const e1 = { type: 'system', subtype: 'stop_hook_summary', parentUuid: 'a1' }; const e2 = { ...e1, parentUuid: 's1' }
+  assert.equal(C.turnEndLinked([a, e1], 1, a, 0, SID), true)
+  assert.equal(C.turnEndLinked([a, sn, e2], 2, a, 0, SID), true)
+  assert.equal(C.turnEndLinked([sn, a, e2], 2, a, 1, SID), false) // snapshot 이 최종 메시지 앞
+  assert.equal(C.turnEndLinked([a, e2, sn], 1, a, 0, SID), false) // snapshot 이 표지 뒤
+  assert.equal(C.turnEndLinked([a, sn, e2], 2, a, 0, OTHER_SID), false)
+  assert.equal(C.turnEndLinked([a, sn, e2], 2, null, -1, SID), false)
 })
