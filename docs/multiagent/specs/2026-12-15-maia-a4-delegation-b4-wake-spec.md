@@ -34,7 +34,7 @@
 - 값 제약: 문자열은 NFC·제어문자 금지, 정수만(부동소수 금지), 배열은 스키마가 정한 정렬(사전순) 후 중복 거부, 중첩 객체 금지.
 - 파싱: 중복 키를 감지하는 엄격 파서 사용, 추가·누락 필드 거부, 크기 상한 4 KiB(D 는 8 KiB).
 - 해시 `*_sha` = SHA-256( 도메인 `<스키마>-digest` 로 `sig` 포함 전체를 같은 규칙으로 직렬화 ).
-- 키 식별: `*_key_fpr` = 기존 `spkiFpr`(SPKI DER SHA-256). Kp 공개키는 D 안의 `sub_key_spki`(base64 DER) 필드로 운반하고 `sub_key_fpr` 과 일치 검사. R 공개키는 설치 시 고정.
+- 키 식별: `sub_key_fpr`·`key_fpr` = 기존 `spkiFpr`(SPKI DER SHA-256). `root_key_fpr` = SHA-256(SSH 공개키 wire blob) hex — R 은 SSH 키(sk 키는 SPKI 표현이 없음). (구현 코드 L2 지적으로 v0.4 정정) Kp 공개키는 D 안의 `sub_key_spki`(base64 DER) 필드로 운반하고 `sub_key_fpr` 과 일치 검사. R 공개키는 설치 시 고정.
 
 ### 2.3 위임서 D `maia.delegation.v1`
 필드 순서: `schema, delegation_id, project, route, repo, root_key_fpr, sub_key_fpr, sub_key_spki, kinds, write_globs, deny, max_tasks, max_tasks_per_day, l2_policy_min, revocation_seq, revocation_head_sha, policy_version, issued_at, expires_at, sig` · 서명 도메인 `maia.delegation-sig.v1`(R).

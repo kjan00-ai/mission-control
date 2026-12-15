@@ -3,7 +3,8 @@
 // 이 모듈은 순수 검증만 한다: 파일·원장 쓰기, 네트워크, 키 생성 없음. 모든 함수는 { ok:true, ... } | { ok:false, reason } (fail-closed).
 //   - 정규 직렬화(§2.2): JSON.stringify({domain, v:[[필드,값],...]}), 고정 필드 순서, sig 제외. 값 = NFC 문자열 | 0 이상 정수 | 정렬·중복 없는 문자열 배열.
 //   - 엄격 파서: 평면 객체만, 중복 키·추가/누락 필드·부동소수·중첩 객체 거부.
-//   - 루트 키 R(대표, PC 밖 장치): SSHSIG(ssh-ed25519 또는 sk-ssh-ed25519@openssh.com, 후자는 사용자 접촉 플래그 필수). 지문 = SHA-256(SSH 공개키 blob) hex, 설치 시 고정.
+//   - 루트 키 R(대표, PC 밖 장치): SSHSIG(ssh-ed25519 또는 sk-ssh-ed25519@openssh.com, 후자는 사용자 접촉 플래그 필수). 지문 = SHA-256(SSH 공개키 blob) hex(사양 §2.2 — sk 키는 SPKI 가 없다), 설치 시 고정.
+//     Kp 지문만 SPKI DER SHA-256.
 //   - 하위 키 Kp(프로젝트별): 원시 Ed25519, 공개키는 위임서 D 의 sub_key_spki 로 운반.
 //   - 철회 원장(§2.6): seq 1부터 연속, prev_sha 해시 체인, 항목마다 R 서명. 마지막으로 본 {seq, head} 보다 짧거나 갈라지면 거부(롤백·분기 탐지).
 //   - 수량(§2.5)은 원장 단계 몫이고 여기서는 주어진 집계로 상한만 판정한다.
@@ -22,7 +23,7 @@ const KINDS = Object.freeze({
   'bc-doc-one-v1': Object.freeze({ project: 'BC', l2: 'none', out_dir_rel: 'docs/multiagent/doc-one' }),
   'sf-doc-one-v1': Object.freeze({ project: 'SF', l2: 'none', out_dir_rel: 'docs/multiagent/doc-one' }),
 })
-const L2_ORDER = Object.freeze({ 'none': 0, 'require-l2': 1 })
+const l2Rank = (x) => (x === 'none' ? 0 : x === 'require-l2' ? 1 : -1) // in 연산자 금지(상속 프로퍼티 toString 등 통과 방지)
 
 const D_SCHEMA = 'maia.delegation.v1'
 const D_FIELDS = Object.freeze(['schema', 'delegation_id', 'project', 'route', 'repo', 'root_key_fpr', 'sub_key_fpr', 'sub_key_spki', 'kinds', 'write_globs', 'deny', 'max_tasks', 'max_tasks_per_day', 'l2_policy_min', 'revocation_seq', 'revocation_head_sha', 'policy_version', 'issued_at', 'expires_at', 'sig'])
@@ -37,6 +38,7 @@ const A_INTS = Object.freeze(['issuer_seq'])
 const DOMAIN = Object.freeze({ dSig: 'maia.delegation-sig.v1', dDigest: 'maia.delegation-digest.v1', rSig: 'maia.revocation-sig.v1', rDigest: 'maia.revocation-digest.v1', aSig: 'maia.task-approval-sig.v2', aDigest: 'maia.task-approval-digest.v2' })
 
 const HEX64 = /^[0-9a-f]{64}$/
+const WIN_RESERVED = /^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)(\..*)?$/i // §2.8 Windows 예약 이름(확장자 붙어도 장치)
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 const no = (reason) => ({ ok: false, reason })
@@ -171,7 +173,8 @@ function verifyRevocations(entries, rootFpr, lastSeen) {
       ;(r.target_type === 'delegation' ? revokedDelegations : revokedKeys).add(r.target)
       head = digest(DOMAIN.rDigest, R_FIELDS, r); heads.push(head)
     }
-    if (lastSeen) {
+    if (lastSeen !== null && lastSeen !== undefined) { // 최초 실행 = null 만. false·0·'' 등은 손상 체크포인트
+      if (!isObj(lastSeen)) return no('rev-checkpoint-invalid')
       if (!Number.isSafeInteger(lastSeen.seq) || lastSeen.seq < 0 || !HEX64.test(lastSeen.head || '')) return no('rev-checkpoint-invalid')
       if (entries.length < lastSeen.seq) return no('rev-rollback')
       if (heads[lastSeen.seq] !== lastSeen.head) return no('rev-fork')
@@ -199,7 +202,7 @@ function verifyDelegation(raw, o) {
     if (sub.asymmetricKeyType !== 'ed25519') return no('d-sub-key-type')
     if (sha(sub.export({ type: 'spki', format: 'der' })) !== d.sub_key_fpr) return no('d-sub-fpr')
     // 시간
-    const now = o.now; const is = tsOf(d.issued_at); const ex = tsOf(d.expires_at)
+    const now = o.now; if (!Number.isFinite(now)) return no('d-now'); const is = tsOf(d.issued_at); const ex = tsOf(d.expires_at)
     if (!Number.isFinite(is) || !Number.isFinite(ex) || ex <= is) return no('d-time')
     if (ex - is > LIMITS.MAX_D_MS) return no('d-too-long')
     if (is > now + LIMITS.FUTURE_TOL_MS) return no('d-not-yet')
@@ -210,7 +213,7 @@ function verifyDelegation(raw, o) {
     if (d.write_globs.length === 0) return no('d-globs-empty')
     for (const g of d.write_globs) if (!globOk(g)) return no('d-glob')
     for (const t of d.deny) if (!DENY_TOKENS.includes(t)) return no('d-deny-token')
-    if (!(d.l2_policy_min in L2_ORDER)) return no('d-l2-policy')
+    if (l2Rank(d.l2_policy_min) < 0) return no('d-l2-policy')
     if (d.max_tasks < 1 || d.max_tasks > LIMITS.MAX_TASKS) return no('d-max-tasks')
     if (d.max_tasks_per_day < 1 || d.max_tasks_per_day > LIMITS.MAX_TASKS_PER_DAY || d.max_tasks_per_day > d.max_tasks) return no('d-max-per-day')
     // 철회 최신성
@@ -226,7 +229,7 @@ function verifyDelegation(raw, o) {
 // ---------------- 쓰기 경로 glob(§2.3) — 정규화 전체는 3단계(§2.8) 몫, 여기서는 형식과 일치만 ----------------
 function relOk(p) {
   return typeof p === 'string' && p.length > 0 && p.length <= 256 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p) && !p.includes('\\') && !p.includes(':') && !p.includes('\0') &&
-    p.split('/').every((s) => s !== '' && s !== '.' && s !== '..' && !/[. ]$/.test(s) && !/~\d/.test(s))
+    p.split('/').every((s) => s !== '' && s !== '.' && s !== '..' && !/[. ]$/.test(s) && !/~\d/.test(s) && !WIN_RESERVED.test(s))
 }
 // glob: '**' 는 구간 전체로만(0개 이상 구간), '*' 는 한 구간 안(구분자 제외). 그 외 문자는 그대로.
 function globOk(g) {
@@ -261,7 +264,7 @@ function verifyApproval(raw, dv, o) {
     if (a.repo !== d.repo || !o || a.repo !== o.repo) return no('a-scope-repo') // o.repo = 호출자가 realpath 로 맞춘 실제 저장소(필수)
     if (!d.kinds.includes(a.kind)) return no('a-kind')
     const K = KINDS[a.kind]; if (!K || K.l2 !== 'none') return no('a-kind')
-    if (!(a.l2_policy in L2_ORDER) || L2_ORDER[a.l2_policy] < L2_ORDER[d.l2_policy_min]) return no('a-l2-policy')
+    if (l2Rank(a.l2_policy) < 0 || l2Rank(d.l2_policy_min) < 0 || l2Rank(a.l2_policy) < l2Rank(d.l2_policy_min)) return no('a-l2-policy')
     if (a.l2_policy !== 'none') return no('a-l2-unsupported') // §2.9 영수증 계약 전 require-l2 발급 금지
     if (!relOk(a.output_rel)) return no('a-output-path')
     if (!(a.output_rel.startsWith(K.out_dir_rel + '/') && a.output_rel.indexOf('/', K.out_dir_rel.length + 1) === -1)) return no('a-output-kind') // 종류 경계
@@ -280,6 +283,7 @@ function verifyApproval(raw, dv, o) {
 
 // 수량 상한(§2.5). counts: { total, today } — reserved 이상 전부(종결 포함)를 원장이 센 값. 새 1건을 더해도 상한 이하여야 한다.
 function quotaOk(d, counts) {
+  if (!isObj(d) || !Number.isSafeInteger(d.max_tasks) || !Number.isSafeInteger(d.max_tasks_per_day) || d.max_tasks < 1 || d.max_tasks_per_day < 1) return no('quota-limits')
   if (!isObj(counts) || !Number.isSafeInteger(counts.total) || !Number.isSafeInteger(counts.today) || counts.total < 0 || counts.today < 0) return no('quota-counts')
   if (counts.total + 1 > d.max_tasks) return no('quota-total')
   if (counts.today + 1 > d.max_tasks_per_day) return no('quota-day')

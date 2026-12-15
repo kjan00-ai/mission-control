@@ -266,3 +266,36 @@ test('glob: ** 는 0개 이상 구간, * 는 구간 안', () => {
   assert.ok(!X.globMatch('docs/*.md', 'docs/a/b.md')); assert.ok(!X.globMatch('docs/*.md', 'docsx/a.md'))
   assert.ok(!X.globMatch('docs/a.md', 'docs/aXmd'))
 })
+
+// ---- 코드 L2(2026-12-16) 지적 회귀 ----
+test('L2 회귀: 현재 시각이 수치가 아니면 위임 거부(만료 우회 방지)', () => {
+  const expired = dRaw({ issued_at: iso(NOW - 10 * 24 * H), expires_at: iso(NOW - 4 * 24 * H) })
+  for (const bad of [undefined, NaN, 'nonsense', null]) assert.strictEqual(X.verifyDelegation(expired, { rootFpr: R_FPR, rev: revOf([]), now: bad }).reason, 'd-now', String(bad))
+})
+test('L2 회귀: 상속 프로퍼티 이름의 L2 정책 거부', () => {
+  for (const bad of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) assert.strictEqual(vD(dRaw({ l2_policy_min: bad })).reason, 'd-l2-policy', bad)
+  const dv = goodD(); for (const bad of ['toString', 'constructor']) assert.strictEqual(vA(aRaw(dv, { l2_policy: bad }), dv).reason, 'a-l2-policy', bad)
+})
+test('L2 회귀: 루트 지문 = SSH 공개키 blob SHA-256 (독립 계산: ssh-keygen 출력 기준)', (t) => {
+  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error) { t.skip('ssh-keygen 없음'); return }
+  const d = tmp(); const kf = path.join(d, 'r'); assert.strictEqual(spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', kf]).status, 0)
+  const lf = spawnSync('ssh-keygen', ['-l', '-E', 'sha256', '-f', kf + '.pub'], { encoding: 'utf8' }).stdout // "256 SHA256:<base64 무패딩> ..."
+  const b64 = lf.split(' ')[1].replace(/^SHA256:/, ''); const expectHex = Buffer.from(b64, 'base64').toString('hex')
+  const pb = Buffer.from(fs.readFileSync(kf + '.pub', 'utf8').split(' ')[1], 'base64')
+  assert.strictEqual(X.sshFpr(pb), expectHex)
+})
+test('L2 회귀: 손상 체크포인트(false·0·빈 문자열·배열)는 최초 실행으로 취급하지 않음', () => {
+  for (const bad of [false, 0, '', [], 'x']) assert.strictEqual(X.verifyRevocations([], R_FPR, bad).reason, 'rev-checkpoint-invalid', JSON.stringify(bad))
+  assert.strictEqual(X.verifyRevocations([], R_FPR, null).ok, true)
+  assert.strictEqual(X.verifyRevocations([], R_FPR, undefined).ok, true)
+})
+test('L2 회귀: 수량 상한 누락·비정수 거부', () => {
+  assert.strictEqual(X.quotaOk({}, { total: 999, today: 999 }).reason, 'quota-limits')
+  assert.strictEqual(X.quotaOk({ max_tasks: 5 }, { total: 0, today: 0 }).reason, 'quota-limits')
+  assert.strictEqual(X.quotaOk(null, { total: 0, today: 0 }).reason, 'quota-limits')
+})
+test('L2 회귀: Windows 예약 이름 거부(확장자 포함, 대소문자 무관)', () => {
+  const dv = goodD()
+  for (const n of ['CON.md', 'con.md', 'NUL.md', 'COM1.md', 'lpt9.md', 'AUX.txt.md', 'CONIN$.md']) assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/' + n }), dv).reason, 'a-output-path', n)
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/CONSOLE.md' }), dv).ok, true)
+})
