@@ -241,7 +241,9 @@ function l2Of(it, q, l2Dir, readCompletion) {
   }
   return { state: it.completion.state === 'completed' ? 'not-recorded' : 'not-yet' }
 }
-// 다음 승인 작업: 서명 연결(links/<successor>.json, predecessor_task_id = 이 작업). verifyLink 가 있으면 서명·기간까지 확인, 없으면 '미검증'으로만 표시.
+// 다음 승인 작업: 서명 연결(links/<successor>.json). MC-LIFECYCLE-INTEGRATION-2006: 기존 서명 검증(local-auto.readLink: 신뢰키·서명·기간·project/route)을 통과한 연결만 승인이다.
+//   검증 포트 없음(CLI 신뢰키 미설정) = next-link-unverified(승인 아님). 변조·만료·다른 키·다른 경로 = next-link-invalid.
+//   검증된 연결이라도 이 항목과 교차(다른 선행 ID·다른 세션·선행 종류 불일치)면 next-link-cross(승인 아님).
 function nextOf(it, o, nowMs) {
   if (it.completion.state !== 'completed') return { state: 'not-applicable' }
   if (!o.linksDir) return { state: 'unknown', reason: 'links-not-configured' }
@@ -249,17 +251,22 @@ function nextOf(it, o, nowMs) {
   const hits = []
   for (const n of names) {
     const r = readSmallJson(path.join(o.linksDir, n), 4096); if (!r.rec || r.rec.predecessor_task_id !== it.task_id) continue
-    let verified = null
-    if (o.verifyLink) { const v = o.verifyLink(n); verified = v && v.link ? true : (v && v.reason) || 'invalid' }
-    hits.push({ successor: String(r.rec.successor_request_id || n.slice(0, -5)), verified })
+    hits.push(n)
   }
   if (!hits.length) return { state: 'no-next-approved' }
   if (hits.length > 1) return { state: 'next-ambiguous', count: hits.length }
-  const h = hits[0]
-  if (h.verified !== null && h.verified !== true) return { state: 'next-link-invalid', successor: h.successor, reason: String(h.verified).slice(0, 40) }
-  const q = queuePaths(o.base); const out = { successor: h.successor, link_verified: h.verified === true ? true : 'unchecked' }
+  const n = hits[0]; const claimed = n.slice(0, -5)
+  if (typeof o.verifyLink !== 'function') return { state: 'next-link-unverified', successor: claimed, reason: String(o.verifyLinkErr || 'no-verifier').slice(0, 40) }
+  let v; try { v = o.verifyLink(n, nowMs) } catch (e) { v = { reason: 'verify-error' } }
+  if (!v || !isObj(v.link)) return { state: 'next-link-invalid', successor: claimed, reason: String((v && v.reason) || 'invalid').slice(0, 40) }
+  const k = v.link
+  if (k.predecessor_task_id !== it.task_id || k.successor_request_id !== claimed) return { state: 'next-link-cross', successor: claimed, reason: 'link-target' }
+  if (k.session_id !== it.session_id) return { state: 'next-link-cross', successor: claimed, reason: 'link-session' }
+  const pk = k.predecessor_kind || 'turn-end' // v1 = turn-end
+  if ((pk === 'channel-pass') !== (it.kind === 'queue-handoff' && it.completion.end_evidence === 'completion-ledger')) return { state: 'next-link-cross', successor: claimed, reason: 'link-predecessor-kind' }
+  const q = queuePaths(o.base); const out = { successor: k.successor_request_id, link_verified: true }
   if (!q) return { state: 'next-approved', ...out, dispatch: 'unknown' }
-  const at = (d) => { const r = readSmallJson(path.join(d, h.successor + '.json')); return r.rec ? (typeof r.rec.at === 'string' ? r.rec.at : 'present') : r.missing ? null : 'unreadable' }
+  const at = (d) => { const r = readSmallJson(path.join(d, out.successor + '.json')); return r.rec ? (typeof r.rec.at === 'string' ? r.rec.at : 'present') : r.missing ? null : 'unreadable' }
   const stop = at(q.stops); const hold = at(q.hholds); const sent = at(q.hsent); const start = at(q.hstarts) || at(q.toolStarts); const fired = at(q.fired)
   if ([stop, hold, sent, start, fired].includes('unreadable')) return { state: 'unknown', ...out, reason: 'queue-unreadable' }
   if (start) return { state: 'next-started', ...out, started_at: start, dispatched_at: sent }
@@ -269,6 +276,15 @@ function nextOf(it, o, nowMs) {
   if (fired) return { state: 'fired-not-sent', ...out, fired_at: fired }
   return { state: 'next-approved-not-dispatched', ...out }
 }
+// 기존 서명 검증 재사용: { verify(name, nowMs) } | { err }. 신뢰키 경로·지문·승인 폴더 규칙은 channel-delivery.loadTrust·approvalDirErr 그대로.
+function makeLinkVerifier(f) {
+  const C = require('./channel-delivery.cjs'); const LA = require('./local-auto.cjs')
+  if (!f || typeof f.approvalDir !== 'string') return { err: 'approval-dir-missing' }
+  const dir = LA.linksDir(f.approvalDir)
+  const de = C.approvalDirErr(dir, f.base); if (de) return { err: de }
+  const tr = C.loadTrust(f.trustKey, f.trustFpr, f.base, f.approvalDir); if (tr.err) return { err: tr.err }
+  return { linksDir: dir, verify: (name, nowMs) => LA.readLink(dir, name, tr.trust, nowMs) }
+}
 
 // ---------------- 단계 요약(우선순위 고정) ----------------
 function phaseOf(it, nowMs, liveness) {
@@ -277,7 +293,7 @@ function phaseOf(it, nowMs, liveness) {
     const l2 = it.l2.state; const n = it.next.state
     if (['fail', 'recorded-fail', 'invalid'].includes(l2)) return 'verify-failed'
     if (n === 'next-started') return 'next-started'
-    if (['dispatched-not-started', 'dispatched-awaiting-start', 'fired-not-sent', 'next-stopped', 'next-held', 'next-approved-not-dispatched', 'next-approved', 'no-next-approved', 'next-ambiguous', 'next-link-invalid'].includes(n)) return n
+    if (['dispatched-not-started', 'dispatched-awaiting-start', 'fired-not-sent', 'next-stopped', 'next-held', 'next-approved-not-dispatched', 'next-approved', 'no-next-approved', 'next-ambiguous', 'next-link-invalid', 'next-link-unverified', 'next-link-cross'].includes(n)) return n
     return 'completed'
   }
   if (c === 'rejected' || c === 'ambiguous' || c === 'ledger-turn-mismatch') return 'completion-' + c
@@ -359,6 +375,49 @@ function livenessOf(regDir, sid, probe) {
   return { state: 'not-registered' }
 }
 
+// MC-LIFECYCLE-INTEGRATION-2006: Windows 경로 생존. 검증된 검사만 재사용한다 —
+//   등록 파일(sessionId 정확히 1개·route cwd) → route-profile.winProcEvidence(pidDomain=win32:<host>·FILETIME procStart·pid 생존·세션 파이프)
+//   → CIM Win32_Process(pid 의 이름·생성 시각) 를 tools-win channel-procs-win.sameStart(procStart ↔ CIM 생성 시각)로 대조.
+//   alive = 셋 다 통과. off = CIM 이 그 pid 를 못 찾음 또는 같은 pid 가 다른 시각에 생성됨(재사용 = 원래 세션은 꺼짐). 그 밖 = unknown(사유).
+// w: { route, regEntries:[{pid, ...registry json}], procDir(주입 가능), cimOf(pid)→[{pid,name,ft}]|null, sameStart }
+function winLivenessOf(w, sid) {
+  const unk = (reason) => ({ state: 'unknown', reason })
+  if (!w || typeof w.sameStart !== 'function') return unk('win-tools-missing')
+  let RP; try { RP = require('./route-profile.cjs').make(w.route, 'win32') } catch (e) { return unk('route-invalid') }
+  const regs = (w.regEntries || []).filter((j) => isObj(j) && j.sessionId === sid)
+  if (!regs.length) return unk('not-registered')
+  if (regs.length > 1) return unk('registry-ambiguous')
+  const j = regs[0]
+  if (!Number.isInteger(j.pid) || j.pid <= 0) return unk('registry-pid')
+  if (!RP.samePath(j.cwd, RP.cwd)) return unk('registry-cwd')
+  let procs; try { procs = w.cimOf(j.pid) } catch (e) { procs = null }
+  if (!Array.isArray(procs)) return unk('cim-unavailable')
+  const ps = procs.filter((p) => isObj(p) && Number(p.pid) === j.pid)
+  if (ps.length > 1) return unk('cim-ambiguous')
+  if (!ps.length) return { state: 'off', reason: 'cim-pid-absent', proc_gen: `${j.pid}:${j.procStart}` }
+  const p = ps[0]
+  if (!w.sameStart(j.procStart, p.ft)) return { state: 'off', reason: 'pid-reused', proc_gen: `${j.pid}:${j.procStart}` }
+  if (!/^claude(\.exe)?$/i.test(String(p.name || ''))) return unk('cim-name')
+  const ev = RP.winProcEvidence(w.procDir, j.pid, j)
+  if (!ev.ok) return unk('evidence-' + String(ev.reason || 'failed').slice(0, 30))
+  return { state: 'alive', proc_gen: `${j.pid}:${j.procStart}` }
+}
+// 실제 Windows 호스트용 포트(읽기 전용): 등록 파일 목록·CIM 1건 조회. 비 Windows 호스트 = null(→ unknown).
+function winHostPorts(route, regDir, toolsDir) {
+  if (process.platform !== 'win32') return null
+  let X; try { X = require(path.join(toolsDir, 'channel-procs-win.cjs')) } catch (e) { return { route, sameStart: null } }
+  const regEntries = []
+  try { for (const n of fs.readdirSync(regDir).filter((x) => /^\d+\.json$/.test(x))) { const r = readSmallJson(path.join(regDir, n), 16384); if (r.rec) regEntries.push(r.rec) } } catch (e) {}
+  const cimOf = (pid) => {
+    const ps = `Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; name=$_.Name; ft=[string]$_.CreationDate.ToFileTimeUtc() } } | ConvertTo-Json -Compress`
+    const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    if (r.status !== 0) return null
+    const t = (r.stdout || '').trim(); if (!t) return []
+    try { const j = JSON.parse(t); return Array.isArray(j) ? j : [j] } catch (e) { return null }
+  }
+  return { route, regEntries, procDir: require('./route-profile.cjs').PIPE_DIR, cimOf, sameStart: X.sameStart }
+}
+
 // ---------------- tick: 한 번 대조 → 영속 ----------------
 // o: { stateDir, txDir, sessions:[sid], project, cwd, winStopBridge, base, linksDir, receiptsDir, l2Dir, regDir, endEvidence, verifyCommit, verifyLink, readCompletion, procProbe }
 function tick(o, nowMs) {
@@ -387,7 +446,7 @@ function tick(o, nowMs) {
       }
       const ch = fileChange(prev, idn)
       if (['truncated', 'replaced', 'rewritten'].includes(ch)) out.issues.push({ session_id: sid, issue: 'transcript-' + ch })
-      const live = livenessOf(o.regDir, sid, o.procProbe)
+      const live = o.win ? winLivenessOf(o.win, sid) : livenessOf(o.regDir, sid, o.procProbe)
       if (prev && prev.proc_gen && live.proc_gen && prev.proc_gen !== live.proc_gen) out.issues.push({ session_id: sid, issue: 'session-restarted' })
       const d = deriveSession(readEntries(file), sid, o)
       ncp.files[sid] = { dev: idn.dev, ino: idn.ino, size: idn.size, mtime_ms: idn.mtime_ms, head_sha: idn.head_sha, end_tail_sha: idn.tail_sha, partial_tail: idn.partial_tail, proc_gen: live.proc_gen || (prev && prev.proc_gen) || null, change: ch, items: d.items.length, at: iso(nowMs) }
@@ -501,7 +560,7 @@ function makeReceipt(f, text, nowMs) {
   return { schema: RECEIPT_SCHEMA, task_id: f.task, session_id: f.session, mode: f.mode, transport: f.transport, prompt_sha: sha(text), sent_at: iso(nowMs) }
 }
 
-module.exports = { SCHEMA, RECEIPT_SCHEMA, ENABLE_ENV, LIMITS, classifyPrompt, judgeTurn, deriveSession, completionOf, provenanceOf, readReceipts, queuePaths, l2Of, nextOf, phaseOf, fileIdentity, fileChange, livenessOf, tick, status, makeReceipt, itemKey }
+module.exports = { makeLinkVerifier, winLivenessOf, winHostPorts, SCHEMA, RECEIPT_SCHEMA, ENABLE_ENV, LIMITS, classifyPrompt, judgeTurn, deriveSession, completionOf, provenanceOf, readReceipts, queuePaths, l2Of, nextOf, phaseOf, fileIdentity, fileChange, livenessOf, tick, status, makeReceipt, itemKey }
 
 // ---------------- CLI ----------------
 // tick   : MAIA_LIFECYCLE_ENABLE=1 node lifecycle.cjs tick --state-dir D --tx-dir D --session SID [--session SID2] [--project MC] [--cwd C] [--win-stop-bridge]
@@ -518,8 +577,13 @@ if (require.main === module) {
   const build = () => {
     const W = require('./wake-auto.cjs'); const B = require('./handoff-bus.cjs')
     const repos = opts('--repo').map(abs).filter(Boolean)
-    return { stateDir: abs(opt('--state-dir')), txDir: abs(opt('--tx-dir')), sessions: opts('--session'), project: opt('--project') || 'MC', cwd: opt('--cwd') || W.MC_CWD, winStopBridge: a.includes('--win-stop-bridge'),
-      base: abs(opt('--base')), linksDir: abs(opt('--links-dir')), receiptsDir: abs(opt('--receipts-dir')), l2Dir: abs(opt('--l2-dir')), regDir: abs(opt('--reg-dir')) || path.join(os.homedir(), '.claude', 'sessions'),
+    const C = require('./channel-delivery.cjs')
+    const ap = abs(opt('--approval-dir')); let vf = null
+    if (ap) vf = makeLinkVerifier({ approvalDir: ap, base: abs(opt('--base')), trustKey: abs(opt('--trust-key')) || process.env[C.TRUST_KEY_ENV], trustFpr: opt('--trust-fpr') || process.env[C.TRUST_FPR_ENV] })
+    const winRoute = opt('--win-route')
+    const win = winRoute ? (winHostPorts(winRoute, abs(opt('--reg-dir')) || path.join(os.homedir(), '.claude', 'sessions'), abs(opt('--win-tools')) || '') || { route: winRoute, sameStart: null }) : null
+    return { win, verifyLink: vf && vf.verify ? vf.verify : undefined, verifyLinkErr: vf ? vf.err : 'approval-dir-not-set', stateDir: abs(opt('--state-dir')), txDir: abs(opt('--tx-dir')), sessions: opts('--session'), project: opt('--project') || 'MC', cwd: opt('--cwd') || W.MC_CWD, winStopBridge: a.includes('--win-stop-bridge'),
+      base: abs(opt('--base')), linksDir: ap ? path.join(ap, 'links') : abs(opt('--links-dir')), receiptsDir: abs(opt('--receipts-dir')), l2Dir: abs(opt('--l2-dir')), regDir: abs(opt('--reg-dir')) || path.join(os.homedir(), '.claude', 'sessions'),
       readCompletion: abs(opt('--base')) ? (id) => require('./channel-delivery.cjs').readCompletion(abs(opt('--base')), id) : undefined,
       endEvidence: W.endEvidence, verifyCommit: repos.length ? (c) => repos.some((r) => B.verifyCommit(r, c)) : null }
   }

@@ -60,14 +60,29 @@ function env(t) {
   const d = { root, stateDir: path.join(root, 'state'), txDir: path.join(root, 'tx'), receiptsDir: path.join(root, 'receipts'), base: path.join(root, 'base'), linksDir: path.join(root, 'approval', 'links'), l2Dir: path.join(root, 'l2'), regDir: path.join(root, 'reg') }
   for (const k of ['txDir', 'receiptsDir', 'linksDir', 'l2Dir', 'regDir']) fs.mkdirSync(d[k], { recursive: true })
   for (const s of ['handoff/sent', 'handoff/starts', 'handoff/holds', 'visible/completions', 'visible/auto/fired', 'visible/auto/stops', 'visible/auto/tool-starts']) fs.mkdirSync(path.join(d.base, s), { recursive: true })
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  // 신뢰키(대표님 장전 키 대역) — 승인·기준 폴더 밖
+  const kp = require('crypto').generateKeyPairSync('ed25519'); const kdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc1946-key-'))
+  d.trustKey = path.join(kdir, 'k.pem'); fs.writeFileSync(d.trustKey, kp.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 })
+  d.priv = kp.privateKey; d.fpr = require('./channel-delivery.cjs').spkiFpr(kp.publicKey); d.approvalDir = path.join(root, 'approval')
+  d.vf = LC.makeLinkVerifier({ approvalDir: d.approvalDir, base: d.base, trustKey: d.trustKey, trustFpr: d.fpr })
+  assert.ok(d.vf.verify, 'verifier ' + d.vf.err)
+  t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(kdir, { recursive: true, force: true }) })
   return d
 }
+// 서명 연결(기존 local-auto 형식). x: 필드 덮어쓰기, signer: 다른 키
+const LA = require('./local-auto.cjs')
+function sign(d, succ, pred, sid, x, signer) {
+  const k = { schema: LA.LINK_SCHEMA, project: 'MC', route: 'MC_DESKTOP', session_id: sid, predecessor_task_id: pred, successor_request_id: succ, successor_request_sha: 'f'.repeat(64),
+    approved_at: '2026-12-15T08:00:00.000Z', expires_at: '2026-12-16T04:00:00.000Z', key_fpr: d.fpr, ...(x || {}) }
+  k.sig = require('crypto').sign(null, LA.linkPayload(k), signer || d.priv).toString('base64')
+  fs.writeFileSync(path.join(d.linksDir, succ + '.json'), JSON.stringify(k), { mode: 0o600 }); return k
+}
+const NX = 'MC-LIVE-20261215T084210-aaaaaa'; const LA_ = 'MC-LIVE-20261215T140000-aaaaa1'; const LB = 'MC-LIVE-20261215T140000-bbbbb2'; const LC_ = 'MC-LIVE-20261215T140000-ccccc3'
 const writeTx = (d, sid, recs) => fs.writeFileSync(path.join(d.txDir, sid + '.jsonl'), recs.map((x) => JSON.stringify(x)).join('\n') + '\n')
 const wjson = (f, o) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(o)) }
 const sha = (s) => require('crypto').createHash('sha256').update(s).digest('hex')
 const receipt = (d, name, r) => wjson(path.join(d.receiptsDir, name + '.json'), { schema: LC.RECEIPT_SCHEMA, ...r })
-const opts = (d, sessions, x) => ({ stateDir: d.stateDir, txDir: d.txDir, sessions, project: 'MC', cwd: CWD, base: d.base, linksDir: d.linksDir, receiptsDir: d.receiptsDir, l2Dir: d.l2Dir, regDir: d.regDir, endEvidence: W.endEvidence, verifyCommit: (c) => c === C40('a') || c === C40('b'), ...(x || {}) })
+const opts = (d, sessions, x) => ({ stateDir: d.stateDir, txDir: d.txDir, sessions, project: 'MC', cwd: CWD, base: d.base, linksDir: d.linksDir, receiptsDir: d.receiptsDir, l2Dir: d.l2Dir, regDir: d.regDir, verifyLink: d.vf.verify, endEvidence: W.endEvidence, verifyCommit: (c) => c === C40('a') || c === C40('b'), ...(x || {}) })
 const item = (r, task) => r.items.find((x) => x.task_id === task)
 const T_END = (r) => Date.parse(r.t) + 60 * 1000
 
@@ -91,14 +106,14 @@ test('17:42 자동 배정 정상 흐름: RC 세션 시작 모양·영수증 auto
   const p = realPrompt(r)
   writeTx(d, r.sid, [...autoPrelude(r.sid), ...fullTurn(r.sid, p, r.t, r.task, C40('b'))])
   receipt(d, 'r1742', { task_id: r.task, session_id: r.sid, mode: 'auto', transport: 'rc', prompt_sha: sha(labelText(r.task)), sent_at: '2026-12-15T08:41:43.900Z' })
-  wjson(path.join(d.linksDir, 'MC-NEXT-1.json'), { predecessor_task_id: r.task, successor_request_id: 'MC-NEXT-1' })
-  wjson(path.join(d.base, 'handoff/sent/MC-NEXT-1.json'), { request_id: 'MC-NEXT-1', nonce: 'n', at: '2026-12-15T08:42:10Z' })
+  sign(d, NX, r.task, r.sid)
+  wjson(path.join(d.base, 'handoff/sent/' + NX + '.json'), { request_id: 'MC-NEXT-1', nonce: 'n', at: '2026-12-15T08:42:10Z' })
   const o = opts(d, [r.sid])
   let it = item(LC.tick(o, T_END(r)), r.task)
-  assert.deepStrictEqual([it.provenance, it.transport, it.phase, it.successor], ['auto', 'rc', 'dispatched-awaiting-start', 'MC-NEXT-1'])
+  assert.deepStrictEqual([it.provenance, it.transport, it.phase, it.successor], ['auto', 'rc', 'dispatched-awaiting-start', NX])
   it = item(LC.tick(o, T_END(r) + 20 * 60 * 1000), r.task)
   assert.strictEqual(it.phase, 'dispatched-not-started') // 발송 후 시작 없음
-  wjson(path.join(d.base, 'handoff/starts/MC-NEXT-1.json'), { request_id: 'MC-NEXT-1', at: '2026-12-15T09:05:00Z' })
+  wjson(path.join(d.base, 'handoff/starts/' + NX + '.json'), { request_id: 'MC-NEXT-1', at: '2026-12-15T09:05:00Z' })
   it = item(LC.tick(o, T_END(r) + 21 * 60 * 1000), r.task)
   assert.strictEqual(it.phase, 'next-started')
 })
@@ -228,14 +243,12 @@ test('L2·다음 작업 상태: 큐 원장 PASS/FAIL, 직접 항목 L2 메타 FA
   assert.deepStrictEqual([item(out, 'MC-D-2').l2, item(out, 'MC-D-2').phase], ['recorded-fail', 'verify-failed'])
   wjson(path.join(d.base, 'visible/completions/MC-Q-1.json'), { request_id: 'MC-Q-1', verdict: 'PASS' })
   fs.unlinkSync(path.join(d.l2Dir, 'MC-D-2.json'))
-  wjson(path.join(d.linksDir, 'A.json'), { predecessor_task_id: 'MC-D-2', successor_request_id: 'A' })
-  wjson(path.join(d.linksDir, 'B.json'), { predecessor_task_id: 'MC-D-2', successor_request_id: 'B' })
-  wjson(path.join(d.linksDir, 'C.json'), { predecessor_task_id: 'MC-Q-1', successor_request_id: 'C' })
+  sign(d, LA_, 'MC-D-2', sid); sign(d, LB, 'MC-D-2', sid); sign(d, LC_, 'MC-Q-1', sid)
   out = LC.tick(opts(d, [sid]), now)
   assert.strictEqual(item(out, 'MC-D-2').phase, 'next-ambiguous')
   assert.strictEqual(item(out, 'MC-Q-1').phase, 'next-approved-not-dispatched')
-  wjson(path.join(d.base, 'visible/auto/fired/C.json'), { at: t0 }); assert.strictEqual(item(LC.tick(opts(d, [sid]), now), 'MC-Q-1').phase, 'fired-not-sent')
-  wjson(path.join(d.base, 'visible/auto/stops/C.json'), { reason: 'restart-before-dispatch', at: t0 }); assert.strictEqual(item(LC.tick(opts(d, [sid]), now), 'MC-Q-1').phase, 'next-stopped')
+  wjson(path.join(d.base, 'visible/auto/fired/' + LC_ + '.json'), { at: t0 }); assert.strictEqual(item(LC.tick(opts(d, [sid]), now), 'MC-Q-1').phase, 'fired-not-sent')
+  wjson(path.join(d.base, 'visible/auto/stops/' + LC_ + '.json'), { reason: 'restart-before-dispatch', at: t0 }); assert.strictEqual(item(LC.tick(opts(d, [sid]), now), 'MC-Q-1').phase, 'next-stopped')
   // 서명 검증 포트가 거부하면 승인 아님
   out = LC.tick(opts(d, [sid], { verifyLink: () => ({ reason: 'link-sig-invalid' }) }), now)
   assert.strictEqual(item(out, 'MC-Q-1').phase, 'next-link-invalid')
@@ -244,7 +257,7 @@ test('L2·다음 작업 상태: 큐 원장 PASS/FAIL, 직접 항목 L2 메타 FA
 test('관측 전용: 큐·승인·영수증 폴더는 그대로, 상태 폴더에 원문 없음', (t) => {
   const d = env(t); const r = REAL.auto1742
   writeTx(d, r.sid, [...autoPrelude(r.sid), ...fullTurn(r.sid, realPrompt(r), r.t, r.task, C40('b'))])
-  wjson(path.join(d.linksDir, 'MC-NEXT-1.json'), { predecessor_task_id: r.task, successor_request_id: 'MC-NEXT-1' })
+  sign(d, NX, r.task, r.sid)
   const snap = (dir) => { const o = {}; const walk = (p) => { for (const n of fs.readdirSync(p)) { const f = path.join(p, n); const st = fs.statSync(f); if (st.isDirectory()) walk(f); else o[path.relative(dir, f)] = [st.size, st.mtimeMs] } }; walk(dir); return JSON.stringify(o) }
   const before = [d.base, path.dirname(d.linksDir), d.receiptsDir, d.txDir].map(snap)
   LC.tick(opts(d, [r.sid]), T_END(r)); LC.tick(opts(d, [r.sid]), T_END(r) + 1)
@@ -320,4 +333,89 @@ test('중단 뒤 같은 작업 재지시 = resend(중복 아님), 진행 중에 
   writeTx(d, sid2, [q1, asst(sid2, at(t0, 1), q1.uuid, [{ type: 'tool_use', id: 'tz', name: 'Bash', input: {} }], 'tool_use'), prompt(sid2, at(t0, 5), labelText('T-DP'))])
   out = LC.tick(opts(d, [sid2]), Date.parse(t0) + 60000)
   assert.strictEqual(out.items.filter((x) => x.task_id === 'T-DP')[1].phase, 'duplicate')
+})
+
+// ---------- MC-LIFECYCLE-INTEGRATION-2006 ① 기존 서명 검증 재사용 ----------
+test('연결 승인 = 기존 서명 검증 통과뿐: 미검증·변조·만료·다른 키·다른 경로/프로젝트·다른 세션·선행 종류 교차는 승인 아님', (t) => {
+  const d = env(t); const r = REAL.direct1927
+  writeTx(d, r.sid, fullTurn(r.sid, realPrompt(r), r.t, r.task, C40('a')))
+  const now = T_END(r); const ph = (x) => item(LC.tick(opts(d, [r.sid], x), now), r.task)
+  sign(d, NX, r.task, r.sid)
+  assert.strictEqual(ph().phase, 'next-approved-not-dispatched')
+  assert.deepStrictEqual([ph({ verifyLink: undefined }).phase, ph({ verifyLink: undefined }).next], ['next-link-unverified', 'next-link-unverified']) // CLI 신뢰키 미설정
+  const k = JSON.parse(fs.readFileSync(path.join(d.linksDir, NX + '.json'), 'utf8'))
+  fs.writeFileSync(path.join(d.linksDir, NX + '.json'), JSON.stringify({ ...k, session_id: uid() })) // 서명 뒤 변조
+  assert.strictEqual(ph().phase, 'next-link-invalid')
+  const cases = [
+    [{ expires_at: '2026-12-15T10:00:00.000Z', approved_at: '2026-12-15T09:00:00.000Z' }, null, 'next-link-invalid'], // 만료
+    [{}, require('crypto').generateKeyPairSync('ed25519').privateKey, 'next-link-invalid'], // 다른 키 서명
+    [{ project: 'AIV', route: 'AIV_DESKTOP' }, null, 'next-link-invalid'], // 다른 경로·프로젝트
+  ]
+  for (const [x, signer, want] of cases) { sign(d, NX, r.task, r.sid, x, signer); assert.strictEqual(ph().phase, want, JSON.stringify(x)) }
+  sign(d, NX, r.task, uid()); assert.deepStrictEqual([ph().phase, ph().next], ['next-link-cross', 'next-link-cross']) // 서명은 맞지만 다른 세션
+  // 직접 항목(턴 표지 완료)에 channel-pass 연결 = 선행 종류 교차
+  sign(d, NX, r.task, r.sid, { schema: LA.LINK2_SCHEMA, predecessor_kind: 'channel-pass' })
+  assert.strictEqual(ph().phase, 'next-link-invalid') // channel-pass 는 선행이 큐 요청 ID 여야 한다(기존 readLink 거부)
+})
+
+test('큐 원장 완료 항목: turn-end 연결은 교차, channel-pass(v2) 서명 연결만 승인', (t) => {
+  const d = env(t); const t0 = '2026-12-15T15:00:00.000Z'; const sid = uid(); const Q = 'MC-LIVE-20261215T150000-abcdef'
+  const q = prompt(sid, t0, `<channel source="mc-queue" request="${Q}">\nMAIA-HANDOFF ${Q} nonce0009\n${RAW}\n</channel>`, { origin: { kind: 'channel', server: 'mc-queue' }, promptSource: 'system', isMeta: true })
+  const recs = fullTurn(sid, q, t0, Q, C40('a'), { noMarker: true }); writeTx(d, sid, recs)
+  wjson(path.join(d.base, 'handoff/sent/' + Q + '.json'), { request_id: Q, nonce: 'nonce0009', at: t0 })
+  wjson(path.join(d.base, 'visible/completions/' + Q + '.json'), { request_id: Q, verdict: 'PASS', done_at: at(t0, 5), evidence: { turn_end_uuid: recs[4].uuid } })
+  const now = Date.parse(t0) + 60000; const ph = () => item(LC.tick(opts(d, [sid]), now), Q)
+  sign(d, LC_, Q, sid); assert.deepStrictEqual([ph().phase, ph().completion], ['next-link-cross', 'completed'])
+  sign(d, LC_, Q, sid, { schema: LA.LINK2_SCHEMA, predecessor_kind: 'channel-pass' }); assert.strictEqual(ph().phase, 'next-approved-not-dispatched')
+})
+
+test('CLI: --approval-dir + 신뢰키면 서명 검증, 신뢰키 지문 불일치·미설정이면 next-link-unverified', (t) => {
+  const d = env(t); const r = REAL.direct1927
+  writeTx(d, r.sid, fullTurn(r.sid, realPrompt(r), r.t, r.task, C40('a')))
+  sign(d, NX, r.task, r.sid, { expires_at: '2027-12-01T00:00:00.000Z', approved_at: new Date(Date.now() - 60000).toISOString() })
+  const k = JSON.parse(fs.readFileSync(path.join(d.linksDir, NX + '.json'), 'utf8'))
+  k.expires_at = new Date(Date.now() + 3600e3).toISOString(); k.sig = require('crypto').sign(null, LA.linkPayload(k), d.priv).toString('base64'); fs.writeFileSync(path.join(d.linksDir, NX + '.json'), JSON.stringify(k))
+  const cli = path.join(__dirname, 'lifecycle.cjs')
+  const run = (extra) => { const x = spawnSync(process.execPath, [cli, 'tick', '--state-dir', d.stateDir, '--tx-dir', d.txDir, '--session', r.sid, '--reg-dir', d.regDir, '--repo', '/nonexistent', ...extra], { encoding: 'utf8', env: { ...process.env, MAIA_LIFECYCLE_ENABLE: '1', MC_QUEUE_VISIBLE_TRUST_KEY: '', MC_QUEUE_VISIBLE_TRUST_FPR: '' } }); return JSON.parse(x.stdout) }
+  // 커밋 확인 저장소가 없으면 artifact=commit-unknown 이지만 완료 판정은 표지+연결 턴 종료(산출물 상태는 따로 보고)
+  let o = run(['--approval-dir', d.approvalDir, '--base', d.base, '--trust-key', d.trustKey, '--trust-fpr', d.fpr])
+  assert.strictEqual(o.items[0].next, 'next-approved-not-dispatched')
+  o = run(['--approval-dir', d.approvalDir, '--base', d.base, '--trust-key', d.trustKey, '--trust-fpr', '0'.repeat(64)])
+  assert.strictEqual(o.items[0].next, 'next-link-unverified')
+  o = run(['--links-dir', d.linksDir])
+  assert.strictEqual(o.items[0].next, 'next-link-unverified')
+})
+
+// ---------- ③ Windows 생존(검증된 검사 재사용) ----------
+const WIN_TOOLS = process.env.MC_WIN_TOOLS || '/home/bestconsulting/mc-queue-aivmd-20261215/tools-win'
+let X = null; try { X = require(path.join(WIN_TOOLS, 'channel-procs-win.cjs')) } catch (e) { X = null }
+test('Windows 생존: 등록·winProcEvidence·CIM 생성 시각 모두 맞아야 alive, CIM 부재·pid 재사용 = off, 그 밖 = unknown', { skip: !X && 'tools-win 없음' }, () => {
+  const SID = '2350beb9-41dd-4136-bdc8-54e6610c5493'; const PIPE = 'LOCAL\\cc-msg-' + 'a'.repeat(32)
+  const reg = { pid: 4321, sessionId: SID, cwd: 'D:\\Projects\\Ai-Insight\\AIV-SYSTEM', procStart: '134100000000000000', pidDomain: 'win32:tenbillion', messagingSocketPath: '\\\\.\\pipe\\' + PIPE, name: 'AIV_DESKTOP', kind: 'interactive' }
+  const procDir = { hostname: () => 'TENBILLION', kill: () => true, pipes: () => [PIPE] }
+  const base = (x) => ({ route: 'AIV_DESKTOP', regEntries: [reg], procDir, cimOf: () => [{ pid: 4321, name: 'claude.exe', ft: '134100000000000007' }], sameStart: X.sameStart, ...(x || {}) })
+  const L = (x, sid) => LC.winLivenessOf(base(x), sid || SID)
+  assert.deepStrictEqual(L(), { state: 'alive', proc_gen: '4321:134100000000000000' })
+  assert.deepStrictEqual([L({ cimOf: () => [] }).state, L({ cimOf: () => [] }).reason], ['off', 'cim-pid-absent'])
+  assert.deepStrictEqual([L({ cimOf: () => [{ pid: 4321, name: 'claude.exe', ft: '134100000000099999' }] }).state, L({ cimOf: () => [{ pid: 4321, name: 'claude.exe', ft: '134100000000099999' }] }).reason], ['off', 'pid-reused'])
+  const why = (x, sid) => { const r = L(x, sid); assert.strictEqual(r.state, 'unknown'); return r.reason }
+  assert.strictEqual(why({ cimOf: () => null }), 'cim-unavailable')
+  assert.strictEqual(why({ sameStart: undefined }), 'win-tools-missing')
+  assert.strictEqual(why({}, uid()), 'not-registered')
+  assert.strictEqual(why({ regEntries: [reg, { ...reg, pid: 99 }] }), 'registry-ambiguous')
+  assert.strictEqual(why({ regEntries: [{ ...reg, cwd: 'D:\\Projects\\Ai-Insight\\ModuCare' }] }), 'registry-cwd') // 교차 경로
+  assert.strictEqual(why({ route: 'MD_DESKTOP' }), 'registry-cwd')
+  assert.strictEqual(why({ cimOf: () => [{ pid: 4321, name: 'node.exe', ft: '134100000000000007' }] }), 'cim-name')
+  assert.strictEqual(why({ procDir: { ...procDir, pipes: () => [] } }), 'evidence-pipe-absent')
+  assert.strictEqual(why({ procDir: { ...procDir, hostname: () => 'other' } }), 'evidence-pid-domain')
+  assert.strictEqual(why({ route: 'NOPE' }), 'route-invalid')
+})
+test('Windows 생존을 tick 에 연결: off = interrupted-session-off, unknown = 30분 뒤 stale(alive 로 오인 없음)', { skip: !X && 'tools-win 없음' }, (t) => {
+  const d = env(t); const t0 = '2026-12-15T12:00:00.000Z'; const sid = uid()
+  const p = prompt(sid, t0, labelText('T-WIN')); writeTx(d, sid, [p, asst(sid, at(t0, 1), p.uuid, [{ type: 'tool_use', id: 'w', name: 'Bash', input: {} }], 'tool_use')])
+  const reg = { pid: 7, sessionId: sid, cwd: 'D:\\Projects\\Ai-Insight\\AIV-SYSTEM', procStart: '134100000000000000' }
+  const late = Date.parse(t0) + 31 * 60 * 1000
+  const w = (cimOf) => ({ win: { route: 'AIV_DESKTOP', regEntries: [reg], procDir: {}, cimOf, sameStart: X.sameStart } })
+  assert.strictEqual(item(LC.tick(opts(d, [sid], w(() => [])), late), 'T-WIN').phase, 'interrupted-session-off')
+  assert.strictEqual(item(LC.tick(opts(d, [sid], w(() => null)), late), 'T-WIN').phase, 'stale')
 })
