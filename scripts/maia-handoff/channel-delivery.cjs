@@ -652,9 +652,10 @@ async function visibleTick(o) {
   if (!plan) {
     const ad = approvalDirErr(o.approvalDir, o.base); if (ad) return { status: 'held', reason: ad } // 승인 폴더 없음 = 고르지도 않는다
     if (!isObj(o.trust) || !o.trust.key) return { status: 'held', reason: o.trustErr || 'visible-trust-missing' } // 신뢰 검증키 없음 = 발송 0
-    const sel = selectFresh(o, tg.target, nowFn()); if (sel.reason) return { status: 'held', reason: sel.reason }
+    // 선택 포트(MC-LOCAL-AUTO-1622): 기본 = selectFresh. 로컬 자동 배정은 local-auto.linkedSelect(완료 확인된 서명 연결의 다음 요청 1건)로 바꾼다.
+    const sel = (o.select || selectFresh)(o, tg.target, nowFn()); if (sel.reason) return { status: 'held', reason: sel.reason }
     skipped = sel.skipped
-    if (!sel.jobs.length) return { status: 'idle', reason: 'no-approved-visible-request', skipped, skipped_total: sel.skipped_total }
+    if (!sel.jobs.length) return { status: 'idle', reason: sel.idle || 'no-approved-visible-request', skipped, skipped_total: sel.skipped_total }
     const rec = { schema: VPLAN_SCHEMA, policy: sel.policy, jobs: sel.jobs, at: new Date(nowFn()).toISOString() }
     rec.plan_sha = vplanSha(rec)
     const cz = L.probe(path.join(vpaths(o.base).closed, rec.plan_sha + '.json')); if (cz !== false) return { status: 'held', reason: cz === null ? 'visible-plans-unreadable' : 'visible-plan-already-closed', plan_sha: rec.plan_sha }
@@ -721,12 +722,15 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
   const approvalDir = enabled && typeof process.env[APPROVAL_ENV] === 'string' && path.isAbsolute(process.env[APPROVAL_ENV]) ? process.env[APPROVAL_ENV] : null
   const env = (k) => (enabled && typeof process.env[k] === 'string' ? process.env[k] : null)
-  serve({ enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
+  // MC-LOCAL-AUTO-1622: MC_QUEUE_LOCAL_AUTO=1 이면 tick = local-auto.localAutoTick(서명 연결 + 선행 실제 완료로만 선택). 그 밖은 기존 visibleTick 그대로.
+  const LA = enabled && process.env.MC_QUEUE_LOCAL_AUTO === '1' ? require('./local-auto.cjs') : null
+  const repoAllow = LA ? LA.reposFromEnv(process.env[LA.REPOS_ENV]) : null
+  serve({ ...(LA ? { fire: (x) => LA.localAutoTick({ ...x, repoAllow }) } : {}), enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
     logFile: enabled ? path.join(base, 'mc-queue-channel.log') : null })
 }
