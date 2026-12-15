@@ -136,6 +136,12 @@ function drain(o, nowMs, deps) {
       const move = (to) => fs.renameSync(path.join(sub(o, 'pending'), n), path.join(sub(o, to), n))
       const ev = byId.get(id)
       if (!ev) { results.push({ event_id: id, status: 'blocked', reason: 'source-unverified' }); move('blocked'); continue } // 원천 기록이 사라졌거나 검증 실패
+      // stale 기준 = 원본 완료 시각(ev.at). 게시·첫 시도 시각(원장 first_at)이 아니다 → 늦은 첫 전송·늦은 재시도 모두 차단.
+      if (nowMs - Date.parse(ev.at) > W.TTL_MS) {
+        results.push({ event_id: id, status: live ? 'blocked' : 'dry-run', reason: 'source-expired', would_send: live ? undefined : null })
+        if (live) move('blocked')
+        continue
+      }
       const cfg = cfgFor(id)
       if (!live) { const w = W.buildWake(ev, cfg, nowMs); results.push({ event_id: id, status: 'dry-run', would_send: w.ok ? w.body : null, reason: w.ok ? undefined : w.reason }); continue }
       const prev = W.readLedger(sub(o, 'ledger'), id)

@@ -138,6 +138,25 @@ test('응답 유실·응답 불명·게시 전 실패(재연결)·목록 실패�
     assert.match(d.results[0].reason, /^target-check-failed/); assert.equal(posts, 0); assert.equal(S.status(o).pending.length, 1) }
 })
 
+test('stale 기준 = 원본 완료 시각: 늦은 첫 전송·늦은 재시도 차단, dry-run 은 이동 없음', () => {
+  const LATE = Date.parse(AT) + 24 * 3600e3 + 1000 // 완료 +24h+1s (등록 NOW 기준으로는 아직 24h 안)
+  // 늦은 첫 전송: 등록은 TTL 안, 처음 켠 시점이 완료+24h 초과 → gh 호출 0, blocked
+  { const { o, ev } = world(); S.scan(o, NOW); const gh = fakeGh()
+    const dr = S.drain(o, LATE, { env: {}, run: gh.run })
+    assert.deepEqual(dr.results[0], { event_id: ev.event_id, status: 'dry-run', reason: 'source-expired', would_send: null }); assert.equal(S.status(o).pending.length, 1)
+    const d = S.drain(o, LATE, { env: ON, run: gh.run })
+    assert.deepEqual(d.results[0], { event_id: ev.event_id, status: 'blocked', reason: 'source-expired', would_send: undefined })
+    assert.equal(gh.calls.length, 0); assert.deepEqual(S.status(o).blocked, [ev.event_id]) }
+  // 늦은 재시도: 첫 시도 NOW(실패) → 원장 first_at 기준으론 TTL 안이지만 완료+24h 초과 → 재시도 0
+  { const { o, ev } = world(); S.scan(o, NOW); const gh = fakeGh({ postMode: 'fail-before' })
+    S.drain(o, NOW, { env: ON, run: gh.run }); const n = gh.calls.length
+    assert.equal(S.drain(o, LATE, { env: ON, run: gh.run }).results[0].reason, 'source-expired')
+    assert.equal(gh.calls.length, n); assert.equal(gh.posts, 1); assert.deepEqual(S.status(o).blocked, [ev.event_id]) }
+  // 경계: 완료 +24h 정각은 허용
+  { const { o } = world(); S.scan(o, NOW); const gh = fakeGh()
+    assert.equal(S.drain(o, Date.parse(AT) + 24 * 3600e3, { env: ON, run: gh.run }).results[0].status, 'published') }
+})
+
 test('원천 기록이 사라지면 전송하지 않고 blocked', () => {
   const { o, ev, root } = world(); S.scan(o, NOW)
   fs.unlinkSync(path.join(B.areaDir(root, 'live', 'MC'), 'events', ev.event_id + '.json'))
