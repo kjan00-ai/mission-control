@@ -1,7 +1,8 @@
 'use strict'
 // MAIA-A4 단일 원장(ledger.cjs) 표적 변이.
 // 실행: node scripts/maia-handoff/mutation/mutate-ledger.cjs scripts/maia-handoff   (Windows: node.exe 로, 인자는 Windows 경로)
-// 기대(2026-12-16): 검출 38/40. 생존 2 = 등가 — '체크포인트를 중간 줄에도'(중간 줄은 늘 seq=-1·final=no 쌍), '거부 시에도 전부 기록'(줄을 쓰고 commit 없이 거부하는 경로가 현재 없음).
+// 기대(2026-12-16, v0.7 U27 반영): 검출 53/56. 생존 3 = 등가 — 'done 점유 해제'(done 은 반드시 fired 를 거치고 subject-released 가 거부되므로 발사 후 점유 규칙으로 계속 점유), 이전부터의 2건(아래).
+// (v0.6 기준 38/40) 생존 2 = 등가 — '체크포인트를 중간 줄에도'(중간 줄은 늘 seq=-1·final=no 쌍), '거부 시에도 전부 기록'(줄을 쓰고 commit 없이 거부하는 경로가 현재 없음).
 // 표적 변이: 각 변이를 임시 폴더 사본에 적용 → 시험 실행 → 실패하면 '검출'.
 const fs = require('fs'), path = require('path'), os = require('os'), { spawnSync } = require('child_process')
 const SRC = process.argv[2]
@@ -16,8 +17,25 @@ const M = [
   ['정지 무시', "const blocked = (st) => (st.halted ? no('halted', { halt: st.halted }) : ", "const blocked = (st) => (false ? null : "],
   ['철회 차단 무시', ": st.revBlocked ? no('revocation-blocked', { rev: st.revBlocked }) : null)", ": null)"],
   ['신호 중복 허용', "if (st.signals.has(q.signal_id)) { emit('superseded', { signal_id: q.signal_id, return_comment_id: q.return_comment_id }); return no('signal-consumed') }", ''],
-  ['대상 점유 생략', "for (const t of st.tasks.values()) if (t.subject === subj && (t.state === 'done' || !TERMINAL.includes(t.state))) return no('subject-occupied')", ''],
-  ['done 점유 해제', "(t.state === 'done' || !TERMINAL.includes(t.state))", "(!TERMINAL.includes(t.state))"],
+  ['대상 점유 생략', "for (const t of st.tasks.values()) if (t.subject === subj && occupies(t)) return no('subject-occupied')", ''],
+  ['done 점유 해제', "const occupies = (t) => t.state === 'done' || ", "const occupies = (t) => "],
+  // v0.7 §2.5A (U27 원장 측)
+  ['발사 후 실패 점유 유지 생략', " || (t.postFire && !t.subjectReleased)", ''],
+  ['발사 요청 필드 검사 생략', "if (!HEX64.test(req.approval_sha || '') || typeof req.session_id !== 'string' || !ID_RE.test(req.session_id) || !HEX32.test(req.req_nonce || '') || typeof req.permit_id !== 'string' || !ID_RE.test(req.permit_id) || !Number.isFinite(Date.parse(req.not_after))) return no('fire-field')", ''],
+  ['승인 해시 대조 생략', "if (req.approval_sha !== t.approval_sha) return no('approval-mismatch')", ''],
+  ['허가 시한 과거 허용', "if (!(st.now < na) || !(na <= t.expires)) return no('not-after-invalid')", "if (!(na <= t.expires)) return no('not-after-invalid')"],
+  ['허가 시한 승인 만료 뒤 허용', "if (!(st.now < na) || !(na <= t.expires)) return no('not-after-invalid')", "if (!(st.now < na)) return no('not-after-invalid')"],
+  ['미해제 상한 생략', "if (unreleased(st).length >= LIMITS.MAX_UNRELEASED) return no('release-backlog')", ''],
+  ['fired 줄에 허가 필드 누락', "{ session_id: req.session_id, req_nonce: req.req_nonce, permit_id: req.permit_id, not_after: new Date(na).toISOString() }", "{ session_id: req.session_id, not_after: new Date(na).toISOString() }"],
+  ['허가 시한 경과 미확인 전이 생략', " else if (fireStale(st, t)) { emit('transition', { task_id: t.id, to: 'delivery-unconfirmed' }); n++ }", ''],
+  ['허가 유예 5분 없음', "!(st.now < t.notAfter + LIMITS.FIRE_GRACE_MS)", "!(st.now < t.notAfter)"],
+  ['진행 중 세션 해제 허용', "if (!(TERMINAL.includes(t.state) || t.state === 'done' || reason === 'session-gone')) return no('release-too-early', { state: t.state })", ''],
+  ['세션 해제 재생 생략', "case 'session-released': if (t) t.sessionReleased = true; break", "case 'session-released': break"],
+  ['대상 해제 세션 선행 생략', "if (!t.sessionReleased) return no('session-not-released')", ''],
+  ['done 대상 해제 허용', "if (!t.postFire || !['failed', 'expired'].includes(t.state)) return no('subject-not-held', { state: t.state })", ''],
+  ['대표 강제 기록 생략', "by: opts.force === true ? 'owner' : 'manager'", "by: 'manager'"],
+  ['active 에 해제 안 된 종결 제외', "const unreleased = (st) => [...st.tasks.values()].filter((t) => t.postFire && !t.sessionReleased)", "const unreleased = (st) => [...st.tasks.values()].filter((t) => t.postFire && !t.sessionReleased && !TERMINAL.includes(t.state) && t.state !== 'done')"],
+  ['pub-epoch 줄 안 씀', "emit('pub-epoch', { pid: String(process.pid) }); ", ''],
   ['누적 수량 생략', "if (ats.length + 1 > q.max_tasks) return no('quota-total')", ''],
   ['일일 수량 생략', "if (ats.filter((x) => st.now - x < LIMITS.DAY_MS).length + 1 > q.max_tasks_per_day) return no('quota-day')", ''],
   ['issuer_seq 고정', "const issuer_seq = (st.seqByDeleg.get(q.delegation_id) || 0) + 1", "const issuer_seq = 1"],

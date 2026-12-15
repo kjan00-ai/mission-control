@@ -13,7 +13,10 @@ const path = require('path')
 const crypto = require('crypto')
 
 const GENESIS = '0'.repeat(64)
-const LIMITS = Object.freeze({ RESERVE_TTL_MS: 30 * 60 * 1000, UNCONFIRMED_TTL_MS: 72 * 3600 * 1000, DAY_MS: 24 * 3600 * 1000, MAX_LINE: 4096 })
+const LIMITS = Object.freeze({ RESERVE_TTL_MS: 30 * 60 * 1000, UNCONFIRMED_TTL_MS: 72 * 3600 * 1000, DAY_MS: 24 * 3600 * 1000, MAX_LINE: 4096, FIRE_GRACE_MS: 5 * 60 * 1000, MAX_UNRELEASED: 4 })
+// 사양 v0.7 §2.5A: 발사 이후 상태(허가가 나간 작업). 이 상태를 거친 작업은 세션 해제(session-released) 전까지 상태 게시 active 에 남고,
+//   failed·expired 로 닫혀도 대상 점유는 subject-released 전까지 유지된다(§2.5A-G).
+const POST_FIRE = Object.freeze(['fired', 'delivered', 'started', 'delivery-unconfirmed', 'done'])
 const TERMINAL = Object.freeze(['done', 'failed', 'expired', 'revoked'])
 // 허용 전이: 현재 상태 → 다음 상태 목록
 const NEXT = Object.freeze({
@@ -27,6 +30,7 @@ const NEXT = Object.freeze({
 const HALT_FAILS = Object.freeze(['boundary', 'post-check', 'secret'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 const HEX64 = /^[0-9a-f]{64}$/
+const HEX32 = /^[0-9a-f]{32}$/
 const no = (reason, extra) => ({ ok: false, reason, ...(extra || {}) })
 const iso = (ms) => new Date(ms).toISOString()
 const sortObj = (o) => Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]]))
@@ -130,13 +134,24 @@ function replay(lines, now) {
         if (!reservedAt.has(f.delegation_id)) reservedAt.set(f.delegation_id, [])
         reservedAt.get(f.delegation_id).push(Date.parse(x.at))
         break
-      case 'transition': if (t) { t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason } if (f.halt) halted = String(f.halt) || 'halt'; break
+      case 'transition':
+        if (t) {
+          t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason
+          if (f.approval_sha) t.approval_sha = f.approval_sha
+          if (f.end_uuid) t.end_uuid = f.end_uuid
+          if (f.to === 'fired') { t.postFire = true; t.session_id = f.session_id; t.permit_id = f.permit_id; t.notAfter = Date.parse(f.not_after) }
+        }
+        if (f.halt) halted = String(f.halt) || 'halt'; break
+      // §2.5A-G: 해제는 작업 상태 전이가 아닌 별도 이벤트(종결 뒤 전이 금지와 무관). 중복 줄은 플래그라 무해.
+      case 'session-released': if (t) t.sessionReleased = true; break
+      case 'subject-released': if (t) t.subjectReleased = true; break
+      case 'pub-epoch': break
       // 철회 대상은 여러 줄로 나뉠 수 있다. 체크포인트(seq/head)는 마지막 줄에만 있고, 대상 집합은 단조 증가라 중간 중단도 안전.
       case 'revocations-imported': for (const d of f.delegations) revoked.delegations.add(d); for (const k of f.keys) revoked.keys.add(k); if (f.final === 'yes') { revCk = { seq: f.seq, head: f.head }; revBlocked = null } break
       case 'rev-blocked': revBlocked = String(f.reason) || 'rev-blocked'; break
       case 'halt': halted = String(f.reason) || 'halt'; break
       case 'resume': halted = null; break
-      default: break // superseded, lock-recovered, signal-expired: 기록만
+      default: break // superseded, lock-recovered, signal-expired, pub-epoch: 기록만
     }
   }
   return { tasks, signals, seqByDeleg, reservedAt, revoked, revCk, halted, revBlocked, now }
@@ -159,7 +174,7 @@ function openLedger(dir, opts) {
       const L = load(dir, true); if (!L.ok) return L
       const out = []; const emit = (kind, f) => out.push([kind, f])
       if (a.recovered) emit('lock-recovered', { pid: a.recovered.pid, start: String(a.recovered.start) })
-      const st = replay(L.lines, now())
+      const st = replay(L.lines, now()); st.seq = L.lines.length; st.head = L.head
       if (fs.existsSync(P(dir).stop)) st.halted = st.halted || 'stop-file'
       let r; try { r = fn(st, emit) } catch (e) { return no('tx-error') }
       // r.ok 또는 r.commit(거부지만 만료 등 상태 기록이 필요한 경우)이면 전부, 그 밖에는 거부돼도 남길 기록만
@@ -192,6 +207,10 @@ function openLedger(dir, opts) {
   const revokedTask = (st, t) => st.revoked.delegations.has(t.delegation_id) || st.revoked.keys.has(t.sub_key_fpr)
   // 시간 만료는 sweep 에 의존하지 않고 해당 전이에서도 판정해 기록한다(commit).
   const timedOut = (st, t) => (t.state === 'reserved' && st.now - t.stateAt >= LIMITS.RESERVE_TTL_MS) || (t.state === 'issued' && !(st.now < t.expires)) || (t.state === 'delivery-unconfirmed' && st.now - t.stateAt >= LIMITS.UNCONFIRMED_TTL_MS)
+  const fireStale = (st, t) => t.state === 'fired' && !(st.now < t.notAfter + LIMITS.FIRE_GRACE_MS) // §2.5A-E: 허가 시한 + 5분까지 수신 증거 없음
+  const unreleased = (st) => [...st.tasks.values()].filter((t) => t.postFire && !t.sessionReleased)
+  // 대상 점유(§2.5 + §2.5A-G): done·비종결, 또는 발사 이후 실패·만료로 닫혔는데 subject-released 가 없음
+  const occupies = (t) => t.state === 'done' || !TERMINAL.includes(t.state) || (t.postFire && !t.subjectReleased)
   const expireNow = (emit, t) => { emit('transition', { task_id: t.id, to: 'expired' }); return no('expired', { commit: true }) }
   const blocked = (st) => (st.halted ? no('halted', { halt: st.halted }) : st.revBlocked ? no('revocation-blocked', { rev: st.revBlocked }) : null)
 
@@ -208,7 +227,7 @@ function openLedger(dir, opts) {
         if (st.revoked.delegations.has(q.delegation_id) || st.revoked.keys.has(q.sub_key_fpr)) return no('revoked')
         if (st.signals.has(q.signal_id)) { emit('superseded', { signal_id: q.signal_id, return_comment_id: q.return_comment_id }); return no('signal-consumed') }
         const subj = q.subject_kind + '\u0000' + q.subject_id
-        for (const t of st.tasks.values()) if (t.subject === subj && (t.state === 'done' || !TERMINAL.includes(t.state))) return no('subject-occupied')
+        for (const t of st.tasks.values()) if (t.subject === subj && occupies(t)) return no('subject-occupied')
         const ats = st.reservedAt.get(q.delegation_id) || []
         if (ats.length + 1 > q.max_tasks) return no('quota-total')
         if (ats.filter((x) => st.now - x < LIMITS.DAY_MS).length + 1 > q.max_tasks_per_day) return no('quota-day')
@@ -227,20 +246,54 @@ function openLedger(dir, opts) {
       })
     },
     // 발사: 전달 직전. 철회는 같은 잠금 안에서 원장 기준으로 다시 본다(§2.6). 신호 소유권(§2.7-8 전달 시).
-    fire(id, signalId) {
+    // v0.7 §2.5A-C2: 채널의 발사 요청(무서명 주장)을 원장 값과 대조한 뒤에만 fired 줄. req = { approval_sha, session_id, req_nonce, permit_id, not_after }.
+    //   허가는 작업당 1개(fired 는 전이표상 1회). 줄 fsync 뒤에 호출자가 상태 게시 → 허가 게시 순으로 외부에 낸다.
+    fire(id, signalId, req) {
+      req = req || {}
+      if (!HEX64.test(req.approval_sha || '') || typeof req.session_id !== 'string' || !ID_RE.test(req.session_id) || !HEX32.test(req.req_nonce || '') || typeof req.permit_id !== 'string' || !ID_RE.test(req.permit_id) || !Number.isFinite(Date.parse(req.not_after))) return no('fire-field')
       return tx((st, emit) => {
         const b = blocked(st); if (b) return b
         const t = getTask(st, id); if (!t) return no('task-unknown')
         if (revokedTask(st, t)) return no('revoked')
         if (st.signals.get(signalId) !== id || t.signal_id !== signalId) return no('signal-not-owned')
         if (t.state === 'issued' && timedOut(st, t)) return expireNow(emit, t)
-        return move(st, emit, id, 'fired')
+        if (t.state !== 'issued') return no('transition-denied', { from: t.state, to: 'fired' })
+        if (req.approval_sha !== t.approval_sha) return no('approval-mismatch')
+        const na = Date.parse(req.not_after); if (!(st.now < na) || !(na <= t.expires)) return no('not-after-invalid')
+        if (unreleased(st).length >= LIMITS.MAX_UNRELEASED) return no('release-backlog')
+        return move(st, emit, id, 'fired', { session_id: req.session_id, req_nonce: req.req_nonce, permit_id: req.permit_id, not_after: new Date(na).toISOString() })
       })
     },
+    // §2.5A-G 세션 해제: 증거 판정은 호출자(관리기)가 전사로 한다. 원장은 상태만 막는다 —
+    //   종결·done 이면 허용, 진행 중(fired·delivered·started·delivery-unconfirmed)은 세션 소멸(session-gone)일 때만.
+    releaseSession(id, reason) {
+      if (typeof reason !== 'string' || !ID_RE.test(reason)) return no('release-reason')
+      return tx((st, emit) => {
+        const t = getTask(st, id); if (!t) return no('task-unknown'); if (!t.postFire) return no('not-fired')
+        if (t.sessionReleased) return { ok: true, already: true }
+        if (!(TERMINAL.includes(t.state) || t.state === 'done' || reason === 'session-gone')) return no('release-too-early', { state: t.state })
+        emit('session-released', { task_id: id, reason }); return { ok: true }
+      })
+    },
+    // §2.5A-G 대상 해제: 발사 이후 failed·expired 로 닫히고 세션이 해제된 뒤에만. force(대표님 명령)는 세션 미해제면 거부, 기록에 남긴다.
+    releaseSubject(id, opts) {
+      opts = opts || {}
+      return tx((st, emit) => {
+        const t = getTask(st, id); if (!t) return no('task-unknown')
+        if (t.subjectReleased) return { ok: true, already: true }
+        if (!t.postFire || !['failed', 'expired'].includes(t.state)) return no('subject-not-held', { state: t.state })
+        if (!t.sessionReleased) return no('session-not-released')
+        const [kind, sid] = t.subject.split('\u0000')
+        emit('subject-released', { task_id: id, subject_kind: kind, subject_id: sid, by: opts.force === true ? 'owner' : 'manager' }); return { ok: true }
+      })
+    },
+    // §2.5A-B3: 관리기 시작마다 1줄 → 재시작 뒤 ledger_seq 가 반드시 커져 pub_seq=[ledger_seq, n] 이 후퇴하지 않는다.
+    pubEpoch: () => tx((st, emit) => { emit('pub-epoch', { pid: String(process.pid) }); return { ok: true } }),
     delivered: (id) => tx((st, emit) => move(st, emit, id, 'delivered')),
     unconfirmed: (id) => tx((st, emit) => move(st, emit, id, 'delivery-unconfirmed')),
     started: (id) => tx((st, emit) => { const t = getTask(st, id); if (t && t.state === 'delivery-unconfirmed' && timedOut(st, t)) return expireNow(emit, t); return move(st, emit, id, 'started') }),
-    done: (id) => tx((st, emit) => move(st, emit, id, 'done')),
+    // §2.5A-G: 완료 판정에 쓴 턴 끝(end_uuid)을 결합해 두면 해제 시 '그 턴 끝이 여전히 마지막 항목'으로 곧바로 유휴 판정할 수 있다.
+    done: (id, endUuid) => { if (endUuid !== undefined && (typeof endUuid !== 'string' || !ID_RE.test(endUuid))) return no('done-field'); return tx((st, emit) => move(st, emit, id, 'done', endUuid ? { end_uuid: endUuid } : undefined)) },
     fail(id, reason) {
       if (typeof reason !== 'string' || !ID_RE.test(reason)) return no('fail-reason')
       return tx((st, emit) => {
@@ -271,7 +324,7 @@ function openLedger(dir, opts) {
       return tx((st, emit) => {
         let n = 0
         for (const t of st.tasks.values()) {
-          if (timedOut(st, t)) { emit('transition', { task_id: t.id, to: 'expired' }); n++ }
+          if (timedOut(st, t)) { emit('transition', { task_id: t.id, to: 'expired' }); n++ } else if (fireStale(st, t)) { emit('transition', { task_id: t.id, to: 'delivery-unconfirmed' }); n++ }
         }
         return { ok: true, expired: n }
       })
@@ -282,6 +335,9 @@ function openLedger(dir, opts) {
     snapshot: () => tx((st) => ({ ok: true, st })),
     get releaseFailed() { return lastReleaseFailed },
     checkpoint: () => tx((st) => ({ ok: true, seq: st.revCk.seq, head: st.revCk.head })),
+    // §2.5A-B3 상태 게시의 원천(서명·게시는 호출자). active = 세션 미해제 발사 작업, 사전순, 생략 없음(상한은 fire 가 강제).
+    stateView: () => tx((st) => ({ ok: true, ledger_seq: st.seq, ledger_head: st.head, rev_seq: st.revCk.seq, rev_head: st.revCk.head, halted: !!(st.halted || st.revBlocked),
+      active: unreleased(st).map((t) => [t.id, t.session_id, t.approval_sha, t.state].join(':')).sort() })),
   }
 }
 
