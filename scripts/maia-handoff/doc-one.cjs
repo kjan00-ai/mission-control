@@ -1,0 +1,286 @@
+'use strict'
+// MC-DOC-ONE-CAND-2234 — MC 내부 문서 작성 1건(후보·라이브러리 전용). 사전에 고정된 단 하나의 문서 작업을, 승인자 신뢰키로 검증되는 단건 서명이 있을 때만
+//   선행 작업의 실제 완료 뒤 같은 MC_DESKTOP 세션에 1회 전달하고, 실제 착수와 파일 완성을 각각 검증한다.
+//
+// 믿는 입력(계약):
+//   - trust {key,fpr}: 호출자가 기동 때 고정해 넘기는 승인자 공개키. 이 모듈은 그 키를 쥔 사람이 대표님인지 증명하지 않는다(키 보관·서명 주체는 미연결).
+//   - repo: 호출자가 고정해 넘기는 MC 저장소 절대 경로(서명된 repo 와 realpath 가 같아야 함).
+//   - target {session_id}: 호출자가 확인한 "지금 살아 있는 MC_DESKTOP" 세션. 이 모듈은 프로세스를 확인하지 않는다(채널 서버 연결은 미연결).
+//   - deliver(text): 호출자가 주입하는 1회 전달 함수. 이 모듈은 네트워크·프로세스·채널을 직접 건드리지 않는다.
+//   - l2Pass({request_id,file_sha}): require-l2 일 때만 쓰는 주입 판정. 없으면 완료는 영원히 awaiting-l2(운영 L2 영수증 연결은 미연결).
+// 하지 않는 것: 임의 프롬프트·경로·명령 수용(전달 문구는 고정 사양 + ID·nonce·고정 경로로만 만든다), 키 생성·발급, CLI, 설정 변경, 재전달.
+// mock 승인과 분리: next-link/handoff-bus 의 mock- 승인·visible 승인·연결 서명은 읽지 않는다. 별도 스키마·서명 도메인·폴더·ID 이름공간(MC-DOC-…).
+const fs = require('fs')
+const path = require('path')
+const crypto = require('crypto')
+const { spawnSync } = require('child_process')
+const L = require('./live-runner.cjs')
+const C = require('./channel-delivery.cjs')
+const B = require('./handoff-bus.cjs')
+const LA = require('./local-auto.cjs')
+const PX = require('../mc-channel-proof/adapter.cjs')
+
+// ---- 고정 사양: 단 하나의 문서 작업 ----
+const SPEC = Object.freeze({
+  kind: 'mc-doc-one-v1',
+  project: 'MC',
+  route: 'MC_DESKTOP',
+  subject: 'MC 다음 작업 연결 현황 — 채널 연결 원장(approvals/links)·기존 다음 작업 기록(handoff-bus NEXT_TASK)·승인 원장의 연결 상태와 빠진 지점을 저장소 안 문서만 읽고 정리',
+  out_dir_rel: 'docs/multiagent/reports/doc-one',
+  tools: Object.freeze(['Read', 'Glob', 'Grep', 'Write']),
+  max_bytes: 64 * 1024,
+})
+const SPEC_SHA = crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-doc-one-spec.v1', v: Object.keys(SPEC).sort().map((k) => [k, SPEC[k]]) })).digest('hex')
+const APP_SCHEMA = 'maia.mc-doc-one-approval.v1'
+const APP_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'kind', 'l2_policy', 'nonce', 'output_rel', 'predecessor_task_id', 'project', 'repo', 'request_id', 'route', 'schema', 'session_id', 'sig', 'spec_sha', 'text_sha'])
+const L2_POLICIES = Object.freeze(['none', 'require-l2'])
+const ID_RE = /^MC-DOC-\d{8}T\d{6}-[0-9a-f]{6}$/ // MC-LIVE(읽기 큐)와 다른 이름공간
+const NONCE_RE = /^[0-9a-f]{12}$/
+const LIMITS = Object.freeze({ MAX_TTL_MS: 4 * 3600 * 1000, FUTURE_TOL_MS: 60 * 1000, DISPATCH_WINDOW_MS: 30 * 60 * 1000, START_WINDOW_MS: 15 * 60 * 1000, MAX_APPROVALS: 20, MAX_APP_BYTES: 4096 })
+const iso = (ms) => new Date(ms).toISOString()
+const ts = (x) => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(x) ? Date.parse(x) : NaN)
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
+const outputRelFor = (id) => SPEC.out_dir_rel + '/' + id + '.md'
+const handoffMarker = (id, nonce) => `MAIA-DOC-HANDOFF ${id} ${nonce}`
+const doneLine = (id, nonce) => `MAIA-DONE ${id} ${nonce} PASS`
+const docEndLine = (id, nonce) => `MAIA-DOC-END ${id} ${nonce}`
+
+// 전달 문구: 고정 사양 + ID·nonce·고정 경로만. 자유 문장 입력 없음.
+function renderText(id, nonce) {
+  const out = outputRelFor(id)
+  return [`[워렌 배정] ${id}`, handoffMarker(id, nonce),
+    `사전 서명된 MC 문서 작성 1건(${SPEC.kind})입니다. 새 파일 ${out} 하나만 Write 로 만드세요. 다른 파일 생성·수정, 명령 실행 금지. Read/Glob/Grep 은 이 저장소 안에서만.`,
+    `내용: ${SPEC.subject}`,
+    `파일 첫 줄은 "# ${id}", 파일 마지막 줄은 "${docEndLine(id, nonce)}".`,
+    `응답 마지막 줄은 정확히 "${doneLine(id, nonce)}".`].join('\n')
+}
+const appPayload = (a) => Buffer.from(JSON.stringify({ domain: 'maia.mc-doc-one-sig.v1', v: APP_FIELDS.filter((f) => f !== 'sig').map((f) => [f, a[f]]) }), 'utf8')
+const appSha = (a) => sha(JSON.stringify({ domain: 'maia.mc-doc-one-digest.v1', v: APP_FIELDS.map((f) => [f, a[f]]) }))
+
+const dpaths = (base) => { const d = path.join(base, 'doc-one'); return { fired: path.join(d, 'fired'), sent: path.join(d, 'sent'), starts: path.join(d, 'starts'), completions: path.join(d, 'completions'), stops: path.join(d, 'stops'), revoked: path.join(d, 'revoked') } }
+const appDir = (approvalDir) => path.join(approvalDir, 'doc-one')
+const realOr = (p) => { try { return fs.realpathSync(p) } catch (e) { return null } }
+const readJ = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { return null } }
+
+// 발급(라이브러리 전용, 개인키 파일을 읽는 CLI 없음). 서명키 공개부 지문 = 고정 신뢰 지문이어야 한다.
+function signApproval(f, signKey, trust) {
+  if (!trust || !trust.fpr || C.spkiFpr(crypto.createPublicKey(signKey)) !== trust.fpr) throw new Error('signer-not-pinned')
+  const a = { schema: APP_SCHEMA, kind: SPEC.kind, project: SPEC.project, route: SPEC.route, spec_sha: SPEC_SHA, l2_policy: 'none', ...f, key_fpr: trust.fpr }
+  a.output_rel = outputRelFor(a.request_id)
+  a.text_sha = sha(renderText(a.request_id, a.nonce))
+  a.sig = crypto.sign(null, appPayload(a), signKey).toString('base64')
+  return a
+}
+
+// 단건 승인 검증: { app } | { reason, permanent }
+function readApproval(o, id, nowMs) {
+  const bad = (reason, permanent) => ({ reason, permanent: permanent !== false })
+  const r0 = C.readTrusted(path.join(appDir(o.approvalDir), id + '.json'), LIMITS.MAX_APP_BYTES)
+  if (r0.missing) return bad('approval-missing')
+  let a = null; if (!r0.err) try { a = JSON.parse(r0.raw) } catch (e) { a = null }
+  if (!isObj(a) || Object.keys(a).sort().join() !== APP_FIELDS.join() || a.schema !== APP_SCHEMA || a.request_id !== id) return bad('approval-invalid') // mock·visible·link 형식은 여기서 탈락
+  if (typeof a.sig !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(a.sig)) return bad('approval-invalid')
+  if (!isObj(o.trust) || !o.trust.key || a.key_fpr !== o.trust.fpr) return bad('approval-key-untrusted')
+  let ok = false; try { ok = crypto.verify(null, appPayload(a), o.trust.key, Buffer.from(a.sig, 'base64')) } catch (e) { ok = false }
+  if (!ok) return bad('approval-sig-invalid')
+  if (a.kind !== SPEC.kind || a.spec_sha !== SPEC_SHA || a.project !== SPEC.project || a.route !== SPEC.route) return bad('approval-spec-mismatch')
+  if (!NONCE_RE.test(a.nonce) || a.output_rel !== outputRelFor(id) || a.text_sha !== sha(renderText(id, a.nonce))) return bad('approval-content-mismatch')
+  if (!L2_POLICIES.includes(a.l2_policy)) return bad('approval-invalid')
+  if (!B.RE.task.test(a.predecessor_task_id) || a.predecessor_task_id === id || !B.RE.session.test(a.session_id)) return bad('approval-invalid')
+  const rr = realOr(o.repo); if (!rr || !path.isAbsolute(a.repo) || realOr(a.repo) !== rr) return bad('approval-repo-mismatch')
+  const ap = ts(a.approved_at); const ex = ts(a.expires_at)
+  if (!Number.isFinite(ap) || !Number.isFinite(ex) || ex <= ap || ex - ap > LIMITS.MAX_TTL_MS) return bad('approval-time')
+  if (ap > nowMs + LIMITS.FUTURE_TOL_MS) return bad('approval-not-yet', false)
+  if (nowMs >= ex) return bad('approval-expired')
+  return { app: a }
+}
+
+const stopRec = (o, id, reason, nowMs, extra) => { const w = L.createDurable(path.join(dpaths(o.base).stops, id + '.json'), { request_id: id, reason, at: iso(nowMs), ...(extra || {}) }); return { request_id: id, reason, ...(w.ok ? {} : { record: 'unwritable' }) } }
+// 저장소 상태 지문: 추적 변경 + 미추적 파일 전부(무시 파일 제외). 실패 = null
+function repoState(repo) {
+  const r = spawnSync('git', ['-C', repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'utf8' })
+  return r.status === 0 ? r.stdout.split('\0').filter(Boolean).sort() : null
+}
+
+// ---- 착수·완료 판정 (전달 뒤, 같은 세션 트랜스크립트) ----
+// 경계: 전달 레코드 다음부터 그 턴 끝까지 모든 도구 호출이 사양 도구이고, Write 는 정확히 고정 경로 1회, 읽기 도구는 저장소 안.
+function toolInBoundary(u, outAbs, repoReal) {
+  const i = isObj(u.input) ? u.input : null
+  if (!SPEC.tools.includes(u.name) || !i) return false
+  const inRepo = (p) => typeof p === 'string' && path.isAbsolute(p) && (() => { const rel = path.relative(repoReal, path.resolve(p)); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)) })()
+  if (u.name === 'Write') return i.file_path === outAbs
+  if (u.name === 'Read') return inRepo(i.file_path)
+  return i.path == null ? true : inRepo(i.path) // Glob·Grep: 경로 없음 = 세션 cwd(호출자가 확인한 MC 작업 폴더)
+}
+const TURN_END = (e) => e.type === 'system' && e.subtype === 'stop_hook_summary' && e.preventedContinuation !== true
+function scanTurn(es, from, app, outAbs, repoReal) {
+  const ids = new Map(); let first = null; const writes = []; let end = null
+  for (let j = from; j < es.length; j++) {
+    const e = es[j]; if (e.isSidechain) continue
+    if (PX.isOwnerPrompt(e)) return { stop: 'owner-intervened' }
+    if (TURN_END(e)) { end = j; break }
+    if (!isObj(e.message) || !Array.isArray(e.message.content)) continue
+    if (e.type === 'assistant') {
+      for (const x of e.message.content) {
+        if (!x || x.type !== 'tool_use') continue
+        if (typeof x.id !== 'string' || !x.id || ids.has(x.id)) return { fail: 'tool-use-invalid' }
+        if (!toolInBoundary(x, outAbs, repoReal)) return { fail: 'out-of-boundary:' + String(x.name).slice(0, 30) }
+        ids.set(x.id, { u: x, e, results: [] })
+        if (!first) first = x.id
+        if (x.name === 'Write') writes.push(x.id)
+      }
+    } else if (e.type === 'user') {
+      for (const c of e.message.content) {
+        if (!c || c.type !== 'tool_result') continue
+        const t = ids.get(c.tool_use_id); if (!t) return { fail: 'tool-result-unlinked' }
+        t.results.push({ c, e })
+      }
+    }
+  }
+  const out = { first: null, end, writes }
+  if (first) { const t = ids.get(first); if (t.results.length > 1) return { fail: 'tool-result-duplicate' }; if (t.results.length === 1) out.first = C.toolResultOk(t.results[0].c).ok ? { t, ok: true } : { fail: 'first-tool-error' } }
+  if (out.first && out.first.fail) return { fail: out.first.fail }
+  if (end == null) return out
+  // 턴 끝: 최종 end_turn 마지막 줄 = 완료 표지, Write 정확히 1회·성공
+  let last = null; for (let j = end - 1; j >= from; j--) { const e = es[j]; if (e.type === 'assistant' && !e.isSidechain && isObj(e.message)) { last = e; break } }
+  const text = last && Array.isArray(last.message.content) ? last.message.content.filter((x) => x && x.type === 'text').map((x) => x.text).join('\n') : ''
+  const ll = text.split('\n').map((x) => x.trim()).filter(Boolean)
+  if (!last || last.message.stop_reason !== 'end_turn' || ll[ll.length - 1] !== doneLine(app.request_id, app.nonce)) return { ...out, fail: 'done-line-missing' }
+  if (writes.length !== 1) return { ...out, fail: writes.length ? 'write-duplicate' : 'write-missing' }
+  const w = ids.get(writes[0]); if (w.results.length !== 1 || !C.toolResultOk(w.results[0].c).ok) return { ...out, fail: 'write-not-ok' }
+  out.write = w.u; out.lastAt = last.timestamp
+  return out
+}
+// 파일 실물: 고정 경로 정규 파일(링크·경로 우회 없음)·크기·첫/끝 줄·Write 내용과 바이트 동일
+function checkFile(app, outAbs, repoReal, write) {
+  let st; try { st = fs.lstatSync(outAbs) } catch (e) { return 'file-missing' }
+  if (!st.isFile() || st.isSymbolicLink()) return 'file-not-regular'
+  if (realOr(outAbs) !== path.join(repoReal, app.output_rel)) return 'file-path-escaped'
+  if (st.size > SPEC.max_bytes || st.size === 0) return 'file-size'
+  const buf = fs.readFileSync(outAbs); const text = buf.toString('utf8')
+  const ls = text.split('\n').map((x) => x.replace(/\r$/, '')).filter((x) => x.trim() !== '')
+  if (ls[0] !== '# ' + app.request_id || ls[ls.length - 1] !== docEndLine(app.request_id, app.nonce)) return 'file-content-contract'
+  if (!isObj(write.input) || typeof write.input.content !== 'string' || sha(write.input.content) !== sha(text)) return 'file-differs-from-write'
+  return null
+}
+
+// ---- tick: (1) 진행 중 작업 착수·완료 판정 (2) 없으면 승인된 1건 전달 ----
+// o: { base, approvalDir, trust, repo, target:{session_id}, txDir, deliver(text)->{ok}, now(), l2Pass? }
+async function tick(o) {
+  const nowMs = o.now ? o.now() : Date.now(); const dp = dpaths(o.base)
+  const repoReal = realOr(o.repo); if (!repoReal) return { status: 'held', reason: 'repo-unreadable' }
+  let fired; try { fired = fs.readdirSync(dp.fired).filter((n) => n.endsWith('.json')).sort() } catch (e) { if (e.code !== 'ENOENT') return { status: 'held', reason: 'state-unreadable' }; fired = [] }
+  // (1) 전달된 작업: 끝나지 않은 것이 있으면 새 전달 없음(단건)
+  for (const n of fired) {
+    const id = n.slice(0, -5)
+    const done = [path.join(dp.completions, n), path.join(dp.stops, n)].map(L.probe); if (done.includes(null)) return { status: 'held', reason: 'state-unknown', request_id: id }
+    if (done.some(Boolean)) continue
+    return verifyProgress(o, id, nowMs, repoReal)
+  }
+  // (2) 새 전달 후보
+  let names; try { names = fs.readdirSync(appDir(o.approvalDir)).filter((n) => n.endsWith('.json')).sort() } catch (e) { return { status: 'idle', reason: 'no-approval' } }
+  if (names.length > LIMITS.MAX_APPROVALS) return { status: 'held', reason: 'approvals-overfull' }
+  const skipped = []
+  for (const n of names) {
+    const id = n.slice(0, -5); if (!ID_RE.test(id)) continue
+    const pr = [dp.stops, dp.completions, dp.fired, dp.revoked].map((d) => L.probe(path.join(d, n))); if (pr.includes(null)) return { status: 'held', reason: 'state-unknown', request_id: id }
+    const [stopped, completed, wasFired, revoked] = pr
+    if (stopped || completed || wasFired) continue
+    if (revoked) { skipped.push(stopRec(o, id, 'revoked', nowMs)); continue }
+    const r = readApproval(o, id, nowMs)
+    if (r.reason) { if (r.permanent) skipped.push(stopRec(o, id, r.reason, nowMs)); else skipped.push({ request_id: id, reason: r.reason, wait: true }); continue }
+    const a = r.app
+    if (!o.target || a.session_id !== o.target.session_id) { skipped.push(stopRec(o, id, 'session-mismatch', nowMs)); continue } // 낡은 세션·재시작
+    const outAbs = path.join(repoReal, a.output_rel)
+    const ex = L.probe(outAbs); if (ex === null) return { status: 'held', reason: 'state-unknown', request_id: id }
+    if (ex) { skipped.push(stopRec(o, id, 'output-exists', nowMs)); continue } // 신규 산출물만
+    const tx = require('./visible-handoff.cjs').readTranscript(path.join(o.txDir, a.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
+    const tf = C.verifyTargetFresh(tx.entries, { session_id: a.session_id, route: SPEC.route }); if (tf) return { status: 'held', reason: tf, request_id: id }
+    const es = tx.entries.filter((e) => e.sessionId === a.session_id)
+    const pe = LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.approved_at }, a.session_id, [repoReal])
+    if (pe.wait) { skipped.push({ request_id: id, reason: pe.wait, wait: true }); continue }
+    if (pe.stop) { skipped.push(stopRec(o, id, pe.stop, nowMs)); continue }
+    if (es.slice(pe.idx + 1).some((e) => PX.isOwnerPrompt(e))) { skipped.push(stopRec(o, id, 'owner-intervened', nowMs, { completed_at: pe.at })); continue }
+    if (nowMs - Date.parse(pe.at) > LIMITS.DISPATCH_WINDOW_MS) { skipped.push(stopRec(o, id, 'dispatch-window-expired', nowMs)); continue }
+    const lastConv = [...es].reverse().find((e) => (e.type === 'user' || e.type === 'assistant') && !e.isSidechain)
+    if (!lastConv || lastConv.type !== 'assistant' || !isObj(lastConv.message) || lastConv.message.stop_reason !== 'end_turn') return { status: 'held', reason: 'session-busy', request_id: id } // 세션 턴 진행 중(도구 대기 등) = 기다림, 기록 없음
+    const base0 = repoState(repoReal); if (!base0) return { status: 'held', reason: 'repo-state-unknown', request_id: id }
+    if (base0.some((l) => l.slice(3) === a.output_rel || l.slice(3).startsWith(a.output_rel))) { skipped.push(stopRec(o, id, 'output-exists', nowMs)); continue }
+    const text = renderText(id, a.nonce); if (sha(text) !== a.text_sha) { skipped.push(stopRec(o, id, 'approval-content-mismatch', nowMs)); continue }
+    const fw = L.createDurable(path.join(dp.fired, n), { request_id: id, approval_sha: appSha(a), text_sha: a.text_sha, session_id: a.session_id, predecessor_task_id: a.predecessor_task_id, predecessor_commit: pe.commit, predecessor_end_uuid: pe.uuid, repo_state_sha: sha(base0.join('\0')), repo_state: base0, at: iso(nowMs) })
+    if (!fw.ok) return { status: 'held', reason: 'fired-unwritable', request_id: id }
+    if (!fw.created) return { status: 'held', reason: 'concurrent-fire', request_id: id } // 다른 tick 이 먼저 = 중복 0
+    let d; try { d = await o.deliver(text) } catch (e) { d = { ok: false } }
+    if (!d || d.ok !== true) return { status: 'stopped', ...stopRec(o, id, 'delivery-failed', nowMs) } // 재전달 없음
+    L.createDurable(path.join(dp.sent, n), { request_id: id, at: iso(nowMs) })
+    return { status: 'sent', request_id: id, skipped }
+  }
+  return { status: 'idle', reason: skipped.some((s) => s.wait) ? 'awaiting-predecessor' : 'no-eligible', skipped }
+}
+
+function verifyProgress(o, id, nowMs, repoReal) {
+  const dp = dpaths(o.base); const n = id + '.json'
+  const f = readJ(path.join(dp.fired, n)); if (!f) return { status: 'held', reason: 'state-unknown', request_id: id }
+  const sent = readJ(path.join(dp.sent, n))
+  if (!sent) return { status: 'stopped', ...stopRec(o, id, 'delivery-unconfirmed', nowMs) } // 전달 기록 전 끊김(재기동) = 재전달 0, 대표님 확인
+  const r = readApproval(o, id, nowMs)
+  const a = r.app || (() => { const x = readJ(path.join(appDir(o.approvalDir), n)); return x && x.request_id === id && x.nonce && x.output_rel === outputRelFor(id) ? x : null })()
+  if (!a || appSha(a) !== f.approval_sha) return { status: 'stopped', ...stopRec(o, id, 'approval-changed-after-fire', nowMs) }
+  const tx = require('./visible-handoff.cjs').readTranscript(path.join(o.txDir, f.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
+  const es = tx.entries.filter((e) => e.sessionId === f.session_id)
+  const h = C.findHandoff(es, f.session_id, handoffMarker(id, a.nonce), Date.parse(sent.at))
+  if (h.reason === 'handoff-not-received') return nowMs - Date.parse(sent.at) > LIMITS.START_WINDOW_MS ? { status: 'stopped', ...stopRec(o, id, 'start-timeout', nowMs) } : { status: 'awaiting-start', request_id: id }
+  if (h.reason) return { status: 'stopped', ...stopRec(o, id, h.reason, nowMs) }
+  const outAbs = path.join(repoReal, a.output_rel)
+  const s = scanTurn(es, h.idx + 1, a, outAbs, repoReal)
+  if (s.stop) return { status: 'stopped', ...stopRec(o, id, s.stop, nowMs) }
+  // 착수: 전달 레코드 뒤 같은 턴 첫 도구 호출(경계 안) + 같은 호출 ID 성공 결과 정확히 1건
+  if (s.first && s.first.ok && L.probe(path.join(dp.starts, n)) === false) {
+    const t = s.first.t
+    L.createDurable(path.join(dp.starts, n), { request_id: id, session_id: f.session_id, handoff_uuid: h.uuid, tool: t.u.name, tool_use_id: t.u.id, use_uuid: String(t.e.uuid || ''), result_uuid: String(t.results[0].e.uuid || ''), at: t.e.timestamp })
+  }
+  if (s.fail) return finalize(o, id, 'FAIL', s.fail, nowMs)
+  if (s.end == null) return { status: L.probe(path.join(dp.starts, n)) ? 'started' : 'awaiting-start', request_id: id }
+  if (L.probe(path.join(dp.starts, n)) !== true) return finalize(o, id, 'FAIL', 'start-unverified', nowMs)
+  const fe = checkFile(a, outAbs, repoReal, s.write); if (fe) return finalize(o, id, 'FAIL', fe, nowMs)
+  // 저장소 경계: 전달 시점 상태 + 정확히 산출물 1개 추가 외 변경 없음
+  const now0 = repoState(repoReal); if (!now0) return { status: 'held', reason: 'repo-state-unknown', request_id: id }
+  const expect = [...f.repo_state, '?? ' + a.output_rel].sort()
+  if (now0.join('\0') !== expect.join('\0')) return finalize(o, id, 'FAIL', 'repo-changed-outside-output', nowMs)
+  const fileSha = sha(fs.readFileSync(outAbs))
+  if (a.l2_policy === 'require-l2') {
+    let pass = false; try { pass = typeof o.l2Pass === 'function' && o.l2Pass({ request_id: id, file_sha: fileSha }) === true } catch (e) { pass = false }
+    if (!pass) return { status: 'awaiting-l2', request_id: id, file_sha: fileSha } // L2 통과 전 완료 기록 없음
+  }
+  return finalize(o, id, 'PASS', null, nowMs, { file_sha: fileSha, output_rel: a.output_rel, done_at: s.lastAt })
+}
+function finalize(o, id, verdict, reason, nowMs, extra) {
+  const w = L.createDurable(path.join(dpaths(o.base).completions, id + '.json'), { request_id: id, verdict, reason, at: iso(nowMs), ...(extra || {}) })
+  if (!w.ok) return { status: 'held', reason: 'completion-unwritable', request_id: id }
+  const rec = readJ(path.join(dpaths(o.base).completions, id + '.json'))
+  return { status: 'completed', request_id: id, verdict: rec ? rec.verdict : verdict, reason: rec ? rec.reason : reason }
+}
+
+// 철회: 전달 전이면 철회 기록(배타). 전달 뒤 = 철회 불가(정지는 HALT·대표님).
+function revoke(o, id, nowMs) {
+  if (!ID_RE.test(id || '')) return { ok: false, reason: 'id-invalid' }
+  const dp = dpaths(o.base); const fi = L.probe(path.join(dp.fired, id + '.json'))
+  if (fi === null) return { ok: false, reason: 'state-unknown' }
+  if (fi) return { ok: false, reason: 'revoke-too-late' }
+  const w = L.createDurable(path.join(dp.revoked, id + '.json'), { request_id: id, at: iso(nowMs) })
+  if (!w.ok) return { ok: false, reason: 'revoke-unwritable' }
+  return L.probe(path.join(dp.fired, id + '.json')) === false ? { ok: true } : { ok: false, reason: 'revoke-raced-dispatch' }
+}
+
+// 실행 전 경계(PreToolUse 용 순수 판정, 설치는 미연결): 진행 중 단건 작업이 있으면 그 경계 밖 도구는 거부.
+function toolGate(o, toolUse) {
+  const dp = dpaths(o.base); let names; try { names = fs.readdirSync(dp.fired).filter((n) => n.endsWith('.json')) } catch (e) { return e.code === 'ENOENT' ? { allow: true } : { allow: false, reason: 'state-unknown' } }
+  const open = names.filter((n) => L.probe(path.join(dp.completions, n)) === false && L.probe(path.join(dp.stops, n)) === false)
+  if (!open.length) return { allow: true }
+  const repoReal = realOr(o.repo); if (!repoReal) return { allow: false, reason: 'repo-unreadable' }
+  const id = open[0].slice(0, -5)
+  return toolInBoundary(toolUse, path.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true } : { allow: false, reason: 'doc-one-boundary', request_id: id }
+}
+
+module.exports = { SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, dpaths, appDir, toolInBoundary }
