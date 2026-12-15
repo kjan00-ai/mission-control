@@ -34,13 +34,16 @@ const lineSha = (seq, at, kind, f, prev) => crypto.createHash('sha256').update(J
 
 // ---------------- 프로세스 생존 ----------------
 // Linux: /proc/<pid>/stat 22번째 필드(시작 tick). 그 밖의 OS: 시작 시각을 모르면 '살아 있음'(보수적 — 자동 회수 안 함).
+// 반환: 시작 tick 문자열 | 'gone'(ENOENT/ESRCH 확인) | null(조회 불능 = 모름)
 function procStart(pid) {
-  try { const s = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); return s.slice(s.lastIndexOf(')') + 2).split(' ')[19] } catch (e) { return null }
+  try { const s = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); return s.slice(s.lastIndexOf(')') + 2).split(' ')[19] } catch (e) { return e.code === 'ENOENT' || e.code === 'ESRCH' ? 'gone' : null }
 }
+// 죽었다고 **확인**될 때만 false. 모르면 true(회수 안 함 = 막힘 쪽 실패).
 function defaultAlive(pid, start) {
-  try { process.kill(pid, 0) } catch (e) { if (e.code === 'ESRCH') return false; return true }
+  try { process.kill(pid, 0) } catch (e) { return e.code !== 'ESRCH' }
   if (process.platform !== 'linux') return true
-  const s = procStart(pid); return s === null ? false : s === start
+  const s = procStart(pid); if (s === 'gone') return false; if (s === null) return true
+  return s === start
 }
 
 // ---------------- 원장 읽기·복구 ----------------
@@ -75,7 +78,7 @@ function truncate(dir, buf, goodBytes, lines, head) {
   try {
     fs.mkdirSync(p.torn, { recursive: true, mode: 0o700 })
     const tf = path.join(p.torn, Date.now() + '-' + crypto.randomBytes(4).toString('hex') + '.txt')
-    const fd0 = fs.openSync(tf, 'wx', 0o600); fs.writeSync(fd0, buf.subarray(goodBytes)); fs.fsyncSync(fd0); fs.closeSync(fd0)
+    const fd0 = fs.openSync(tf, 'wx', 0o600); try { writeAll(fd0, buf.subarray(goodBytes)); fs.fsyncSync(fd0) } finally { fs.closeSync(fd0) }
     const fd = fs.openSync(p.log, 'r+'); fs.ftruncateSync(fd, goodBytes); fs.fsyncSync(fd); fs.closeSync(fd)
     return { ok: true, lines, head, repaired: tf }
   } catch (e) { return no('ledger-repair-failed') }
@@ -83,15 +86,23 @@ function truncate(dir, buf, goodBytes, lines, head) {
 
 // ---------------- 잠금 ----------------
 function readLock(f) { try { const j = JSON.parse(fs.readFileSync(f, 'utf8')); return j && Number.isSafeInteger(j.pid) ? j : { bad: true } } catch (e) { return e.code === 'ENOENT' ? null : { bad: true } } }
-function writeExcl(f, obj) { const fd = fs.openSync(f, 'wx', 0o600); try { fs.writeSync(fd, JSON.stringify(obj)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) } }
+// 부분 쓰기 방지: 전체 바이트가 쓰일 때까지 반복(0 바이트 진행 = 오류)
+function writeAll(fd, buf) { let off = 0; while (off < buf.length) { const n = fs.writeSync(fd, buf, off, buf.length - off); if (!(n > 0)) throw new Error('short-write'); off += n } }
+function fsyncDir(d) { if (process.platform === 'win32') return; const fd = fs.openSync(d, 'r'); try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) } } // NTFS 는 메타데이터 저널, 디렉터리 fsync 미지원
+function writeExcl(f, obj) { const fd = fs.openSync(f, 'wx', 0o600); try { writeAll(fd, Buffer.from(JSON.stringify(obj), 'utf8')); fs.fsyncSync(fd) } finally { fs.closeSync(fd) } }
 function acquire(dir, me, alive) {
   const p = P(dir)
   try { writeExcl(p.lock, me); return { ok: true } } catch (e) { if (e.code !== 'EEXIST') return no('lock-error') }
   const cur = readLock(p.lock)
+  if (cur && !cur.bad && cur.pid === me.pid && cur.start === me.start && cur.nonce === me.nonce) return { ok: true } // 이전 해제 실패로 남은 내 잠금
   if (cur && !cur.bad && alive(cur.pid, cur.start)) return no('locked')
   if (!cur || cur.bad) return no('locked') // 내용 없는 잠금 = 쓰는 중일 수 있음 → 다음 시도
   // 회수: 회수용 배타 파일 아래에서만, 다시 읽어 같은 죽은 소유자일 때만
-  try { writeExcl(p.recover, me) } catch (e) { return no('locked') }
+  try { writeExcl(p.recover, me) } catch (e) {
+    // 회수 도중 죽은 회수자가 남긴 회수 파일: 그 소유자가 죽은 것이 확인되면 치우고 다음 시도에 맡긴다
+    const rc = readLock(p.recover); if (rc && !rc.bad && !alive(rc.pid, rc.start)) try { fs.unlinkSync(p.recover) } catch (e2) { /* 경합 */ }
+    return no('locked')
+  }
   try {
     const again = readLock(p.lock)
     if (!again || again.bad || again.pid !== cur.pid || again.start !== cur.start) return no('locked')
@@ -99,12 +110,16 @@ function acquire(dir, me, alive) {
     return { ok: true, recovered: cur }
   } catch (e) { return no('locked') } finally { try { fs.unlinkSync(p.recover) } catch (e) { /* 이미 없음 */ } }
 }
-function release(dir, me) { const p = P(dir); const cur = readLock(p.lock); if (cur && cur.pid === me.pid && cur.start === me.start && cur.nonce === me.nonce) try { fs.unlinkSync(p.lock) } catch (e) { /* 없음 */ } }
+function release(dir, me) {
+  const p = P(dir); const cur = readLock(p.lock)
+  if (!(cur && cur.pid === me.pid && cur.start === me.start && cur.nonce === me.nonce)) return true
+  try { fs.unlinkSync(p.lock); return true } catch (e) { return e.code === 'ENOENT' }
+}
 
 // ---------------- 상태 재생 ----------------
 function replay(lines, now) {
   const tasks = new Map(); const signals = new Map(); const seqByDeleg = new Map(); const reservedAt = new Map()
-  const revoked = { delegations: new Set(), keys: new Set() }; let revCk = { seq: 0, head: GENESIS }; let halted = null
+  const revoked = { delegations: new Set(), keys: new Set() }; let revCk = { seq: 0, head: GENESIS }; let halted = null; let revBlocked = null
   for (const x of lines) {
     const f = x.f; const t = f.task_id ? tasks.get(f.task_id) : null
     switch (x.kind) {
@@ -115,14 +130,16 @@ function replay(lines, now) {
         if (!reservedAt.has(f.delegation_id)) reservedAt.set(f.delegation_id, [])
         reservedAt.get(f.delegation_id).push(Date.parse(x.at))
         break
-      case 'transition': if (t) { t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason } break
-      case 'revocations-imported': revCk = { seq: f.seq, head: f.head }; for (const d of f.delegations) revoked.delegations.add(d); for (const k of f.keys) revoked.keys.add(k); break
-      case 'halt': halted = f.reason; break
+      case 'transition': if (t) { t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason } if (f.halt) halted = String(f.halt) || 'halt'; break
+      // 철회 대상은 여러 줄로 나뉠 수 있다. 체크포인트(seq/head)는 마지막 줄에만 있고, 대상 집합은 단조 증가라 중간 중단도 안전.
+      case 'revocations-imported': for (const d of f.delegations) revoked.delegations.add(d); for (const k of f.keys) revoked.keys.add(k); if (f.final === 'yes') { revCk = { seq: f.seq, head: f.head }; revBlocked = null } break
+      case 'rev-blocked': revBlocked = String(f.reason) || 'rev-blocked'; break
+      case 'halt': halted = String(f.reason) || 'halt'; break
       case 'resume': halted = null; break
       default: break // superseded, lock-recovered, signal-expired: 기록만
     }
   }
-  return { tasks, signals, seqByDeleg, reservedAt, revoked, revCk, halted, now }
+  return { tasks, signals, seqByDeleg, reservedAt, revoked, revCk, halted, revBlocked, now }
 }
 
 // ---------------- 원장 객체 ----------------
@@ -133,8 +150,10 @@ function openLedger(dir, opts) {
   const now = opts.now || Date.now; const alive = opts.alive || defaultAlive
   const me = { pid: opts.pid || process.pid, start: opts.start !== undefined ? opts.start : procStart(process.pid), nonce: crypto.randomBytes(8).toString('hex') }
 
+  let lastReleaseFailed = false
   // fn(state, emit) — emit(kind, f) 는 줄을 모으고, fn 이 { ok:true } 를 돌려줄 때만 순서대로 기록한다.
   function tx(fn) {
+    if (lastReleaseFailed) { lastReleaseFailed = false } // 같은 객체의 남은 잠금은 acquire 가 내 잠금으로 인식
     const a = acquire(dir, me, alive); if (!a.ok) return a
     try {
       const L = load(dir, true); if (!L.ok) return L
@@ -143,20 +162,25 @@ function openLedger(dir, opts) {
       const st = replay(L.lines, now())
       if (fs.existsSync(P(dir).stop)) st.halted = st.halted || 'stop-file'
       let r; try { r = fn(st, emit) } catch (e) { return no('tx-error') }
-      const keep = r && r.ok ? out : out.filter(([k]) => k === 'lock-recovered' || k === 'superseded' || k === 'halt') // 거부돼도 남길 기록
-      let seq = L.lines.length; let prev = L.head
-      if (keep.length) {
-        const fd = fs.openSync(P(dir).log, 'a', 0o600)
+      // r.ok 또는 r.commit(거부지만 만료 등 상태 기록이 필요한 경우)이면 전부, 그 밖에는 거부돼도 남길 기록만
+      const keep = r && (r.ok || r.commit) ? out : out.filter(([k]) => k === 'lock-recovered' || k === 'superseded' || k === 'halt' || k === 'rev-blocked')
+      let seq = L.lines.length; let prev = L.head; const texts = []
+      for (const [kind, f] of keep) {
+        seq++; const at = iso(now()); const ls = lineSha(seq, at, kind, f, prev)
+        const line = JSON.stringify({ seq, at, kind, f: sortObj(f), prev_sha: prev, line_sha: ls })
+        if (Buffer.byteLength(line, 'utf8') > LIMITS.MAX_LINE) return no('line-too-long', { kind }) // 쓰기 전 거부(읽을 수 없는 원장 방지)
+        texts.push(line); prev = ls
+      }
+      if (texts.length) {
+        const fresh = !fs.existsSync(P(dir).log)
         try {
-          for (const [kind, f] of keep) {
-            seq++; const at = iso(now()); const ls = lineSha(seq, at, kind, f, prev)
-            fs.writeSync(fd, JSON.stringify({ seq, at, kind, f: sortObj(f), prev_sha: prev, line_sha: ls }) + '\n'); prev = ls
-          }
-          fs.fsyncSync(fd)
-        } finally { fs.closeSync(fd) }
+          const fd = fs.openSync(P(dir).log, 'a', 0o600)
+          try { writeAll(fd, Buffer.from(texts.map((x) => x + '\n').join(''), 'utf8')); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+          if (fresh) fsyncDir(dir)
+        } catch (e) { return no('ledger-write-failed') } // 성공으로 보고하지 않는다. 남은 조각은 다음 거래에서 잘린 쓰기로 정리
       }
       return r
-    } finally { release(dir, me) }
+    } finally { if (!release(dir, me)) lastReleaseFailed = true }
   }
 
   const getTask = (st, id) => st.tasks.get(id) || null
@@ -166,6 +190,10 @@ function openLedger(dir, opts) {
     emit('transition', { task_id: id, to, ...(extra || {}) }); return { ok: true, from: t.state }
   }
   const revokedTask = (st, t) => st.revoked.delegations.has(t.delegation_id) || st.revoked.keys.has(t.sub_key_fpr)
+  // 시간 만료는 sweep 에 의존하지 않고 해당 전이에서도 판정해 기록한다(commit).
+  const timedOut = (st, t) => (t.state === 'reserved' && st.now - t.stateAt >= LIMITS.RESERVE_TTL_MS) || (t.state === 'issued' && !(st.now < t.expires)) || (t.state === 'delivery-unconfirmed' && st.now - t.stateAt >= LIMITS.UNCONFIRMED_TTL_MS)
+  const expireNow = (emit, t) => { emit('transition', { task_id: t.id, to: 'expired' }); return no('expired', { commit: true }) }
+  const blocked = (st) => (st.halted ? no('halted', { halt: st.halted }) : st.revBlocked ? no('revocation-blocked', { rev: st.revBlocked }) : null)
 
   return {
     dir,
@@ -175,7 +203,7 @@ function openLedger(dir, opts) {
       if (!HEX64.test(q.sub_key_fpr || '')) return no('reserve-field:sub_key_fpr')
       if (!Number.isSafeInteger(q.max_tasks) || !Number.isSafeInteger(q.max_tasks_per_day)) return no('reserve-field:quota')
       return tx((st, emit) => {
-        if (st.halted) return no('halted', { halt: st.halted })
+        const b = blocked(st); if (b) return b
         if (st.tasks.has(q.task_id)) return no('task-exists')
         if (st.revoked.delegations.has(q.delegation_id) || st.revoked.keys.has(q.sub_key_fpr)) return no('revoked')
         if (st.signals.has(q.signal_id)) { emit('superseded', { signal_id: q.signal_id, return_comment_id: q.return_comment_id }); return no('signal-consumed') }
@@ -192,43 +220,48 @@ function openLedger(dir, opts) {
     issue(id, approvalSha, expiresAt) {
       if (!HEX64.test(approvalSha || '') || !Number.isFinite(Date.parse(expiresAt))) return no('issue-field')
       return tx((st, emit) => {
-        if (st.halted) return no('halted', { halt: st.halted })
+        const b = blocked(st); if (b) return b
         const t = getTask(st, id); if (t && revokedTask(st, t)) return no('revoked')
+        if (t && t.state === 'reserved' && timedOut(st, t)) return expireNow(emit, t)
         return move(st, emit, id, 'issued', { approval_sha: approvalSha, expires_at: expiresAt })
       })
     },
     // 발사: 전달 직전. 철회는 같은 잠금 안에서 원장 기준으로 다시 본다(§2.6). 신호 소유권(§2.7-8 전달 시).
     fire(id, signalId) {
       return tx((st, emit) => {
-        if (st.halted) return no('halted', { halt: st.halted })
+        const b = blocked(st); if (b) return b
         const t = getTask(st, id); if (!t) return no('task-unknown')
         if (revokedTask(st, t)) return no('revoked')
         if (st.signals.get(signalId) !== id || t.signal_id !== signalId) return no('signal-not-owned')
-        if (t.state === 'issued' && !(st.now < t.expires)) return no('approval-expired')
+        if (t.state === 'issued' && timedOut(st, t)) return expireNow(emit, t)
         return move(st, emit, id, 'fired')
       })
     },
     delivered: (id) => tx((st, emit) => move(st, emit, id, 'delivered')),
     unconfirmed: (id) => tx((st, emit) => move(st, emit, id, 'delivery-unconfirmed')),
-    started: (id) => tx((st, emit) => move(st, emit, id, 'started')),
+    started: (id) => tx((st, emit) => { const t = getTask(st, id); if (t && t.state === 'delivery-unconfirmed' && timedOut(st, t)) return expireNow(emit, t); return move(st, emit, id, 'started') }),
     done: (id) => tx((st, emit) => move(st, emit, id, 'done')),
     fail(id, reason) {
       if (typeof reason !== 'string' || !ID_RE.test(reason)) return no('fail-reason')
       return tx((st, emit) => {
-        const r = move(st, emit, id, 'failed', { reason }); if (!r.ok) return r
-        if (HALT_FAILS.includes(reason)) emit('halt', { reason: 'failed-' + reason + ':' + id })
-        return r
+        // 경계 위반류 실패는 실패와 정지를 한 줄에(원자)
+        return move(st, emit, id, 'failed', HALT_FAILS.includes(reason) ? { reason, halt: 'failed-' + reason + ':' + id } : { reason })
       })
     },
     // 철회 수입: delegation.verifyRevocations 결과(체크포인트 lastSeen = this.checkpoint() 로 검증된 것). 짧아지면 정지.
     importRevocations(rev) {
       return tx((st, emit) => {
-        if (!rev || rev.ok !== true || !Array.isArray(rev.heads)) return no('rev-unverified')
+        if (!rev || rev.ok !== true || !Array.isArray(rev.heads)) { emit('rev-blocked', { reason: String((rev && rev.reason) || 'rev-unverified').slice(0, 80) }); return no('rev-unverified') } // 검증 실패 = 정상 수입 전까지 발급·발사 차단
         if (rev.seq < st.revCk.seq || rev.heads[st.revCk.seq] !== st.revCk.head) { emit('halt', { reason: 'revocation-rollback' }); return no('rev-rollback') }
-        if (rev.seq === st.revCk.seq) return { ok: true, added: 0 }
         const ds = [...rev.revokedDelegations].filter((d) => !st.revoked.delegations.has(d)).sort()
         const ks = [...rev.revokedKeys].filter((k) => !st.revoked.keys.has(k)).sort()
-        emit('revocations-imported', { seq: rev.seq, head: rev.head, delegations: ds, keys: ks })
+        if (rev.seq === st.revCk.seq && ds.length + ks.length === 0) { if (st.revBlocked) emit('revocations-imported', { seq: rev.seq, head: rev.head, delegations: [], keys: [], final: 'yes' }); return { ok: true, added: 0 } }
+        const items = [...ds.map((d) => ['d', d]), ...ks.map((k) => ['k', k])]; const CH = 16
+        for (let i = 0; i < items.length || i === 0; i += CH) {
+          const part = items.slice(i, i + CH); const last = i + CH >= items.length
+          emit('revocations-imported', { seq: last ? rev.seq : -1, head: last ? rev.head : '', delegations: part.filter((x) => x[0] === 'd').map((x) => x[1]), keys: part.filter((x) => x[0] === 'k').map((x) => x[1]), final: last ? 'yes' : 'no' })
+          if (items.length === 0) break
+        }
         for (const t of st.tasks.values()) if ((t.state === 'reserved' || t.state === 'issued') && (ds.includes(t.delegation_id) || ks.includes(t.sub_key_fpr))) emit('transition', { task_id: t.id, to: 'revoked' })
         return { ok: true, added: ds.length + ks.length }
       })
@@ -238,16 +271,16 @@ function openLedger(dir, opts) {
       return tx((st, emit) => {
         let n = 0
         for (const t of st.tasks.values()) {
-          const exp = (t.state === 'reserved' && st.now - t.stateAt >= LIMITS.RESERVE_TTL_MS) || (t.state === 'issued' && !(st.now < t.expires)) || (t.state === 'delivery-unconfirmed' && st.now - t.stateAt >= LIMITS.UNCONFIRMED_TTL_MS)
-          if (exp) { emit('transition', { task_id: t.id, to: 'expired' }); n++ }
+          if (timedOut(st, t)) { emit('transition', { task_id: t.id, to: 'expired' }); n++ }
         }
         return { ok: true, expired: n }
       })
     },
-    halt: (reason) => tx((st, emit) => { emit('halt', { reason: String(reason).slice(0, 200) }); return { ok: true } }),
+    halt: (reason) => { if (typeof reason !== 'string' || reason.trim() === '') return no('halt-reason'); return tx((st, emit) => { emit('halt', { reason: reason.slice(0, 200) }); return { ok: true } }) },
     resume: (by) => tx((st, emit) => { if (fs.existsSync(P(dir).stop)) return no('stop-file-present'); emit('resume', { by: String(by).slice(0, 100) }); return { ok: true } }),
     // 읽기 전용 조회(잠금 아래 재생, 기록 없음)
     snapshot: () => tx((st) => ({ ok: true, st })),
+    get releaseFailed() { return lastReleaseFailed },
     checkpoint: () => tx((st) => ({ ok: true, seq: st.revCk.seq, head: st.revCk.head })),
   }
 }

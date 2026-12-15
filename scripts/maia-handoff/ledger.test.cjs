@@ -80,7 +80,7 @@ test('발사: 신호 소유권·승인 만료', () => {
   L.issue(x.task_id, H64('c'), new Date(c.t + H).toISOString())
   assert.strictEqual(L.fire(x.task_id, y.signal_id).reason, 'signal-not-owned')
   assert.strictEqual(L.fire(x.task_id, 'S-NONE').reason, 'signal-not-owned')
-  c.t += H; assert.strictEqual(L.fire(x.task_id, x.signal_id).reason, 'approval-expired')
+  c.t += H; assert.strictEqual(L.fire(x.task_id, x.signal_id).reason, 'expired'); assert.strictEqual(state(L, x.task_id), 'expired')
 })
 
 test('철회: 수입 시 reserved/issued 는 revoked, 발사는 원장 기준 거부, 발사 뒤 철회는 영향 없음', () => {
@@ -210,4 +210,88 @@ test('철회 수입 줄만 남고 revoked 전이 줄이 빠진 중단 상태에�
   appendRaw(d, 'revocations-imported', { seq: 1, head: H64('1'), delegations: ['D1'], keys: [] }) // 전이 줄 없이 중단된 것과 같은 원장
   assert.strictEqual(state(L, x.task_id), 'issued')
   assert.strictEqual(L.fire(x.task_id, x.signal_id).reason, 'revoked')
+})
+
+// ---- 코드 L2(2026-12-16) 지적 회귀 ----
+function patchOnce(obj, name, impl) { const orig = obj[name]; let used = false; obj[name] = function (...a) { if (!used) { used = true; return impl.call(this, orig, ...a) } return orig.apply(this, a) }; return () => { obj[name] = orig } }
+test('L2 회귀: 부분 쓰기는 끝까지 이어 쓴다', () => {
+  const d = tmp(); const { L } = mk(d); L.reserve(q())
+  const orig = fs.writeSync; let hit = 0
+  fs.writeSync = function (fd, buf, off, len) { if (!hit && Buffer.isBuffer(buf) && buf.includes('"kind":"reserved"')) { hit++; return orig(fd, buf, off, Math.max(1, Math.floor(len / 2))) } return orig.apply(this, arguments) }
+  const un = () => { fs.writeSync = orig }
+  try { assert.strictEqual(L.reserve(q()).ok, true) } finally { un() }
+  assert.strictEqual(hit, 1); assert.strictEqual(LG.load(d, false).lines.length, 2)
+})
+test('L2 회귀: 쓰기 오류 = 실패 보고, 신호 미소비, 남은 조각은 다음 거래에서 정리', () => {
+  const d = tmp(); const { L } = mk(d); const x = q()
+  const orig = fs.writeSync; let hit = 0 // 원장 줄 쓰기에만(잠금 파일 쓰기는 통과)
+  fs.writeSync = function (fd, buf, off, len) { if (!hit && Buffer.isBuffer(buf) && buf.includes('"kind":"reserved"')) { hit++; orig(fd, buf, off, 10); const e = new Error('EIO'); e.code = 'EIO'; throw e } return orig.apply(this, arguments) }
+  const un = () => { fs.writeSync = orig }
+  let r; try { r = L.reserve(x) } finally { un() }
+  assert.strictEqual(r.reason, 'ledger-write-failed')
+  assert.strictEqual(L.reserve(x).ok, true) // 같은 신호로 다시 예약 가능(앞 거래는 기록된 적 없음)
+  assert.strictEqual(fs.readdirSync(path.join(d, 'torn')).length, 1)
+})
+test('L2 회귀: 경계 위반 실패와 정지가 한 줄', () => {
+  const d = tmp(); const { L, c } = mk(d); const x = q(); L.reserve(x); walk(L, c, x.task_id, x.signal_id)
+  L.fail(x.task_id, 'boundary'); const ls = lines(d)
+  assert.strictEqual(ls.filter((l) => l.kind === 'halt').length, 0); assert.ok(ls[ls.length - 1].f.halt)
+  assert.strictEqual(L.reserve(q()).reason, 'halted')
+})
+test('L2 회귀: 철회 검증 실패는 정상 수입 전까지 발급·발사·예약 차단', () => {
+  const d = tmp(); const { L, c } = mk(d); const x = q(); L.reserve(x); L.issue(x.task_id, H64('c'), new Date(c.t + H).toISOString())
+  assert.strictEqual(L.importRevocations({ ok: false, reason: 'rev-fork' }).reason, 'rev-unverified')
+  assert.strictEqual(L.fire(x.task_id, x.signal_id).reason, 'revocation-blocked')
+  assert.strictEqual(L.reserve(q()).reason, 'revocation-blocked')
+  assert.strictEqual(L.importRevocations(rev(0, [], [], [LG.GENESIS])).ok, true)
+  assert.strictEqual(L.fire(x.task_id, x.signal_id).ok, true)
+})
+test('L2 회귀: 생존 판정 — 죽음이 확인될 때만 false', () => {
+  assert.strictEqual(LG.defaultAlive(2 ** 22 + 12345, 'x'), false)
+  if (process.platform === 'linux') { assert.strictEqual(LG.defaultAlive(process.pid, LG.procStart(process.pid)), true); assert.strictEqual(LG.defaultAlive(process.pid, 'other-start'), false) }
+  else assert.strictEqual(LG.defaultAlive(process.pid, 'x'), true)
+})
+test('L2 회귀: 회수 도중 죽은 회수자의 회수 파일은 치우고 다음 시도에 회수', () => {
+  const d = tmp(); fs.mkdirSync(d, { recursive: true })
+  fs.writeFileSync(path.join(d, 'ledger.lock'), JSON.stringify({ pid: 999998, start: 'a' })); fs.writeFileSync(path.join(d, 'ledger.lock.recover'), JSON.stringify({ pid: 999997, start: 'b' }))
+  const L = LG.openLedger(d, { now: () => T0, alive: () => false })
+  assert.strictEqual(L.reserve(q()).reason, 'locked'); assert.ok(!fs.existsSync(path.join(d, 'ledger.lock.recover')))
+  assert.strictEqual(L.reserve(q()).ok, true)
+})
+test('L2 회귀: 잠금 해제 실패는 보고되고 같은 관리기는 계속 진행', () => {
+  const d = tmp(); const L = LG.openLedger(d, { now: () => T0, alive: () => true }) // 소유자가 살아 있다고 보는 환경: 회수 경로로 우회 불가
+  const un = patchOnce(fs, 'unlinkSync', () => { const e = new Error('EPERM'); e.code = 'EPERM'; throw e })
+  try { assert.strictEqual(L.reserve(q()).ok, true) } finally { un() }
+  assert.strictEqual(L.releaseFailed, true); assert.strictEqual(L.reserve(q()).ok, true)
+  const other = LG.openLedger(d, { now: () => T0, alive: () => true }); void other
+})
+test('L2 회귀: 대량 철회 수입은 여러 줄로 나뉘어도 원장을 읽을 수 있고 체크포인트는 마지막 줄', () => {
+  const d = tmp(); const { L } = mk(d); const ds = [...Array(100).keys()].map((k) => 'D-' + 'x'.repeat(80) + '-' + String(k).padStart(3, '0'))
+  assert.strictEqual(L.importRevocations(rev(1, ds, [], [LG.GENESIS, H64('1')])).ok, true)
+  const sn = L.snapshot(); assert.strictEqual(sn.ok, true); assert.strictEqual(sn.st.revoked.delegations.size, 100); assert.strictEqual(sn.st.revCk.seq, 1)
+  assert.ok(lines(d).filter((l) => l.kind === 'revocations-imported').length > 1)
+})
+test('L2 회귀: 만료는 sweep 없이도 전이에서 판정·기록', () => {
+  const d = tmp(); const { L, c } = mk(d); const x = q(); L.reserve(x)
+  c.t += 31 * 60 * 1000; assert.strictEqual(L.issue(x.task_id, H64('c'), new Date(c.t + H).toISOString()).reason, 'expired'); assert.strictEqual(state(L, x.task_id), 'expired')
+  const y = q(); L.reserve(y); walk(L, c, y.task_id, y.signal_id); L.unconfirmed(y.task_id)
+  c.t += 72 * H; assert.strictEqual(L.started(y.task_id).reason, 'expired'); assert.strictEqual(state(L, y.task_id), 'expired')
+})
+test('L2 회귀: 빈 정지 사유 거부', () => {
+  const d = tmp(); const { L } = mk(d); assert.strictEqual(L.halt('').reason, 'halt-reason'); assert.strictEqual(L.halt('  ').reason, 'halt-reason')
+  assert.strictEqual(L.reserve(q()).ok, true)
+})
+
+// ---- 변이 생존 보강 2 ----
+test('나뉜 철회 수입이 중간에 끊겨도 체크포인트는 바뀌지 않는다', () => {
+  const d = tmp(); const { L } = mk(d); L.reserve(q())
+  appendRaw(d, 'revocations-imported', { seq: -1, head: '', delegations: ['D-PART'], keys: [], final: 'no' })
+  const ck = L.checkpoint(); assert.strictEqual(ck.seq, 0); assert.strictEqual(ck.head, LG.GENESIS)
+  assert.ok(L.snapshot().st.revoked.delegations.has('D-PART'))
+  assert.strictEqual(L.importRevocations(rev(1, ['D-PART', 'D-REST'], [], [LG.GENESIS, H64('1')])).ok, true); assert.strictEqual(L.checkpoint().seq, 1)
+})
+test('/proc 조회 오류(ENOENT 아님)는 생존으로 본다', { skip: process.platform !== 'linux' }, () => {
+  const orig = fs.readFileSync
+  fs.readFileSync = function (f, ...a) { if (String(f).startsWith('/proc/')) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e } return orig.call(this, f, ...a) }
+  try { assert.strictEqual(LG.procStart(process.pid), null); assert.strictEqual(LG.defaultAlive(process.pid, 'whatever'), true) } finally { fs.readFileSync = orig }
 })
