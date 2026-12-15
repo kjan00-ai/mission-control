@@ -23,7 +23,8 @@ function setup(t, content, mode) {
   const root = tmp(t)
   const target = path.join(root, 'proj', '.claude', 'settings.local.json'); fs.mkdirSync(path.dirname(target), { recursive: true })
   if (content !== undefined) { fs.writeFileSync(target, content); fs.chmodSync(target, mode || 0o644) }
-  const cfg = { target, eventsDir: path.join(root, 'events'), stateDir: path.join(root, 'state'), adapter: path.join(__dirname, 'lifecycle-adapter.cjs'), node: process.execPath, name: 'MC_DESKTOP', cwd: CWD, regDir: path.join(root, 'reg'), remind: true }
+  const qb = path.join(root, 'qbase'); fs.mkdirSync(qb)
+  const cfg = { target, eventsDir: path.join(root, 'events'), stateDir: path.join(root, 'state'), adapter: path.join(__dirname, 'lifecycle-adapter.cjs'), node: process.execPath, name: 'MC_DESKTOP', cwd: CWD, regDir: path.join(root, 'reg'), queueBase: qb, remind: true }
   return { root, target, cfg }
 }
 const ORIG = JSON.stringify(EXISTING, null, 4) + '\n' // 원본은 다른 들여쓰기 — 바이트 복원이 재직렬화가 아님을 확인
@@ -114,6 +115,7 @@ function healthEnv(t, x) {
   const ports = { procStart: (p) => (p === 4242 ? '777' : null) }
   if (!(x && x.off)) fs.writeFileSync(path.join(s.cfg.regDir, '4242.json'), JSON.stringify({ pid: 4242, sessionId: 'sid-h', cwd: CWD, kind: 'interactive', name: 'MC_DESKTOP', procStart: '777' }))
   const tx = path.join(s.root, 'tx'); fs.mkdirSync(tx)
+  fs.writeFileSync(path.join(s.cfg.queueBase, 'handoff-target.json'), JSON.stringify({ schema: 'maia.handoff-target.v1', route: 'MC_DESKTOP', session_id: (x && x.targetSid) || 'sid-h' }))
   return { ...s, ports, tx }
 }
 const T0 = Date.parse('2026-12-15T12:00:00Z')
@@ -150,6 +152,13 @@ test('외부 상태점검(읽기 전용): not-installed / ok / adapter-not-firin
   const h3 = healthEnv(t, { off: true }); assert.ok(INS.install(h3.cfg, W, true, T0).ok); assert.strictEqual(H(h3, T0).health, 'session-off')
 })
 
+test('2057 상태점검: /clear·재시작 뒤 발송 대상 ≠ 현재 세션 = target-session-mismatch(비정상), 대상 없음·큐 폴더 미기록 = target-unknown', (t) => {
+  const h = healthEnv(t, { targetSid: 'old-sid' }); assert.ok(INS.install(h.cfg, W, true, T0).ok); fs.writeFileSync(path.join(h.tx, 'sid-h.jsonl'), '')
+  let r = H(h, T0 + 1000); assert.deepStrictEqual([r.health, r.target_session_id], ['target-session-mismatch', 'old-sid'])
+  fs.unlinkSync(path.join(h.cfg.queueBase, 'handoff-target.json')); assert.strictEqual(H(h, T0 + 1000).health, 'target-unknown')
+  assert.strictEqual(INS.planInstall({ ...h.cfg, queueBase: undefined }).reason, 'arg-queueBase')
+})
+
 test('상태점검 CLI 는 아무것도 쓰지 않는다(폴더 지문 전후 동일) + exit 코드(0 ok / 3 비정상 / 2 사용법)', (t) => {
   const h = healthEnv(t); assert.ok(INS.install(h.cfg, W, true, T0).ok)
   fs.writeFileSync(path.join(h.tx, 'sid-h.jsonl'), txLine('user', T0 + 1000) + '\n')
@@ -164,7 +173,9 @@ test('상태점검 CLI 는 아무것도 쓰지 않는다(폴더 지문 전후 �
 
 // ---------------- discover(시작 구성 판정) ----------------
 function fakeProc(t, o) {
-  const root = tmp(t, 'lcdisc2035-'); const proc = path.join(root, 'proc'); const reg = path.join(root, 'reg'); const base = path.join(root, 'base'); fs.mkdirSync(reg); fs.mkdirSync(base)
+  const root = tmp(t, 'lcdisc2035-'); const proc = path.join(root, 'proc'); const reg = path.join(root, 'reg'); const base = path.join(root, 'base'); const tx = path.join(root, 'tx'); fs.mkdirSync(reg); fs.mkdirSync(base); fs.mkdirSync(tx)
+  fs.writeFileSync(path.join(tx, 'live-sid.jsonl'), JSON.stringify(o.noDelta ? { type: 'user', sessionId: 'live-sid', cwd: CWD, message: { content: 'x' } } : { type: 'attachment', sessionId: 'live-sid', attachment: { type: 'mcp_instructions_delta', addedNames: ['mc-queue'] } }) + '\n')
+  if (!o.noLog) fs.writeFileSync(path.join(base, 'mc-queue-channel.log'), JSON.stringify({ at: 'x', pid: o.logPid || 501, ev: 'initialized', enabled: true }) + '\n')
   const statLine = (pid, ppid, start) => `${pid} (x) S ${ppid} ` + Array(17).fill('0').join(' ') + ` ${start} 0 0`
   const mk = (pid, ppid, start, argv) => { fs.mkdirSync(path.join(proc, String(pid)), { recursive: true }); fs.writeFileSync(path.join(proc, String(pid), 'stat'), statLine(pid, ppid, start)); fs.writeFileSync(path.join(proc, String(pid), 'cmdline'), argv.join('\0') + '\0') }
   const script = '/opt/x/scripts/maia-handoff/channel-delivery.cjs'
@@ -175,13 +186,16 @@ function fakeProc(t, o) {
   if (!o.noServer) mk(501, 500, '9002', ['node', script])
   fs.writeFileSync(path.join(reg, '500.json'), JSON.stringify({ pid: 500, sessionId: 'live-sid', cwd: CWD, kind: 'interactive', name: 'MC_DESKTOP', procStart: '9001' }))
   fs.writeFileSync(path.join(base, 'handoff-target.json'), JSON.stringify({ schema: 'maia.handoff-target.v1', route: 'MC_DESKTOP', session_id: o.targetSid || 'live-sid' }))
-  return { proc, reg }
+  return { proc, reg, tx }
 }
-const disc = (f) => INS.discover({ procDir: f.proc, regDir: f.reg })
+const disc = (f) => INS.discover({ procDir: f.proc, regDir: f.reg, txDir: f.tx })
 
-test('시작 구성 판정: 실제 MC 기동 모양 = configured / --mcp-config 없음·strict 단독·항목 없음·채널 플래그 없음·ENABLE 꺼짐·서버 미기동 = unconfigured(사유) / 대상 세션 낡음·상태줄 미집계 = 참고', (t) => {
+test('시작 구성 판정: 실제 MC 기동 모양 = configured / --mcp-config 없음·strict 단독·항목 없음·채널 플래그 없음·ENABLE 꺼짐·서버 미기동 = unconfigured(사유) / 대상 세션 낡음 = unconfigured · 연결 근거 없음 = unknown', (t) => {
   let r = disc(fakeProc(t, {})); assert.deepStrictEqual([r.status, r.reasons, r.notes], ['configured', [], ['statusline-ignores-mcp-config-flag']])
-  r = disc(fakeProc(t, { targetSid: 'old-sid' })); assert.deepStrictEqual([r.status, r.notes, r.target.matches_live], ['configured', ['handoff-target-stale', 'statusline-ignores-mcp-config-flag'], false])
+  assert.strictEqual(r.channel_link, 'evidenced')
+  // 2057: 대상 낡음 = configured 아님 / 채널 연결 근거 없음 = unknown
+  r = disc(fakeProc(t, { targetSid: 'old-sid' })); assert.deepStrictEqual([r.status, r.reasons, r.target.matches_live], ['unconfigured', ['target-session-mismatch'], false])
+  for (const [o, why] of [[{ noDelta: true }, 'no-mcp-delta'], [{ noLog: true }, 'server-log'], [{ logPid: 999 }, 'server-log']]) { const x = disc(fakeProc(t, o)); assert.deepStrictEqual([x.status, x.channel_link, x.channel_link_reason], ['unknown', 'unknown', why]) }
   const cases = [
     [{ argv: () => ['claude', '-n', 'MC_DESKTOP'] }, ['no-mcp-config-flag', 'channel-flag-missing']],
     [{ argv: () => ['claude', '-n', 'MC_DESKTOP', '--strict-mcp-config', '--dangerously-load-development-channels', 'server:mc-queue'] }, ['strict-without-mcp-config']],
@@ -217,8 +231,9 @@ test('워렌 영수증: 보내기 직전 같은 바이트로 sha 만 기록(원�
 })
 
 test('정적: 새 장착 파일은 발송·승인·큐 쓰기 모듈을 직접 부르지 않는다(관측 전용)', () => {
-  for (const f of ['lifecycle-install.cjs', 'lifecycle-receipt.cjs', 'lifecycle-adapter.cjs']) {
+  for (const f of ['lifecycle-install.cjs', 'lifecycle-receipt.cjs', 'lifecycle-adapter.cjs', 'lifecycle-retarget.cjs']) {
     const s = fs.readFileSync(path.join(__dirname, f), 'utf8')
-    for (const m of ['channel-delivery', 'local-auto', 'visible-handoff', 'wake-sender']) assert.ok(!s.includes(`require('./${m}`) && !s.includes('notifications/claude/channel'), f + ':' + m)
+    // 2057: 읽기 함수 재사용(require)은 허용하되 발송·조정 진입점은 부르지 않는다
+    for (const call of ['serve(', 'visibleTick(', 'localAutoTick(', '.deliver(', 'H.step(', 'notifications/claude/channel', "require('./wake-sender", "require('./local-auto"]) assert.ok(!s.includes(call), f + ':' + call)
   }
 })

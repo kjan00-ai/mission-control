@@ -1,5 +1,10 @@
 # MC-LIFECYCLE-WIRE-2035 — 기존 MC_DESKTOP 세션 수명주기 장착 명세 + 실제 세션 인수기준
 
+> **MC-ROTATION-2057 갱신:**
+> - §1의 "대상 세션 낡음"은 이제 참고가 아니라 `unconfigured`/`target-session-mismatch`다.
+> - `install`은 `--queue-base`가 필수다.
+> - 라이브 적용·시험 순서는 `2026-12-15-mc-rotation-2057-retarget.md` §3 하나로 대체한다(여기 §3·§5는 단계 정의 참고용).
+
 - 기준: 격리 worktree `/home/bestconsulting/mc-lifecycle-1946/wt` (branch `cand/mc-lifecycle-1946`, 부모 d8b27f4). 로컬 전용, push 없음.
 - 이 단계에서 한 것: 코드·시험·명세 작성만. **운영 설정·기존 세션 쓰기 0, 발송 0.** 실제 세션 대상 동작은 읽기 전용(`discover`, `plan`)과 스크래치 폴더 기록뿐이다.
 - 새/변경 파일: `scripts/maia-handoff/lifecycle-install.cjs`(신규), `lifecycle-receipt.cjs`(신규), `lifecycle-install.test.cjs`(신규), `lifecycle-adapter.cjs`·`lifecycle-adapter.test.cjs`(보강).

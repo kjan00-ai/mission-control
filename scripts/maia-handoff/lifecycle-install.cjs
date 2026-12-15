@@ -18,6 +18,7 @@ const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
 const AD = require('./lifecycle-adapter.cjs')
+const RT = require('./lifecycle-retarget.cjs') // MC-ROTATION-2057: 채널 연결 근거·대상 판정 공용
 
 const MANIFEST_SCHEMA = 'maia.lifecycle.install.v1'
 const WRITE_ENV = 'MAIA_LIFECYCLE_INSTALL'
@@ -38,6 +39,7 @@ function liveSessions(o) {
   let names = []; try { names = fs.readdirSync(reg).filter((n) => /^\d+\.json$/.test(n)) } catch (e) { return { err: 'registry-missing' } }
   const out = []
   for (const n of names) {
+    try { const st = fs.lstatSync(path.join(reg, n)); if (typeof process.getuid === 'function' && st.uid !== process.getuid()) continue } catch (e) { continue } // 남의 등록 파일 불신
     const r = readJsonFile(path.join(reg, n), 65536); const j = r.rec; if (!j) continue
     if (j.name !== (o.name || DEFAULTS.name) || j.kind !== 'interactive' || j.cwd !== (o.cwd || DEFAULTS.cwd) || j.pid !== parseInt(n, 10)) continue
     const ps = P.procStart(j.pid); if (!ps || String(j.procStart) !== ps) continue
@@ -56,7 +58,7 @@ function childrenOf(procDir, ppid) {
 function lastLogLine(f) {
   try { const st = fs.statSync(f); const fd = fs.openSync(f, 'r'); const n = Math.min(st.size, 8192); const b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, st.size - n); fs.closeSync(fd); const ls = b.toString('utf8').split('\n').filter(Boolean); const j = JSON.parse(ls[ls.length - 1]); return { at: j.at, ev: j.ev, status: j.status || null, reason: j.reason || null, mtime: st.mtime.toISOString() } } catch (e) { return null }
 }
-// o: { regDir, procDir, ports, name, cwd, server, statuslineCounts? }
+// o: { regDir, procDir, ports, name, cwd, server, txDir? }
 function discover(o) {
   o = o || {}
   const server = o.server || DEFAULTS.server
@@ -89,13 +91,20 @@ function discover(o) {
     const t = readJsonFile(path.join(base, 'handoff-target.json'), 4096)
     target = t.rec ? { session_id: t.rec.session_id || null, route: t.rec.route || null, matches_live: t.rec.session_id === s.session_id } : { err: t.err }
     if (!t.rec) reasons.push('handoff-target-' + t.err)
-    else if (t.rec.session_id !== s.session_id) notes.push('handoff-target-stale') // 채널 발송 범위가 현재 세션과 다름(/clear 뒤 미갱신) — 발송 0, 상태 표시는 idle 로 보일 수 있음
+    // MC-ROTATION-2057: 발송 범위가 현재 세션과 다름(/clear·재시작 뒤 미갱신) = 구성 불완전. 참고가 아니라 사유로 올려 configured 로 보이지 않게 한다.
+    else if (t.rec.session_id !== s.session_id) reasons.push('target-session-mismatch')
   }
+  // 채널 실제 연결 근거(현재 세션 트랜스크립트의 mc-queue 지시문 적재 + 채널 로그 initialized pid = 실행 중 서버). 없으면 unknown.
+  let link = 'unknown'; let linkReason = null
+  if (entry && base && kids.length === 1) {
+    const tx = RT.txEvidence(o.txDir || path.join(home(), '.claude', 'projects', '-home-bestconsulting-mission-control'), s.session_id); const ini = RT.lastInitialized(base)
+    if (tx.err) linkReason = tx.err; else if (!tx.loaded) linkReason = 'no-mcp-delta'; else if (!ini || ini.pid !== kids[0] || !ini.enabled) linkReason = 'server-log'; else link = 'evidenced'
+  } else linkReason = 'no-server'
   // 상태줄 MCP 수: ~/.claude/statusline.py 는 ~/.claude.json·~/.claude/.mcp.json·<cwd>/.mcp.json 만 센다 → --mcp-config 로만 띄운 mc-queue 는 0 으로 보인다.
   if (mcpFiles.length) notes.push('statusline-ignores-mcp-config-flag')
   if (sources.length && !sources.some((x) => x.split(',').includes('local'))) notes.push('setting-sources-excludes-local') // settings.local.json 장착이 이 세션에 안 먹는다
   return {
-    status: reasons.length ? 'unconfigured' : 'configured', reasons, notes,
+    status: reasons.length ? 'unconfigured' : link !== 'evidenced' ? 'unknown' : 'configured', reasons, notes, channel_link: link, ...(linkReason ? { channel_link_reason: linkReason } : {}),
     session: { pid: s.pid, session_id: s.session_id, state: s.status },
     start: { mcp_config: mcpFiles, strict_mcp_config: strict, channels: chan, settings: settingsFlags, setting_sources: sources.length ? sources : null },
     queue: entry ? { config_file: entryFile, enable: env.MC_QUEUE_CHANNEL_ENABLE === '1', local_auto: env.MC_QUEUE_LOCAL_AUTO === '1', base, approval_dir: env.MC_QUEUE_VISIBLE_APPROVAL_DIR || null, trust_key: env.MC_QUEUE_VISIBLE_TRUST_KEY ? 'set' : null, route: env.MC_QUEUE_ROUTE || 'MC_DESKTOP(default)', server_pid: kids[0] || null, last_log: base ? lastLogLine(path.join(base, 'mc-queue-channel.log')) : null } : null,
@@ -122,7 +131,7 @@ function readTarget(f) {
 }
 // c: { target, eventsDir, stateDir, adapter, node, name, cwd, regDir, remind, installId? }
 function planInstall(c) {
-  for (const k of ['target', 'eventsDir', 'stateDir', 'adapter', 'node', 'cwd', 'regDir']) if (typeof c[k] !== 'string' || !path.isAbsolute(c[k])) return { ok: false, reason: 'arg-' + k }
+  for (const k of ['target', 'eventsDir', 'stateDir', 'adapter', 'node', 'cwd', 'regDir', 'queueBase']) if (typeof c[k] !== 'string' || !path.isAbsolute(c[k])) return { ok: false, reason: 'arg-' + k }
   if (!c.name) return { ok: false, reason: 'arg-name' }
   const t = readTarget(c.target); if (t.err) return { ok: false, reason: t.err }
   if (isObj(t.json.hooks) && Object.values(t.json.hooks).some((a) => Array.isArray(a) && a.some(isAnyOurs))) return { ok: false, reason: 'already-installed' }
@@ -150,7 +159,7 @@ function install(c, env, confirm, nowMs) {
   fs.mkdirSync(path.join(c.stateDir, 'backup'), { recursive: true, mode: 0o700 })
   const backup = p.pre.absent ? null : path.join(c.stateDir, 'backup', `settings.pre.${p.pre.sha.slice(0, 16)}.json`)
   if (backup) writeExcl(backup, p.pre.bytes, 0o600)
-  const man = { schema: MANIFEST_SCHEMA, install_id: p.installId, target: c.target, pre_absent: p.pre.absent, pre_sha: p.pre.sha, pre_mode: p.pre.mode, backup, post_sha: p.post.sha, events: p.events, command: p.command, events_dir: c.eventsDir, adapter: c.adapter, adapter_sha: p.adapterSha, scope: { name: c.name, cwd: c.cwd, reg_dir: c.regDir }, remind: c.remind === true, installed_at: new Date(nowMs || Date.now()).toISOString() }
+  const man = { schema: MANIFEST_SCHEMA, install_id: p.installId, target: c.target, pre_absent: p.pre.absent, pre_sha: p.pre.sha, pre_mode: p.pre.mode, backup, post_sha: p.post.sha, events: p.events, command: p.command, events_dir: c.eventsDir, adapter: c.adapter, adapter_sha: p.adapterSha, scope: { name: c.name, cwd: c.cwd, reg_dir: c.regDir }, queue_base: c.queueBase, remind: c.remind === true, installed_at: new Date(nowMs || Date.now()).toISOString() }
   writeExcl(mpath(c.stateDir), Buffer.from(JSON.stringify(man, null, 1) + '\n'), 0o600)
   if (typeof c.onPlanned === 'function') c.onPlanned() // 시험 전용 지점(경합 재현)
   // 설치 직전 재확인(그 사이 대상이 바뀌었으면 쓰지 않는다)
@@ -218,6 +227,9 @@ function health(o) {
   const ls = liveSessions({ regDir: m.scope.reg_dir || o.regDir, procDir: o.procDir, ports: o.ports, name: m.scope.name, cwd: m.scope.cwd })
   if (ls.err || ls.sessions.length !== 1) { res.session = ls.err || (ls.sessions.length ? 'ambiguous' : 'off'); if (!ls.err && !ls.sessions.length) { res.health = res.reasons[0] || 'session-off'; if (!res.reasons.length) res.reasons.push('session-off'); return res } bad(ls.err || 'session-ambiguous'); res.health = res.reasons[0]; return res }
   const sid = ls.sessions[0].session_id; res.session = { session_id: sid }
+  // MC-ROTATION-2057: 발송 대상이 현재 세션과 다르면(/clear·재시작) 건강하지 않다. 대상을 읽을 수 없으면 unknown 사유.
+  if (typeof m.queue_base !== 'string' || !path.isAbsolute(m.queue_base)) bad('target-unknown')
+  else { const tg = readJsonFile(path.join(m.queue_base, 'handoff-target.json'), 4096); if (!tg.rec) bad('target-unknown'); else { res.target_session_id = tg.rec.session_id || null; if (tg.rec.session_id !== sid) bad('target-session-mismatch') } }
   const evs = AD.readEvents(m.events_dir, sid).events.filter((e) => !e.invalid)
   const lastEv = evs.length ? Math.max(...evs.map((e) => Date.parse(e.at))) : null
   const lastRecv = evs.filter((e) => e.event === 'received').map((e) => Date.parse(e.at)).sort((a, b) => b - a)[0] || null
@@ -245,8 +257,8 @@ if (require.main === module) {
   const a = process.argv.slice(2); const cmd = a[0]
   const opt = (k) => { const i = a.indexOf(k); return i > 0 ? a[i + 1] : undefined }
   const out = (x, code) => { process.stdout.write(JSON.stringify(x, null, 1) + '\n'); process.exitCode = code }
-  const cfg = () => ({ target: opt('--target') || path.join(opt('--cwd') || DEFAULTS.cwd, '.claude', 'settings.local.json'), eventsDir: opt('--events-dir'), stateDir: opt('--state-dir'), adapter: opt('--adapter') || path.join(__dirname, 'lifecycle-adapter.cjs'), node: opt('--node') || process.execPath, name: opt('--name') || DEFAULTS.name, cwd: opt('--cwd') || DEFAULTS.cwd, regDir: opt('--reg-dir') || path.join(home(), '.claude', 'sessions'), remind: a.includes('--remind') })
-  if (cmd === 'discover') { const r = discover({ regDir: opt('--reg-dir'), procDir: opt('--proc-dir'), name: opt('--name'), cwd: opt('--cwd') }); out(r, r.status === 'configured' ? 0 : 3) }
+  const cfg = () => ({ target: opt('--target') || path.join(opt('--cwd') || DEFAULTS.cwd, '.claude', 'settings.local.json'), eventsDir: opt('--events-dir'), stateDir: opt('--state-dir'), adapter: opt('--adapter') || path.join(__dirname, 'lifecycle-adapter.cjs'), node: opt('--node') || process.execPath, name: opt('--name') || DEFAULTS.name, cwd: opt('--cwd') || DEFAULTS.cwd, regDir: opt('--reg-dir') || path.join(home(), '.claude', 'sessions'), queueBase: opt('--queue-base'), remind: a.includes('--remind') })
+  if (cmd === 'discover') { const r = discover({ regDir: opt('--reg-dir'), procDir: opt('--proc-dir'), name: opt('--name'), cwd: opt('--cwd'), txDir: opt('--tx-dir') }); out(r, r.status === 'configured' ? 0 : 3) }
   else if (cmd === 'plan') { const p = planInstall(cfg()); if (!p.ok) out(p, 3); else out({ ok: true, target: cfg().target, pre: { absent: p.pre.absent, sha: p.pre.sha }, post_sha: p.post.sha, events: p.events, command: p.command, adapter_sha: p.adapterSha, preview: JSON.parse(p.post.bytes.toString('utf8')) }, 0) }
   else if (cmd === 'install') { const r = install(cfg(), process.env, a.includes('--confirm')); out(r, r.ok ? 0 : 3) }
   else if (cmd === 'revert') { const r = revert(opt('--state-dir'), process.env, a.includes('--confirm')); out(r, r.ok ? 0 : 3) }
