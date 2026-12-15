@@ -275,7 +275,7 @@ test('착수·완료 거부: 다른 출처 표지·주입 뒤 대표님 입력 �
 
 test('사양·서버: 고정 사양 해시·도메인 분리, capability 는 claude/channel 하나, 소스에 프로세스 실행·네트워크·권한 중계·답장 도구·요약 승인 사슬 없음', async () => {
   assert.equal(C.VISIBLE_SPEC_PINNED[KIND], C.visibleSpecSha(KIND)); assert.notEqual(C.visibleSpecSha(KIND), L.specSha(SUMMARY)); assert.equal(C.visibleSpecSha(SUMMARY), null)
-  assert.ok(C.visibleKindOk(KIND)); assert.deepEqual(Object.keys(C.VISIBLE_TASKS), [KIND])
+  assert.ok(C.visibleKindOk(KIND)); assert.deepEqual(Object.keys(C.VISIBLE_TASKS), [KIND, 'mc-docs-read-v1'])
   const inp = new PassThrough(); const out = new PassThrough(); const msgs = []; out.on('data', (d) => String(d).trim().split('\n').forEach((l) => msgs.push(JSON.parse(l))))
   LIVE.add(inp); C.serve({ in: inp, out, enabled: false, exitOnEnd: false, pollMs: 20 })
   inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28' } }) + '\n')
@@ -690,4 +690,70 @@ test('1301 단위: turnEndLinked 는 직접 연결 또는 허용 1단만 참, �
   assert.equal(C.turnEndLinked([a, e2, sn], 1, a, 0, SID), false) // snapshot 이 표지 뒤
   assert.equal(C.turnEndLinked([a, sn, e2], 2, a, 0, OTHER_SID), false)
   assert.equal(C.turnEndLinked([a, sn, e2], 2, null, -1, SID), false)
+})
+
+// ================= MC-LOCAL-1458: 실제 MC 추적 문서 읽기 고정 작업(mc-docs-read-v1) =================
+// 운영 cwd 의 문서 4개를 Read 로만 읽는다. 기존 서명·세션 결속·앵커·완료 판정 경로를 그대로 쓰고, 사양만 다르다.
+const DOCS = 'mc-docs-read-v1'
+const DOCS_FILES = ['CONTRIBUTING.md', 'SECURITY.md', 'docs/cli-agent-control.md', 'docs/cli-integration.md']
+async function docsJudged(act, o) {
+  o = o || {}
+  const w = world()
+  for (const id of [ID1, ID2]) w.approve(w.request(id, { kind: o.kind1 && id === ID1 ? o.kind1 : DOCS, spec_sha: C.visibleSpecSha(o.kind1 && id === ID1 ? o.kind1 : DOCS) }))
+  const s = w.server(); const t = await s.tick(); assert.equal(t.status, 'sent'); assert.equal(t.request_id, ID1)
+  step(w); w.run(w.sent[0]); step(w); assert.equal((await s.tick()).status, 'handed-off')
+  act(w); step(w, C.LIMITS.QUIET_MS + 1000)
+  const r = await s.tick()
+  return { w, s, r, c: compOf(w, ID1) }
+}
+const readAll = (x, files) => { for (const f of files || DOCS_FILES) x.tool('Read', { input: { file_path: MC + '/' + f }, result: '1\t# doc' }) }
+
+test('1458 사양: 문서 kind 는 고정 해시·운영 cwd·Read 하나·추적 문서 4개, offline 정책, 헤드리스 카탈로그와 분리, 표지 형식 동일', () => {
+  const s = C.VISIBLE_SPECS[DOCS]
+  assert.equal(C.VISIBLE_SPEC_PINNED[DOCS], C.visibleSpecSha(DOCS)); assert.equal(C.VISIBLE_SPEC_PINNED[DOCS], 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763')
+  assert.ok(C.visibleKindOk(DOCS)); assert.equal(s.cwd, MC); assert.equal(MC, '/home/bestconsulting/mission-control'); assert.deepEqual([...s.tools], ['Read']); assert.deepEqual([...s.files], DOCS_FILES)
+  assert.ok(!Object.prototype.hasOwnProperty.call(L.CATALOG, DOCS)); assert.equal(C.VISIBLE_L2_POLICY[DOCS], H.POLICY_OFFLINE); assert.equal(C.planPolicyFor([DOCS, DOCS]), H.POLICY_OFFLINE)
+  assert.equal(s.done, C.VISIBLE_SPECS[KIND].done); assert.equal(s.ack, C.VISIBLE_SPECS[KIND].ack)
+  assert.notEqual(C.visibleSpecSha(DOCS), C.visibleSpecSha(KIND)); assert.ok(!s.files.some((f) => f.split('/').includes('..') || path.isAbsolute(f)))
+  const t = C.VISIBLE_TASKS[DOCS]('X-1', 'n0'); for (const f of DOCS_FILES) assert.ok(t.includes(f)); assert.ok(t.includes(C.doneLine('X-1', 'n0', 'PASS')))
+})
+
+test('1458 정상: 승인된 문서 kind 2건이 기존 경로로 1건씩 발송, 4개 Read 성공 → PASS·근거 4/4, 2번째는 1번 완료 해시에 결속', async () => {
+  const { w, s, r, c } = await docsJudged((x) => { readAll(x); x.end(D(x)) })
+  assert.equal(c.verdict, 'PASS'); assert.equal(c.evidence.files_required, 4); assert.equal(c.evidence.files_confirmed, 4); assert.equal(c.evidence.tool_calls, 4); assert.equal(c.evidence.tool_results_ok, 4)
+  assert.equal(r.status, 'sent'); assert.equal(r.request_id, ID2); assert.equal(w.sent.length, 2)
+  const n1 = w.nonce(ID1); assert.equal(w.sent[0].content, H.handoffText(ID1, n1) + '\n' + C.VISIBLE_TASKS[DOCS](ID1, n1))
+  const a2 = C.readAnchor(w.base, ID2); assert.equal(a2.anchor.kind, DOCS); assert.equal(a2.anchor.prev_completion_sha, c.completion_sha)
+  s.end()
+})
+
+test('1458 부정: 문서 kind 에서 Glob·Grep(사양 밖)·쓰기 도구·범위 밖 Read·3/4 Read·다른 파일 Read·Read 오류·대표님 개입 → PASS 아님, 후속 0', async () => {
+  const stop = async (label, act, want) => {
+    const { w, s, r, c } = await docsJudged(act)
+    assert.equal(r.status, 'stopped', label); assert.equal(c.verdict, want, label); step(w, 60000); await s.tick(); assert.equal(w.sent.length, 1, label + ': 후속 0'); s.end()
+  }
+  await stop('Glob', (x) => { x.tool('Glob', { result: DOCS_FILES.join('\n') }); x.end(D(x)) }, 'NOT-READ-ONLY')
+  await stop('Grep', (x) => { readAll(x); x.tool('Grep'); x.end(D(x)) }, 'NOT-READ-ONLY')
+  await stop('Write', (x) => { x.tool('Write', { input: { file_path: MC + '/SECURITY.md', content: 'x' } }); x.end(D(x)) }, 'NOT-READ-ONLY')
+  await stop('범위 밖 Read', (x) => { x.tool('Read', { input: { file_path: OUTSIDE } }); x.end(D(x)) }, 'OUT-OF-SCOPE')
+  await stop('3/4', (x) => { readAll(x, DOCS_FILES.slice(1)); x.end(D(x)) }, 'PASS-UNVERIFIED')
+  await stop('다른 문서', (x) => { readAll(x, ['README.md', 'CLAUDE.md', 'SECURITY.md', 'docs/quickstart.md']); x.end(D(x)) }, 'PASS-UNVERIFIED')
+  await stop('Read 오류', (x) => { readAll(x, DOCS_FILES.slice(1)); x.tool('Read', { input: { file_path: MC + '/' + DOCS_FILES[0] }, isError: true }); x.end(D(x)) }, 'TOOL-ERROR')
+  await stop('FAIL 보고', (x) => { readAll(x); x.end(D(x, 'FAIL')) }, 'FAIL')
+  await stop('대표님 개입', (x) => { readAll(x); x.owner('잠깐'); x.end(D(x)) }, 'OWNER-INTERRUPTED')
+})
+
+test('1458 서명·결속 유지: 문서 kind 도 서명 없음·다른 키·다른 세션·사양 해시 위조·kind 바꿔치기 승인 → 발송 0', async () => {
+  const cases = [
+    ['무서명', (w, r) => w.approve(r, { sig: '' })],
+    ['다른 키', (w, r) => w.approve(r, { _signer: crypto.generateKeyPairSync('ed25519').privateKey })],
+    ['다른 세션', (w, r) => w.approve(r, { session_id: OTHER_SID })],
+    ['사양 해시 위조', (w, r) => w.approve(r, { spec_sha: C.visibleSpecSha(KIND) })],
+    ['kind 바꿔치기', (w, r) => w.approve(r, { kind: KIND })],
+  ]
+  for (const [label, ap] of cases) {
+    const w = world(); const r = w.request(ID1, { kind: DOCS, spec_sha: C.visibleSpecSha(DOCS) }); ap(w, r)
+    const s = w.server(); await s.tick(); zero(w, label); s.end()
+  }
+  const w = world(); w.approve(w.request(ID1, { kind: DOCS, spec_sha: C.visibleSpecSha(KIND) })); const s = w.server(); await s.tick(); zero(w, '요청 사양 해시 위조'); s.end()
 })

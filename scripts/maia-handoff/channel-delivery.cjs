@@ -65,10 +65,21 @@ const VISIBLE_SPECS = Object.freeze({
       '{CWD} 에서 다음 파일이 모두 있는지 Glob 으로 확인하세요: {FILES}. ' +
       '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 있음) 또는 "{DONE_FAIL}" 로 끝내세요.',
   }),
+  // MC-LOCAL-1458: 실제 MC(운영 cwd)에 이미 있는 git 추적 문서 4개(main·현재 브랜치 공통, 작은 문서)를 Read 로만 읽는 고정 작업. 도구 = Read 하나(존재 확인 kind 보다 좁다).
+  'mc-docs-read-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: ROUTE, cwd: MC_CWD,
+    tools: Object.freeze(['Read']),
+    files: Object.freeze(['CONTRIBUTING.md', 'SECURITY.md', 'docs/cli-agent-control.md', 'docs/cli-integration.md']),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 MC 가시 세션 읽기 전용 문서 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
 })
-const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f' })
+const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f', 'mc-docs-read-v1': 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763' })
 // 가시 kind 별 L2 정책(이 표에 없는 kind = require-l2). 읽기 전용 존재 확인은 무변경 저위험 → offline.
-const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change' })
+const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change', 'mc-docs-read-v1': 'offline-low-risk-no-change' })
 // 워렌 깨우기 지원 경로: 없다(설계 docs/multiagent/designs/2026-12-13-warren-wake-trigger-design.md — 비공개 저장소·워렌 자동화 등록·같은 계정 발화 미실측, 승인 A·B 전).
 const WARREN_WAKE = Object.freeze({ supported: false, reason: 'no-sustainable-warren-wake-path' })
 const fillT = (t, m) => Object.keys(m).reduce((s, k) => s.split('{' + k + '}').join(m[k]), t)
@@ -78,7 +89,8 @@ const visibleSpecSha = (kind) => (Object.prototype.hasOwnProperty.call(VISIBLE_S
 const visibleKindOk = (kind) => {
   const s = Object.prototype.hasOwnProperty.call(VISIBLE_SPECS, kind) ? VISIBLE_SPECS[kind] : null
   return !!s && !Object.prototype.hasOwnProperty.call(L.CATALOG, kind) && VISIBLE_SPEC_PINNED[kind] === visibleSpecSha(kind) &&
-    s.route === ROUTE && s.cwd === MC_CWD && s.tools.every((t) => READ_ONLY_TOOLS.includes(t))
+    s.route === ROUTE && s.cwd === MC_CWD && s.tools.every((t) => READ_ONLY_TOOLS.includes(t)) &&
+    s.ack === VISIBLE_SPECS['mc-visible-presence-v1'].ack && s.done === VISIBLE_SPECS['mc-visible-presence-v1'].done // 판정기(doneLine)가 쓰는 표지 형식과 같아야 한다
 }
 function doneLine(id, nonce, verdict) { return fillT(VISIBLE_SPECS['mc-visible-presence-v1'].done, { ID: id, NONCE: nonce, VERDICT: verdict }) }
 // 요청 kind → 발송 문구(사양에서만 만든다). 사용 불가 kind 는 함수가 없다.
