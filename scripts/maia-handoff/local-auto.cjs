@@ -26,6 +26,11 @@ const ENABLE_ENV = 'MC_QUEUE_LOCAL_AUTO'
 const REPOS_ENV = 'MC_QUEUE_LOCAL_AUTO_REPOS' // 선행 커밋 허용 저장소(절대 경로, ':' 구분). MC 작업 폴더는 언제나 포함.
 const LINK_SCHEMA = 'maia.mc-local-link.v1'
 const LINK_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'predecessor_task_id', 'project', 'route', 'schema', 'session_id', 'sig', 'successor_request_id', 'successor_request_sha'])
+// MC-LOCAL-BATCH-1706: 연결 v2 = 선행 종류를 서명 안에 명시. 'turn-end'(v1 과 같은 MAIA-TASK-END 턴 표지) | 'channel-pass'(이전 채널 요청의 완료 원장 PASS + 재검증).
+//   여러 건을 한 번에 등록(연결 R1←턴표지, R2←R1, R3←R2 …)하면 각 건의 실제 PASS 완료 뒤에만 다음 건이 재등록 없이 이어진다. 서명 도메인이 달라 v1 서명을 v2 로 바꿔 쓸 수 없다.
+const LINK2_SCHEMA = 'maia.mc-local-link.v2'
+const LINK2_FIELDS = Object.freeze([...LINK_FIELDS, 'predecessor_kind'].sort())
+const PRED_KINDS = Object.freeze(['turn-end', 'channel-pass'])
 const TOOL_START_SCHEMA = 'maia.mc-local-tool-start.v2' // v2(1640): 결과 연결(use_uuid·result_uuid·result_ok·result_at)
 const LIMITS = Object.freeze({ DISPATCH_WINDOW_MS: 30 * 60 * 1000, MAX_LINKS: 50, MAX_LINK_BYTES: 2048 })
 const HEX64 = /^[0-9a-f]{64}$/
@@ -33,8 +38,10 @@ const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 const keysIs = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
 const ts = (x) => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(x) ? Date.parse(x) : NaN)
 const iso = (ms) => new Date(ms).toISOString()
-const linkPayload = (k) => Buffer.from(JSON.stringify({ domain: 'maia.mc-local-link-sig.v1', v: LINK_FIELDS.filter((f) => f !== 'sig').map((f) => [f, k[f]]) }), 'utf8')
-const linkSha = (k) => crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-local-link-digest.v1', v: LINK_FIELDS.map((f) => [f, k[f]]) })).digest('hex')
+const fieldsOf = (k) => (isObj(k) && k.schema === LINK2_SCHEMA ? LINK2_FIELDS : LINK_FIELDS)
+const linkPayload = (k) => Buffer.from(JSON.stringify({ domain: k.schema === LINK2_SCHEMA ? 'maia.mc-local-link-sig.v2' : 'maia.mc-local-link-sig.v1', v: fieldsOf(k).filter((f) => f !== 'sig').map((f) => [f, k[f]]) }), 'utf8')
+const linkSha = (k) => crypto.createHash('sha256').update(JSON.stringify({ domain: k.schema === LINK2_SCHEMA ? 'maia.mc-local-link-digest.v2' : 'maia.mc-local-link-digest.v1', v: fieldsOf(k).map((f) => [f, k[f]]) })).digest('hex')
+const predKind = (k) => (k.schema === LINK2_SCHEMA ? k.predecessor_kind : 'turn-end')
 const linksDir = (approvalDir) => path.join(approvalDir, 'links')
 const apaths = (base) => { const a = path.join(C.vpaths(base).queue, '..', 'auto'); return { fired: path.join(a, 'fired'), stops: path.join(a, 'stops'), toolStarts: path.join(a, 'tool-starts') } }
 const exists = (f) => L.probe(f) // true / false / null(판정 불가)
@@ -44,8 +51,11 @@ function readLink(dir, name, trust, nowMs) {
   const r0 = C.readTrusted(path.join(dir, name), LIMITS.MAX_LINK_BYTES)
   if (r0.missing) return { reason: 'link-missing' }
   let k = null; if (!r0.err) try { k = JSON.parse(r0.raw) } catch (e) { k = null }
-  if (!keysIs(k, LINK_FIELDS) || k.schema !== LINK_SCHEMA || name !== k.successor_request_id + '.json') return { reason: 'link-invalid' }
+  const v2 = isObj(k) && k.schema === LINK2_SCHEMA
+  if (!(v2 ? keysIs(k, LINK2_FIELDS) : keysIs(k, LINK_FIELDS) && k.schema === LINK_SCHEMA) || name !== k.successor_request_id + '.json') return { reason: 'link-invalid' }
   if (!L.REQ_RE.test(k.successor_request_id) || !HEX64.test(k.successor_request_sha) || !B.RE.task.test(k.predecessor_task_id)) return { reason: 'link-invalid' }
+  if (v2 && (!PRED_KINDS.includes(k.predecessor_kind) || (k.predecessor_kind === 'channel-pass' && !L.REQ_RE.test(k.predecessor_task_id)))) return { reason: 'link-invalid' }
+  if (k.predecessor_task_id === k.successor_request_id) return { reason: 'link-invalid' } // 자기 자신을 선행으로 = 무한 고리
   if (typeof k.sig !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(k.sig)) return { reason: 'link-invalid' }
   if (!isObj(trust) || !trust.key || k.key_fpr !== trust.fpr) return { reason: 'link-key-untrusted' }
   let ok = false; try { ok = crypto.verify(null, linkPayload(k), trust.key, Buffer.from(k.sig, 'base64')) } catch (e) { ok = false }
@@ -75,6 +85,27 @@ function predecessorEnd(entries, link, sid, repos) {
   if (ev.wait) return { wait: 'predecessor-' + ev.wait }
   if (!repos.some((r) => B.verifyCommit(r, commit))) return { stop: 'predecessor-commit-unknown' }
   return { ok: true, at: ev.at, uuid: ev.uuid, commit, evidence: ev.evidence, idx: entries.findIndex((e) => e.uuid === ev.uuid) }
+}
+
+// 이전 채널 요청의 실제 PASS 완료(MC-LOCAL-BATCH-1706): 신뢰된 완료 원장(visible/completions, channel-delivery 가 배타 기록) + passRevalidated(같은 앵커·기준으로 재계산해도 PASS).
+//   완료 청구·연결·트랜스크립트 문구는 근거가 아니다. 선행이 정지·보류·FAIL 이면 사슬은 여기서 끝(정지 기록) — 뒤 건이 기다리며 남지 않는다.
+//   반환 { ok, at, uuid, completion_sha, idx } | { wait } | { stop }
+function predecessorPass(o, entries, link, sid) {
+  const pid = link.predecessor_task_id; const ap = apaths(o.base); const hp = H.hpaths(o.base)
+  const ps = exists(path.join(ap.stops, pid + '.json')); if (ps === null) return { wait: 'state-unprobeable' }; if (ps) return { stop: 'predecessor-stopped' }
+  const ph = exists(path.join(hp.hholds, pid + '.json')); if (ph === null) return { wait: 'state-unprobeable' }; if (ph) return { stop: 'predecessor-held' }
+  const c = C.readCompletion(o.base, pid)
+  if (c.missing) return { wait: 'predecessor-not-complete' }
+  if (!c.rec) return { stop: 'predecessor-' + (c.err || 'completion-invalid') }
+  const rec = c.rec
+  if (rec.verdict !== 'PASS') return { stop: 'predecessor-not-pass' }
+  if (rec.session_id !== sid) return { stop: 'predecessor-session-mismatch' }
+  const at = ts(rec.done_at); if (!Number.isFinite(at)) return { stop: 'predecessor-completion-invalid' }
+  if (at < ts(link.approved_at)) return { stop: 'predecessor-end-before-claim' } // 연결 승인 전에 끝난 완료로 다음 건을 열지 않는다
+  if (!C.passRevalidated(o.base, rec, rec.plan_sha, o.txDir)) return { stop: 'predecessor-pass-unverified' }
+  const idx = entries.findIndex((e) => e.uuid === rec.evidence.turn_end_uuid)
+  if (idx < 0) return { stop: 'predecessor-turn-end-missing' }
+  return { ok: true, at: rec.done_at, uuid: rec.evidence.turn_end_uuid, completion_sha: rec.completion_sha, idx }
 }
 
 const touchedPaths = (base, id) => { const p = H.hpaths(base); return [p.reserved, p.hclaims, p.hsent, p.hstarts, p.hholds].map((d) => path.join(d, id + '.json')) }
@@ -110,7 +141,8 @@ function linkedSelect(o, target, nowMs) {
     const id = k.successor_request_id; const stop = (reason, extra) => stops.push(stopRec(o.base, id, reason, { predecessor_task_id: k.predecessor_task_id, ...(extra || {}) }, nowMs))
     if (byPre.get(k.predecessor_task_id) > 1) { stop('link-duplicate-predecessor'); continue }
     if (k.session_id !== sid) { stop('link-session-mismatch'); continue } // 세션 교체·재시작 = 그 연결은 끝
-    const pe = predecessorEnd(entries, k, sid, o.repoAllow || [W.MC_CWD])
+    const cp = predKind(k) === 'channel-pass'
+    const pe = cp ? predecessorPass(o, entries, k, sid) : predecessorEnd(entries, k, sid, o.repoAllow || [W.MC_CWD])
     if (pe.wait) { waits.push({ request_id: id, reason: pe.wait }); continue }
     if (pe.stop) { stop(pe.stop); continue }
     if (entries.slice(pe.idx + 1).some((e) => e.sessionId === sid && PX.isOwnerPrompt(e))) { stop('owner-intervened', { completed_at: pe.at }); continue }
@@ -119,8 +151,8 @@ function linkedSelect(o, target, nowMs) {
     if (e.reason) { stop(e.reason, { completed_at: pe.at }); continue } // 요청·가시 승인 없음·무효·만료
     if (e.req.request_sha !== k.successor_request_sha) { stop('link-request-mismatch'); continue }
     if ((o.l2Policy || C.VISIBLE_L2_POLICY)[e.req.kind] !== H.POLICY_OFFLINE) { stop('l2-required', { kind: e.req.kind }); continue } // o.l2Policy = 시험 주입(운영 진입점은 넘기지 않음)
-    const fired = { request_id: id, predecessor_task_id: k.predecessor_task_id, predecessor_commit: pe.commit, predecessor_end_uuid: pe.uuid, predecessor_end_evidence: pe.evidence,
-      completed_at: pe.at, link_sha: linkSha(k), session_id: sid, at: iso(nowMs) }
+    const fired = { request_id: id, predecessor_task_id: k.predecessor_task_id, predecessor_kind: predKind(k), predecessor_commit: cp ? null : pe.commit, predecessor_completion_sha: cp ? pe.completion_sha : null,
+      predecessor_end_uuid: pe.uuid, predecessor_end_evidence: cp ? 'completion-pass-revalidated' : pe.evidence, completed_at: pe.at, link_sha: linkSha(k), session_id: sid, at: iso(nowMs) }
     const w = L.createDurable(path.join(ap.fired, id + '.json'), fired)
     if (!w.ok) return { reason: 'fired-unwritable' }
     if (!w.created) continue // 다른 tick·인스턴스가 먼저 발사 = 중복 0
@@ -191,6 +223,28 @@ async function localAutoTick(o) {
   return ts0.length ? { ...r, tool_starts: ts0 } : r
 }
 
+// 사슬 현황 보고(읽기 전용, 아무것도 쓰지 않는다): 영구 정지 표지와 연결마다 상태. 승인 만료·정지 사유·완료 판정을 그대로 드러낸다.
+//   state: 'stopped'(정지 기록 사유) | 'completed'(완료 원장 판정) | 'held'(step 보류) | 'dispatched'(발사·진행 중) | 'expired'(연결 승인 만료) | 'invalid'(연결 무효) | 'pending'(선행 대기)
+function batchReport(o) {
+  const nowMs = o.now ? o.now() : Date.now(); const ap = apaths(o.base); const hp = H.hpaths(o.base)
+  const permanent = L.stopMarker(hp, null)
+  const dir = linksDir(o.approvalDir); let names = []
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort().slice(0, LIMITS.MAX_LINKS) } catch (e) { return { permanent_stop: permanent, error: 'links-unreadable', links: [] } }
+  const readJ = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { return null } }
+  const links = names.map((n) => {
+    const id = n.slice(0, -5); const lr = readLink(dir, n, o.trust, nowMs); const k = lr.link
+    const row = { request_id: id, predecessor: k ? k.predecessor_task_id : null, predecessor_kind: k ? predKind(k) : null, expires_at: k ? k.expires_at : null }
+    const st = readJ(path.join(ap.stops, n)); if (st) return { ...row, state: 'stopped', reason: st.reason }
+    const c = C.readCompletion(o.base, id); if (c.rec) return { ...row, state: 'completed', verdict: c.rec.verdict }
+    const hd = readJ(path.join(hp.hholds, n)); if (hd) return { ...row, state: 'held', reason: hd.reason || null }
+    if (exists(path.join(ap.fired, n))) return { ...row, state: 'dispatched' }
+    if (lr.reason === 'link-expired') return { ...row, state: 'expired', reason: 'approval-expired' }
+    if (lr.reason) return { ...row, state: 'invalid', reason: lr.reason }
+    return { ...row, state: 'pending' }
+  })
+  return { permanent_stop: permanent, links }
+}
+
 // 서버 시작 시 1회: 허용 저장소 목록(절대 경로·실재 디렉터리). 잘못된 항목은 버린다(MC 작업 폴더는 언제나 포함).
 function reposFromEnv(v) {
   const out = [W.MC_CWD]
@@ -198,4 +252,4 @@ function reposFromEnv(v) {
   return out
 }
 
-module.exports = { ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, firstToolStart, recordToolStarts, localAutoTick, reposFromEnv }
+module.exports = { LINK2_SCHEMA, LINK2_FIELDS, PRED_KINDS, predecessorPass, batchReport, ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, firstToolStart, recordToolStarts, localAutoTick, reposFromEnv }
