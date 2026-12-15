@@ -119,6 +119,9 @@ function stopRec(base, id, reason, extra, nowMs) {
 // visibleTick 의 선택 포트: 완료가 확인된 서명 연결의 다음 요청 1건만. 일반 큐 요청(연결 없음)은 고르지 않는다.
 function linkedSelect(o, target, nowMs) {
   const dir = linksDir(o.approvalDir)
+  // MC-DOC-ONE-HARDEN-2247: 같은 base 에 열린 단건 문서 작업(doc-one)이 있으면 고르지 않는다(교차 종류 동시 발송 0). 판단 불가 = 보류.
+  const DO = require('./doc-one.cjs'); const docOpen = () => { const t = DO.openTask(o.base); return t.err ? 'doc-one-state-unknown' : t.id ? 'other-kind-active' : null }
+  const d0 = docOpen(); if (d0) return { reason: d0 }
   const de = C.approvalDirErr(dir, o.base); if (de) return { reason: 'links-' + de }
   let names; try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort() } catch (e) { return { reason: 'links-unreadable' } }
   if (names.length > LIMITS.MAX_LINKS) return { reason: 'links-overfull' }
@@ -158,6 +161,7 @@ function linkedSelect(o, target, nowMs) {
     const w = L.createDurable(path.join(ap.fired, id + '.json'), fired)
     if (!w.ok) return { reason: 'fired-unwritable' }
     if (!w.created) continue // 다른 tick·인스턴스가 먼저 발사 = 중복 0
+    const d1 = docOpen(); if (d1) { stops.push(stopRec(o.base, id, d1, null, nowMs)); return { reason: d1, skipped: stops } } // 발사 뒤 겹침 = 전달 없이 정지(재발사 0)
     return { jobs: [{ seq: 1, request_id: id, request_sha: e.req.request_sha, approval_sha: e.approval.approval_sha }], policy: H.POLICY_OFFLINE, skipped: stops, skipped_total: stops.length }
   }
   return { jobs: [], policy: H.POLICY_OFFLINE, skipped: stops, skipped_total: stops.length, idle: waits.length ? 'awaiting-predecessor' : 'no-linked-request', waits }
