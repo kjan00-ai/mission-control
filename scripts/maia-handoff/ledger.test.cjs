@@ -303,3 +303,25 @@ test('검증 안 된 큰 철회 항목이 들어와도 읽을 수 없는 줄을 
   assert.strictEqual(L.snapshot().ok, true); assert.strictEqual(state(L, x.task_id), 'reserved') // 원장이 계속 읽히고 상태 불변
   assert.ok(lines(d).every((l) => Buffer.byteLength(JSON.stringify(l)) <= LG.LIMITS.MAX_LINE))
 })
+// U8(사양 §4.1): 실제 프로세스·기본 생존 판정(defaultAlive)으로 잠금 회수를 확인한다. 모의 alive 를 쓰지 않는다.
+//   죽은 소유자 = 정상 회수(모든 OS). 재사용 PID(살아 있는 다른 프로세스가 같은 PID) = Linux 는 시작 시각 불일치로 회수,
+//   Windows 등 시작 시각을 모르는 OS 는 막힘만(fail-closed, 자동 회수 없음 — 대표님 확인 후 수동 해소).
+test('U8: 실제 죽은 소유자 잠금은 기본 생존 판정으로 회수된다', () => {
+  const d = tmp(); const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' })
+  const pid = Number(r.stdout); assert.ok(Number.isSafeInteger(pid) && pid > 0)
+  fs.writeFileSync(path.join(d, 'ledger.lock'), JSON.stringify({ pid, start: LG.procStart(pid) === null ? null : 'gone', nonce: 'x' }))
+  const L = LG.openLedger(d, { now: () => T0 }); const x = q(); const out = L.reserve(x)
+  assert.strictEqual(out.ok, true, out.reason); assert.strictEqual(lines(d)[0].kind, 'lock-recovered')
+})
+test('U8: 재사용 PID 모의(살아 있는 다른 프로세스 + 다른 시작 시각) — Linux 회수, 그 밖 OS 막힘만', async () => {
+  const d = tmp(); const ch = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore', windowsHide: true })
+  try {
+    await new Promise((res) => setTimeout(res, 300))
+    fs.writeFileSync(path.join(d, 'ledger.lock'), JSON.stringify({ pid: ch.pid, start: 'reused-' + Date.now(), nonce: 'x' }))
+    const L = LG.openLedger(d, { now: () => T0 }); const r = L.reserve(q())
+    if (process.platform === 'linux') { assert.strictEqual(r.ok, true, r.reason); assert.strictEqual(lines(d)[0].kind, 'lock-recovered') } else {
+      assert.strictEqual(r.reason, 'locked'); assert.ok(!fs.existsSync(path.join(d, 'ledger.log')), '막힘만: 원장에 아무것도 쓰지 않음')
+      assert.strictEqual(L.reserve(q()).reason, 'locked') // 반복해도 회수 없음
+    }
+  } finally { ch.kill() }
+})
