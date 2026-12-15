@@ -40,6 +40,7 @@ const RP = require('./route-profile.cjs').active // MC-LOCAL-AIV-MD-1755: 경로
 
 const SERVER = 'mc-queue'
 const ROUTE = RP.route
+const SB = require('./stop-hook-bridge.cjs') // MC-WIN-STOP-EVIDENCE-1910
 const MC_CWD = RP.cwd // 이름은 그대로(대상 경로의 작업 폴더). MC 면 /home/bestconsulting/mission-control
 const ENABLE_ENV = 'MC_QUEUE_CHANNEL_ENABLE'
 const BASE_ENV = 'MC_QUEUE_BASE' // 기본값 없음: 명시해야만 돈다(운영 기준 폴더로 조용히 붙지 않게)
@@ -353,7 +354,11 @@ const TURN_END_BRIDGE = Object.freeze(['prompt_snapshot'])
 // 표지 es[i] 가 최종 assistant last(es 안 위치 li)에 연결되는가: 직접(parentUuid = last.uuid) 또는
 // 같은 세션·같은 작업 폴더·본선의 prompt_snapshot attachment 정확히 1개(last 뒤·표지 앞, uuid 유일, 그 parentUuid = last.uuid)를 거쳐서.
 // 다른 종류 attachment·사용자·도구·다른 턴·다른 세션·사이드체인·누락·uuid 중복·2단 이상 = 연결 아님(→ 대기 → TIMEOUT).
+// MC-WIN-STOP-EVIDENCE-1910: Windows 경로(RP.win)에 한해 검증된 네이티브 Stop hook_success attachment 정확히 1단 경유도 연결(stop-hook-bridge 조건 전부). posix(MC) 불변.
 function turnEndLinked(es, i, last, li, sid) {
+  return snapshotLinked(es, i, last, li, sid) || (RP.win === true && SB.winStopBridge(es, i, last, li, sid, MC_CWD).ok)
+}
+function snapshotLinked(es, i, last, li, sid) {
   const e = es[i]; if (!e || !last || typeof last.uuid !== 'string' || !last.uuid) return false
   if (e.parentUuid === last.uuid) return true
   if (typeof e.parentUuid !== 'string' || !e.parentUuid || !(li >= 0 && li < i)) return false

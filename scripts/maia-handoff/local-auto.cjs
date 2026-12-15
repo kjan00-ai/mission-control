@@ -81,7 +81,7 @@ function predecessorEnd(entries, link, sid, repos) {
   if (!commits.size) return { wait: 'predecessor-not-complete' }
   if (commits.size > 1) return { stop: 'predecessor-end-ambiguous' }
   const commit = [...commits][0]
-  const ev = W.endEvidence(entries, { task_id: link.predecessor_task_id, session_id: sid, commit, claimed_at: link.approved_at, cwd: RP.cwd }, 'summary')
+  const ev = W.endEvidence(entries, { task_id: link.predecessor_task_id, session_id: sid, commit, claimed_at: link.approved_at, cwd: RP.cwd, winStopBridge: RP.win === true }, 'summary')
   if (ev.reject) return { stop: 'predecessor-' + ev.reject }
   if (ev.wait) return { wait: 'predecessor-' + ev.wait }
   if (!repos.some((r) => B.verifyCommit(r, commit))) return { stop: 'predecessor-commit-unknown' }

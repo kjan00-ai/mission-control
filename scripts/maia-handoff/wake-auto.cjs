@@ -14,6 +14,7 @@ const os = require('os')
 const path = require('path')
 const B = require('./handoff-bus.cjs')
 const W = require('./wake-adapter.cjs')
+const SB = require('./stop-hook-bridge.cjs') // MC-WIN-STOP-EVIDENCE-1910
 const S = require('./wake-sender.cjs')
 
 const MC_CWD = '/home/bestconsulting/mission-control'
@@ -101,6 +102,13 @@ function endEvidence(entries, c, mode) {
   const at = B.utcNow(t)
   const linked = es.findIndex((e, i) => i > li && e.type === 'system' && e.subtype === 'stop_hook_summary' && e.parentUuid === last.uuid)
   if (linked >= 0) return es[linked].preventedContinuation === true ? { wait: 'continuation-prevented' } : { ok: true, at, evidence: 'stop-hook-summary', uuid: last.uuid }
+  // MC-WIN-STOP-EVIDENCE-1910: Windows 경로만(호출자가 winStopBridge:true) — 그 턴의 첫 summary 가 검증된 네이티브 Stop attachment 정확히 1단 경유일 때
+  if (c.winStopBridge === true) {
+    const si = es.findIndex((e, i) => i > li && e.type === 'system' && e.subtype === 'stop_hook_summary')
+    if (si >= 0 && es[si].preventedContinuation === true) return { wait: 'continuation-prevented' }
+    const b = si >= 0 ? SB.winStopBridge(es, si, last, li, c.session_id, c.cwd) : null
+    if (b && b.ok) return { ok: true, at, evidence: 'stop-hook-summary-via-stop-attachment', uuid: last.uuid, bridge_uuid: b.bridge_uuid }
+  }
   if (mode === 'stop-hook' && !es.slice(li + 1).some(e => e.type === 'user' || e.type === 'assistant')) return { ok: true, at, evidence: 'stop-hook', uuid: last.uuid }
   return { wait: 'turn-end-unlinked' }
 }
