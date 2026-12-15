@@ -173,3 +173,84 @@ test('CLI 진입점 격리 재현: hook(여러 사건) → state, state 는 아�
   const j = JSON.parse(s.stdout); assert.deepStrictEqual(Object.keys(j.hooks).sort(), ['Notification', 'PostToolUse', 'SessionStart', 'Stop', 'StopFailure', 'SubagentStop', 'UserPromptSubmit'])
   assert.strictEqual(snap(), before)
 })
+
+// ---------------- MC-LIFECYCLE-WIRE-2035: 장착 보강(범위 관문·종료 줄 안내·커밋 없는 작업·직접/RC ≠ 승인) ----------------
+function regEnv(t, regs) {
+  const reg = fs.mkdtempSync(path.join(os.tmpdir(), 'lcreg2035-')); t.after(() => fs.rmSync(reg, { recursive: true, force: true }))
+  for (const r of regs) fs.writeFileSync(path.join(reg, r.pid + '.json'), JSON.stringify(r))
+  return reg
+}
+// 가짜 조상 사슬: 100(hook) → 90(sh) → 80(claude) → 1
+const PORTS = (starts) => ({ selfPid: 100, ppidOf: (p) => ({ 100: 90, 90: 80, 80: 1 })[p] || null, procStart: (p) => (starts || { 80: '5222237' })[p] || null })
+const SCOPE = (d, reg, x) => ({ ...ENV(d), [AD.SCOPE_NAME_ENV]: 'MC_DESKTOP', [AD.SCOPE_CWD_ENV]: CWD, [AD.REG_DIR_ENV]: reg, ...(x || {}) })
+const REGREC = (x) => ({ pid: 80, sessionId: REAL.direct1927.sid, cwd: CWD, kind: 'interactive', name: 'MC_DESKTOP', procStart: '5222237', ...(x || {}) })
+
+test('2035 범위 관문: 조상 세션 등록이 MC_DESKTOP·cwd·interactive·procStart 일치일 때만 기록, 다른 세션·죽은 pid·등록 없음은 무기록', (t) => {
+  const d = env(t); const sid = REAL.direct1927.sid
+  const p = JSON.stringify({ session_id: sid, hook_event_name: 'Stop' })
+  const cases = [
+    [REGREC(), true, null],
+    [REGREC({ name: 'OTHER' }), false, 'scope-other-session'],
+    [REGREC({ cwd: '/tmp' }), false, 'scope-other-session'],
+    [REGREC({ kind: 'sdk' }), false, 'scope-other-session'],
+    [REGREC({ procStart: '999' }), false, 'scope-not-live'],
+  ]
+  for (const [r, wrote, reason] of cases) {
+    const reg = regEnv(t, [r]); const x = AD.hookMain(SCOPE(d, reg), p, Date.now(), PORTS())
+    assert.deepStrictEqual([x.wrote, x.reason || null], [wrote, reason], JSON.stringify(r))
+  }
+  const empty = regEnv(t, []); assert.strictEqual(AD.hookMain(SCOPE(d, empty), p, Date.now(), PORTS()).reason, 'scope-no-session')
+  assert.strictEqual(AD.hookMain(SCOPE(d, empty, { [AD.SCOPE_CWD_ENV]: 'rel' }), p, Date.now(), PORTS()).reason, 'scope-config')
+  // /clear 직후 등록 sessionId 가 아직 옛 값이어도 기록은 하되 진단값으로 남긴다
+  const reg = regEnv(t, [REGREC({ sessionId: 'old-session' })]); AD.hookMain(SCOPE(d, reg), p, Date.now(), PORTS())
+  const evs = AD.readEvents(d.events, sid).events; assert.deepStrictEqual(evs.map((e) => e.reg_session_match), [true, false])
+})
+
+test('2035 종료 줄 안내: REMIND=1 + 라벨 배정만 additionalContext 1건, 채널 표지·일반 질문·REMIND 없음 = 출력 없음, 안내문에 완성 표지 없음', (t) => {
+  const d = env(t); const r = REAL.direct1927; const reg = regEnv(t, [REGREC()])
+  const ups = (prompt, x) => AD.hookMain(SCOPE(d, reg, x), JSON.stringify({ session_id: r.sid, hook_event_name: 'UserPromptSubmit', prompt }), Date.now(), PORTS())
+  const on = { [AD.REMIND_ENV]: '1' }
+  const out = ups(labelText(r.task), on).output
+  assert.strictEqual(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
+  const ctx = out.hookSpecificOutput.additionalContext
+  assert.ok(ctx.includes(r.task) && !new RegExp(`MAIA-TASK-END ${r.task} ([0-9a-f]{40}|none)`).test(ctx) && !ctx.includes(RAW))
+  assert.strictEqual(ups(labelText(r.task)).output, undefined)
+  assert.strictEqual(ups('일반 질문입니다', on).output, null)
+  assert.strictEqual(ups(`MAIA-HANDOFF ${r.task} abcdef0123456789`, on).output, null)
+  // 범위 밖 세션이면 기록도 안내도 없다
+  const other = regEnv(t, [REGREC({ name: 'OTHER' })])
+  const x = AD.hookMain(SCOPE(d, other, on), JSON.stringify({ session_id: r.sid, hook_event_name: 'UserPromptSubmit', prompt: labelText(r.task) }), Date.now(), PORTS())
+  assert.deepStrictEqual([x.wrote, x.output], [false, undefined])
+})
+
+test('2035 커밋 없는 작업: 마지막 줄 none + 연결 종료 + 종료 기록 + 도구 성공 = completed-no-commit(커밋 완료와 구분), 도구 없음·입력 쪽 표지·종료 기록 없음은 완료 아님', (t) => {
+  const d = env(t); const r = REAL.direct1927; const t0 = Date.parse(r.t)
+  writeTx(d, r.sid, turn(r.sid, realUser(r), r.t, r.task, 'none'))
+  lifecycleHooks(d, r.sid, labelText(r.task), t0)
+  let it = fold(d).items[0]
+  assert.deepStrictEqual([it.state, it.artifact, it.commit], ['completed-no-commit', 'completed', null])
+  // 도구 성공 이벤트가 없으면 완료가 아니다
+  const d2 = env(t); writeTx(d2, r.sid, turn(r.sid, realUser(r), r.t, r.task, 'none'))
+  hook(d2, { session_id: r.sid, hook_event_name: 'UserPromptSubmit', prompt: labelText(r.task) }, t0); hook(d2, { session_id: r.sid, hook_event_name: 'Stop' }, t0 + 6000)
+  assert.strictEqual(fold(d2).items[0].state, 'no-commit-without-tool')
+  // 종료 기록 없음
+  const d3 = env(t); writeTx(d3, r.sid, turn(r.sid, realUser(r), r.t, r.task, 'none')); lifecycleHooks(d3, r.sid, labelText(r.task), t0, { noStop: true })
+  assert.notStrictEqual(fold(d3).items[0].state, 'completed-no-commit')
+  // 사람이 입력에 표지를 넣은 경우 = 거부
+  const d4 = env(t); const u = realUser(r); const txt = labelText(r.task) + `\nMAIA-TASK-END ${r.task} none`; u.message.content = txt
+  writeTx(d4, r.sid, turn(r.sid, u, r.t, r.task, 'none')); lifecycleHooks(d4, r.sid, txt, t0)
+  it = fold(d4).items[0]; assert.deepStrictEqual([it.state, it.artifact], ['artifact-rejected', 'rejected'])
+  // 표지 없는 종료 = 기존대로 turn-ended-no-artifact
+  const d5 = env(t); writeTx(d5, r.sid, turn(r.sid, realUser(r), r.t, r.task, null, true)); lifecycleHooks(d5, r.sid, labelText(r.task), t0)
+  assert.strictEqual(fold(d5).items[0].state, 'turn-ended-no-artifact')
+})
+
+test('2035 직접·RC 입력은 승인이 아님: 출처만 표시하고 상태 출력에 승인·다음 배정 필드가 없다, 영수증 없으면 unconfirmed', (t) => {
+  const d = env(t); const r = REAL.auto1742; const t0 = Date.parse(r.t)
+  writeTx(d, r.sid, turn(r.sid, realUser(r), r.t, r.task, 'none')); lifecycleHooks(d, r.sid, labelText(r.task), t0)
+  assert.strictEqual(fold(d).items[0].source, 'unconfirmed')
+  receipt(d, r, 'direct', 'rc', '2026-12-15T08:41:40.000Z')
+  const it = fold(d).items[0]
+  assert.deepStrictEqual([it.source, it.state], ['direct-rc', 'completed-no-commit'])
+  for (const k of Object.keys(it)) assert.ok(!/approv|next|dispatch|l2/i.test(k), k)
+})
