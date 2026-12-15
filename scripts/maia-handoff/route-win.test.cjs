@@ -76,7 +76,7 @@ async function world() {
     const inp = new PassThrough(); const out = new PassThrough()
     out.on('data', (b) => String(b).split('\n').filter(Boolean).forEach((l) => { const m = JSON.parse(l); if (m.method === 'notifications/claude/channel') sent.push(m.params) }))
     const sv = C.serve({ in: inp, out, exitOnEnd: false, pollMs: BIG, enabled: true, base, approvalDir: appr, trustKey, trustFpr: fpr, ppid: PPID, sessionsDir: sessions, procDir: proc, txDir: tx, now: () => now,
-      fire: (x) => LA.localAutoTick({ ...x, repoAllow: LA.reposFromEnv(''), ...(extra || {}) }) })
+      fire: (x) => LA.localAutoTick({ ...x, repoAllow: RP.win ? LA.reposFromEnv('') : LA.reposFromEnv(REPO), ...(extra || {}) }) }) // win32 = 실제 작업 폴더만, posix = MC + 이 저장소
     inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n'); inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
     LIVE.add(inp); return sv
   }
@@ -189,3 +189,11 @@ if (RP.win) {
     assert.strictEqual(JSON.parse(fs.readFileSync(f, 'utf8')).a, 1)
   })
 }
+
+test(`[${RP.route}] 연결 범위: 다른 프로젝트·경로로 서명된 연결 = link-scope 정지·발송 0(대조군 = 정상 발송)`, async () => {
+  const other = RP.route === 'MC_DESKTOP' ? { project: 'AIV', route: 'AIV_DESKTOP' } : { project: 'MC', route: 'MC_DESKTOP' }
+  for (const o of [other, { project: other.project }, { route: other.route }]) {
+    const w = await world(); const r1 = w.request(ID1); w.approve(r1); w.link2(r1, PRE, o); const s = w.server(); w.predecessor()
+    await s.tick(); assert.deepStrictEqual(ids(w), [], JSON.stringify(o)); assert.strictEqual(w.stops()[ID1], 'link-scope')
+  }
+})
