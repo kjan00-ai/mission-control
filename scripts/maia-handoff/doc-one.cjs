@@ -224,14 +224,15 @@ function visibleBusy(base) {
 
 // 훅 명령: node 실행 파일을 절대 경로로 고정(PATH 비의존). posix = sh 따옴표(JSON), win32 = cmd 큰따옴표(값에 " 금지).
 //   ★ win32 에서 Claude Code 가 훅 명령을 어떤 셸(cmd·Git Bash)로 실행하는지는 미실측 — 등록 전 실측 필요.
-function gateCommand(base, repoReal, rp, nodeExe, gateScript) {
-  rp = rp || RP; const parts = [nodeExe || process.execPath, gateScript || GATE_SCRIPT, '--base', base, '--repo', repoReal]
+// a4 = { exDir, approvalDir } 이면 v2 판정표(§2.5A-F) 모드 — 인자가 명령 문자열에 들어가므로 등록 검사도 같은 a4 로 만든 명령과 대조한다.
+function gateCommand(base, repoReal, rp, nodeExe, gateScript, a4) {
+  rp = rp || RP; const parts = [nodeExe || process.execPath, gateScript || GATE_SCRIPT, '--base', base, '--repo', repoReal, ...(a4 ? ['--a4', a4.exDir, '--appr', a4.approvalDir] : [])]
   if (!rp.win) return parts.map((x) => JSON.stringify(x)).join(' ')
   if (parts.some((x) => /["%\r\n]/.test(x))) throw new Error('gate-command-unquotable')
   return parts.map((x) => (x.startsWith('--') ? x : '"' + x + '"')).join(' ')
 }
 function runGate(cmd, payload, probeId) {
-  const opt = { input: JSON.stringify(payload), encoding: 'utf8', timeout: 10000, env: { ...process.env, MAIA_DOC_ONE_PROBE: probeId || '' }, windowsHide: true }
+  const opt = { input: JSON.stringify({ session_id: 'maia-boundary-probe', ...payload }), encoding: 'utf8', timeout: 10000, env: { ...process.env, MAIA_DOC_ONE_PROBE: probeId || '' }, windowsHide: true }
   const r = RP.win ? spawnSync(cmd, { ...opt, shell: true }) : spawnSync('/bin/sh', ['-c', cmd], opt)
   return r.status
 }
@@ -243,7 +244,7 @@ function gateRegistered(s, cmd) {
 function boundaryEvidence(o, id, repoReal) {
   if (typeof o.hookSettings !== 'string' || !RP.P.isAbsolute(o.hookSettings)) return { reason: 'boundary-settings-missing' }
   const s = readJ(o.hookSettings); if (!isObj(s) || !isObj(s.hooks) || !Array.isArray(s.hooks.PreToolUse)) return { reason: 'boundary-not-registered' }
-  const cmd = gateCommand(o.base, repoReal)
+  const cmd = gateCommand(o.base, repoReal, undefined, undefined, undefined, o.a4 ? { exDir: o.a4.exDir, approvalDir: o.approvalDir } : undefined)
   if (!gateRegistered(s, cmd)) return { reason: 'boundary-not-registered' }
   if (!GATE_SHA || fileSha(GATE_SCRIPT) !== GATE_SHA) return { reason: 'boundary-gate-changed' }
   if (runGate(cmd, { tool_name: 'Bash', tool_input: { command: 'true' } }, id) !== 2) return { reason: 'boundary-probe-not-denied' }
@@ -298,30 +299,50 @@ async function tick(o) {
     if (base0.some((l) => l.slice(3) === a.output_rel || l.slice(3).startsWith(a.output_rel))) { skipped.push(stopRec(o, id, 'output-exists', nowMs)); continue }
     const text = renderText(id, a.nonce); if (sha(text) !== a.text_sha) { skipped.push(stopRec(o, id, 'approval-content-mismatch', nowMs)); continue }
     const be = boundaryEvidence(o, id, repoReal); if (be.reason) return { status: 'held', reason: be.reason, request_id: id } // 경계 활성 증거 없음 = 무조건 보류(기록 없음)
-    return fireOnce(o, { id, n, a, pe, base0, text, nowMs, skipped, asha: V2 ? r.sha : appSha(a), v: V2 ? 2 : 1 })
+    let pg = null
+    if (V2) { pg = permitGate(o, id, a, r, nowMs); if (pg.status) return pg } // §2.5A-C: 관리기 허가 없이는 주입하지 않는다
+    return fireOnce(o, { id, n, a, pe, base0, text, nowMs, skipped, asha: V2 ? r.sha : appSha(a), v: V2 ? 2 : 1, permit: pg && pg.permit, psha: pg && pg.psha })
   }
   return { status: 'idle', reason: skipped.some((s) => s.wait) ? 'awaiting-predecessor' : 'no-eligible', skipped }
 }
 
 // 잠금(가시 step 과 같은 tick.lock) 안: 교차 확인 → 배타 결정 → 교차 재확인 → 1회 전달(기한) → 전달 기록
 async function fireOnce(o, x) {
-  const { id, n, a, pe, base0, text, nowMs, skipped, asha, v } = x; const dp = dpaths(o.base); const hp = H.hpaths(o.base)
+  const { id, n, a, pe, base0, text, nowMs, skipped, asha, v, permit, psha } = x; const dp = dpaths(o.base); const hp = H.hpaths(o.base)
   const lk = (() => { try { return A.acquireLock(hp.lock) } catch (e) { return { ok: false } } })()
   if (!lk.ok) return { status: 'held', reason: 'queue-locked', request_id: id }
   try {
     const vb = visibleBusy(o.base); if (vb !== false) return { status: 'held', reason: vb === null ? 'state-unknown' : 'other-kind-active', request_id: id }
+    // v2(코드 L2 BLOCKER): 읽기 허용 목록(git 추적·비밀 아님, pathguard)을 소비 전에 만들어 내구 기록 — 훅 9행은 이 목록으로만 판정
+    let allowSha = null
+    if (permit) {
+      const al = PG.readAllowlist(o.repo); if (!al.ok) return { status: 'held', reason: 'allowlist-' + al.reason, request_id: id }
+      const raw = JSON.stringify({ request_id: id, output_rel: a.output_rel, files: [...al.files.entries()].sort((x, y) => (x[0] < y[0] ? -1 : 1)) })
+      allowSha = sha(raw); const af = allowFile(o.base, id)
+      try { fs.mkdirSync(path.dirname(af), { recursive: true, mode: 0o700 }); if (!IS.publishExclusive(af, raw) && sha(fs.readFileSync(af)) !== allowSha) return { status: 'held', reason: 'allowlist-conflict', request_id: id } } catch (e) { return { status: 'held', reason: 'allowlist-unwritable', request_id: id } }
+    }
     const rec = { decision: 'fire', v: v || 1, request_id: id, approval_sha: asha, text_sha: a.text_sha, session_id: a.session_id, predecessor_task_id: a.predecessor_task_id, predecessor_commit: pe.commit, predecessor_end_uuid: pe.uuid,
-      repo_state: base0, at: iso(nowMs), deliver_by_real: Date.now() + DELIVER_TIMEOUT_MS }
+      repo_state: base0, at: iso(nowMs), deliver_by_real: Date.now() + DELIVER_TIMEOUT_MS,
+      ...(permit ? { permit_id: permit.permit_id, permit_sha: psha, fired_seq: permit.fired_seq, not_after: permit.not_after, allow_sha: allowSha } : {}) } // v2 소비 기록(§2.5A-C3)
     const fw = L.createDurable(path.join(dp.fired, n), rec)
     if (!fw.ok) return { status: 'held', reason: 'decision-unwritable', request_id: id }
     if (!fw.created) { const cur = readJ(path.join(dp.fired, n)); return { status: 'held', reason: cur && cur.decision === 'revoked' ? 'revoked' : 'concurrent-fire', request_id: id } } // 철회·다른 tick 이 먼저 = 전달 0
     // 발사 직전 기한 재확인(코드 L2 지적): tick 시작 뒤 git 조회·훅 탐침으로 시간이 흘러 창·승인 만료를 넘겼으면 전달 없이 정지
-    if (v === 2) { const t1 = o.now ? o.now() : Date.now(); if (t1 - Date.parse(a.approved_at) > V2_LIMITS.DISPATCH_MS || t1 >= Date.parse(a.expires_at)) return { status: 'stopped', ...stopRec(o, id, 'dispatch-window-expired', t1) } }
+    if (v === 2) {
+      const t1 = o.now ? o.now() : Date.now(); if (t1 - Date.parse(a.approved_at) > V2_LIMITS.DISPATCH_MS || t1 >= Date.parse(a.expires_at)) return { status: 'stopped', ...stopRec(o, id, 'dispatch-window-expired', t1) }
+      // §2.5A-C3: 소비 기록을 다시 읽어 내 허가인지 확인, 허가 시한 재확인, 전사에 같은 표지가 이미 있으면 주입하지 않는다(이중 방어)
+      const back = readJ(path.join(dp.fired, n)); if (!back || back.permit_id !== permit.permit_id || back.permit_sha !== psha) return { status: 'stopped', ...stopRec(o, id, 'consume-record-mismatch', t1) }
+      if (!(t1 < Date.parse(permit.not_after))) { report(o, id, permit.permit_id, 'stopped', 'permit-expired', t1); return { status: 'stopped', ...stopRec(o, id, 'permit-expired', t1) } }
+      const tx2 = H.readTranscript(path.join(o.txDir, a.session_id + '.jsonl')); if (tx2.err) return { status: 'stopped', ...stopRec(o, id, 'pre-inject-transcript-unreadable', t1) }
+      if (markerSeen(tx2.entries, a.session_id, handoffMarker(id, a.nonce))) return { status: 'stopped', ...stopRec(o, id, 'marker-already-present', t1) }
+      report(o, id, permit.permit_id, 'consumed', '', t1)
+    }
     const vb2 = visibleBusy(o.base); if (vb2 !== false) return { status: 'stopped', ...stopRec(o, id, vb2 === null ? 'cross-check-unknown' : 'other-kind-active', nowMs) } // 결정 뒤 겹침 = 전달 없이 정지
     let timer; const timeout = new Promise((res) => { timer = setTimeout(() => res({ ok: false, timeout: true }), DELIVER_TIMEOUT_MS); if (timer.unref) timer.unref() })
     let d; try { d = await Promise.race([Promise.resolve().then(() => o.deliver(text, id)), timeout]) } catch (e) { d = { ok: false } } finally { clearTimeout(timer) }
-    if (!d || d.ok !== true) return { status: 'stopped', ...stopRec(o, id, d && d.timeout ? 'delivery-unconfirmed' : 'delivery-failed', nowMs) } // 재전달 없음
+    if (!d || d.ok !== true) { if (permit) report(o, id, permit.permit_id, d && d.timeout ? 'stopped' : 'inject-failed', d && d.timeout ? 'delivery-unconfirmed' : 'delivery-failed', nowMs); return { status: 'stopped', ...stopRec(o, id, d && d.timeout ? 'delivery-unconfirmed' : 'delivery-failed', nowMs) } } // 재전달 없음
     L.createDurable(path.join(dp.sent, n), { request_id: id, at: iso(nowMs) })
+    if (permit) report(o, id, permit.permit_id, 'injected', '', nowMs)
     return { status: 'sent', request_id: id, skipped }
   } finally { A.releaseLock(hp.lock, lk.me) }
 }
@@ -392,13 +413,78 @@ function revoke(o, id, nowMs) {
 
 // 실행 전 경계(PreToolUse 훅 doc-one-gate.cjs 가 부른다): 열린 단건 작업이 있으면 그 경계 밖 도구는 거부. 판단 불가 = 거부.
 //   probeId: 증거 탐침용(열린 작업이 없을 때만 그 ID 로 열린 것처럼 판정 — 더 좁아질 뿐 넓어지지 않는다; 허용 쓰기는 고정 폴더의 그 ID 파일뿐).
-function toolGate(o, toolUse, probeId) {
+function toolGate(o, toolUse, probeId, sessionId) {
+  if (o.a4) return toolGateV2(o, toolUse, probeId, sessionId)
   const ot = openTask(o.base); if (ot.err) return { allow: false, reason: ot.err }
   const id = ot.id || (probeId && ID_RE.test(probeId) ? probeId : null)
   if (!id) return { allow: true }
   const repoReal = realOr(o.repo); if (!repoReal) return { allow: false, reason: 'repo-unreadable' }
   if (!isObj(toolUse) || typeof toolUse.name !== 'string') return { allow: false, reason: 'tool-unknown' }
   return toolInBoundary(toolUse, RP.P.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true } : { allow: false, reason: 'doc-one-boundary', request_id: id }
+}
+
+// ---- U27 훅 판정표(사양 v0.7 §2.5A-F) ----
+// o: { base, repo, a4:{exDir}, approvalDir, rootFprFile?, now? }. 판정은 위에서부터, 어느 행에도 맞지 않으면 전면 거부.
+//   해제의 권위는 관리기 게시 하나: ledger_seq ≥ 소비 기록 fired_seq 인 유효 게시에 그 작업이 없으면 해제 증명(active 는 미해제 발사 작업을 생략하지 않음).
+function gateState(o, nowMs) {
+  const lv = loadV2(o.approvalDir, o.rootFprFile); if (lv.reason) return { reason: lv.reason }
+  const cp = readCheckpoint(o.base); if (cp && cp.err) return { reason: cp.err }
+  const rev = X.verifyRevocations(lv.v2.revEntries, lv.v2.rootFpr, lastSeenOf(cp)); if (!rev.ok) return { reason: rev.reason }
+  const dv = X.verifyDelegation(lv.v2.delegationRaw, { rootFpr: lv.v2.rootFpr, rev, now: nowMs }); if (!dv.ok) return { reason: dv.reason }
+  const sr = C.readTrusted(path.join(IS.exPaths(o.a4.exDir).state, SPEC.project + '.json'), PM.LIMITS.MAX_BYTES); if (sr.missing || sr.err) return { reason: 'state-unreadable' }
+  const sv = PM.verifyState(sr.raw, dv, nowMs, cp ? { ledger_seq: cp.ledger_seq, pub_n: cp.pub_n } : null); if (!sv.ok) return { reason: sv.reason }
+  // 게시가 본 철회 머리를 승인 폴더 체인과 대조(코드 L2): 체인보다 앞서거나 다르면 무효
+  if (sv.s.rev_seq >= rev.heads.length || rev.heads[sv.s.rev_seq] !== sv.s.rev_head) return { reason: 'state-rev-mismatch' }
+  // 훅도 관측한 게시 최고값을 체크포인트에 남긴다(코드 L2: 12 관측 뒤 11 수용 방지). 잠금 경합 시 실패해도 판정은 이미 저장분 기준으로 닫혀 있다.
+  if (!cp || sv.s.ledger_seq > cp.ledger_seq || (sv.s.ledger_seq === cp.ledger_seq && sv.s.pub_n > cp.pub_n)) writeCheckpoint(o.base, { rev_seq: cp ? cp.rev_seq : 0, rev_head: cp ? cp.rev_head : X.GENESIS, ledger_seq: sv.s.ledger_seq, pub_n: sv.s.pub_n })
+  return { sv }
+}
+function toolGateV2(o, toolUse, probeId, sessionId) {
+  const deny = (reason, row) => ({ allow: false, reason, row })
+  const nowMs = o.now ? o.now() : Date.now(); const dp = dpaths(o.base)
+  if (typeof sessionId !== 'string' || sessionId === '') return deny('session-unknown', 0)
+  // 1행: 채널 폴더 읽기 오류·소비 기록 파싱 불가(불완전 포함)
+  let names; try { names = fs.readdirSync(dp.fired).filter((n) => n.endsWith('.json')) } catch (e) { if (e.code !== 'ENOENT') return deny('state-unknown', 1); names = [] }
+  const mine = []
+  for (const n of names) {
+    const d = readJ(path.join(dp.fired, n)); if (!isObj(d)) return deny('consume-record-unparsable', 1)
+    // 세션으로 거르기 전에 모든 기록의 모양을 검사(코드 L2 BLOCKER: '{}' 같은 불완전 기록이 세션 필터를 빠져나가 2행 허용)
+    if (d.decision === 'revoked') { if (d.request_id !== n.slice(0, -5)) return deny('consume-record-invalid', 1); continue }
+    if (d.decision !== 'fire' || typeof d.session_id !== 'string' || d.request_id !== n.slice(0, -5)) return deny('consume-record-invalid', 1)
+    if (d.v === 2 && (typeof d.permit_id !== 'string' || !Number.isSafeInteger(d.fired_seq) || typeof d.allow_sha !== 'string')) return deny('consume-record-invalid', 1)
+    if (d.session_id !== sessionId) continue
+    if (d.v !== 2) return deny('consume-record-v1-in-v2', 1) // v1 발사 기록이 이 세션에 있으면 v2 판정 불가 = 거부
+    mine.push(d)
+  }
+  const gs = gateState(o, nowMs); const sv = gs.sv || null
+  const act = sv ? sv.active.filter((x) => x.session_id === sessionId) : null
+  const repoReal = realOr(o.repo); const within = (id) => (repoReal && isObj(toolUse) && typeof toolUse.name === 'string' && toolInBoundary(toolUse, RP.P.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true, row: 9, request_id: id } : deny('doc-one-boundary', 9))
+  // 2행: 소비 기록 없음 · (게시 무효 또는 active 에 이 세션 없음) — 주입이 없었다. 경계 증거 탐침(probeId)은 그 ID 경계로만 좁힌다.
+  if (mine.length === 0 && (!sv || act.length === 0)) return probeId && ID_RE.test(probeId) ? within(probeId) : { allow: true, row: 2 }
+  // 3행: 게시 무효
+  if (!sv) return deny('state-' + gs.reason, 3)
+  // 4행: 발사 전 게시
+  if (mine.some((d) => sv.s.ledger_seq < d.fired_seq)) return deny('state-before-fire', 4)
+  // 5행: 관리기 해제 증명 — 게시에 없는 소비 기록은 해제된 것
+  const actIds = new Set(act.map((x) => x.task_id)); const open = mine.filter((d) => actIds.has(d.request_id))
+  if (act.length === 0) return { allow: true, row: 5 }
+  // 6행: 불일치·중복
+  if (act.length > 1 || open.length > 1) return deny('active-duplicate', 6)
+  const e = act[0]; const rec = open[0] || null
+  if (rec && rec.approval_sha !== e.approval_sha) return deny('source-mismatch', 6)
+  if (!rec && mine.length > 0) return deny('source-mismatch', 6) // 이 세션에 미해제 기록이 있는데 게시는 다른 작업을 가리킴
+  // 7행: 정지
+  if (sv.s.halted === 'yes') return deny('halted', 7)
+  // 8행: 실패·만료 또는 채널 정지 기록(해제 전까지 전면 거부)
+  const stopped = L.probe(path.join(dp.stops, e.task_id + '.json')); if (stopped === null) return deny('state-unknown', 8)
+  if (e.state === 'failed' || e.state === 'expired' || stopped) return deny('task-closed-unreleased', 8)
+  // 9행: 진행·완료 = 종류별 화이트리스트(소비 기록이 없으면 게시 항목의 작업 경계로)
+  if (['fired', 'delivered', 'started', 'delivery-unconfirmed', 'done'].includes(e.state)) {
+    if (!rec) return deny('allowlist-missing', 9) // 소비 기록이 없으면 허용 목록도 없다 = 더 좁게(전면 거부)
+    if (!repoReal || !isObj(toolUse) || typeof toolUse.name !== 'string') return deny('tool-unknown', 9)
+    const g = allowGate(o, rec, toolUse, repoReal); return g.ok ? { allow: true, row: 9, request_id: e.task_id } : deny('boundary:' + g.reason, 9)
+  }
+  return deny('unclassified', 10)
 }
 
 // ---- MAIA-A4 v2: 위임 체인 승인(사양 v0.6 §2.4·§2.7-1~5·§2.11) ----
@@ -442,7 +528,7 @@ function readApprovalV2(o, id, nowMs) {
   if (a.kind !== SPEC.kind || a.spec_sha !== SPEC_SHA || a.project !== SPEC.project || a.route !== SPEC.route) return bad('approval-spec-mismatch')
   if (!NONCE_RE.test(a.nonce) || a.output_rel !== outputRelFor(id) || a.text_sha !== sha(renderText(id, a.nonce))) return bad('approval-content-mismatch')
   if (!B.RE.task.test(a.predecessor_task_id) || a.predecessor_task_id === id || !B.RE.session.test(a.session_id)) return bad('approval-invalid')
-  return { app: a, sha: av.sha }
+  return { app: a, sha: av.sha, dv, rev }
 }
 // 선행 완료 결합(§2.11-1): 승인이 서명한 완료(턴 끝 ID·커밋·초 단위 시각)를 같은 세션에서 다시 찾아 셋 다 같아야 한다.
 //   기산 = 서명된 완료 시각(승인 시각이 아님). 찾지 못하거나(승인이 완료를 앞지를 수 없다) 다르면 정지.
@@ -460,6 +546,95 @@ function approvalAfterFireV2(o, id, f) {
   const a = p.value; if (a.request_id !== id || a.output_rel !== outputRelFor(id) || !NONCE_RE.test(a.nonce)) return null
   return X.digest(X.DOMAIN.aDigest, X.A_FIELDS, a) === f.approval_sha ? a : null
 }
+// ---- U27 채널 측(사양 v0.7 §2.5A-C·D) ----
+const PM = require('./permit.cjs')
+const IS = require('./issuer.cjs')
+const PG = require('./pathguard.cjs')
+const allowFile = (base, id) => path.join(path.dirname(dpaths(base).fired), 'allow', id + '.json')
+// 훅 9행: 소비 기록의 허용 목록(지문 대조)으로 pathguard 판정. 목록이 없거나 다르면 거부.
+function allowGate(o, rec, toolUse, repoReal) {
+  let raw; try { raw = fs.readFileSync(allowFile(o.base, rec.request_id), 'utf8') } catch (e) { return { ok: false, reason: 'allowlist-missing' } }
+  if (typeof rec.allow_sha !== 'string' || sha(raw) !== rec.allow_sha) return { ok: false, reason: 'allowlist-mismatch' }
+  let j; try { j = JSON.parse(raw) } catch (e) { return { ok: false, reason: 'allowlist-invalid' } }
+  if (!isObj(j) || j.request_id !== rec.request_id || j.output_rel !== outputRelFor(rec.request_id) || !Array.isArray(j.files)) return { ok: false, reason: 'allowlist-invalid' }
+  return PG.toolAllowed({ repoReal, allow: new Map(j.files), outputRel: j.output_rel }, toolUse)
+}
+const userText = (e) => { const c = isObj(e.message) ? e.message.content : null; return typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '' }
+// 출처와 무관하게 표지 줄이 전사에 하나라도 있는가(주입 직전 이중 방어 — 있으면 주입하지 않는다)
+const markerSeen = (es, sid, mk) => es.some((e) => e.type === 'user' && e.sessionId === sid && userText(e).split('\n').map((l) => l.trim()).includes(mk))
+const cpFile = (base) => path.join(path.dirname(dpaths(base).fired), 'a4-checkpoint.json')
+// 체크포인트(§2.5A-C·F): { rev_seq, rev_head, ledger_seq, pub_n } — 후퇴하지 않는다. 없으면 null(최초), 손상이면 { err }.
+function readCheckpoint(base) {
+  let raw; try { raw = fs.readFileSync(cpFile(base), 'utf8') } catch (e) { return e.code === 'ENOENT' ? null : { err: 'checkpoint-unreadable' } }
+  const j = (() => { try { return JSON.parse(raw) } catch (e) { return null } })()
+  if (!isObj(j) || !Number.isSafeInteger(j.rev_seq) || j.rev_seq < 0 || !/^[0-9a-f]{64}$/.test(j.rev_head || '') || !Number.isSafeInteger(j.ledger_seq) || !Number.isSafeInteger(j.pub_n)) return { err: 'checkpoint-invalid' }
+  return j
+}
+// 체크포인트 쓰기(코드 L2): 큐 잠금 아래 다시 읽어 필드별 최고값으로 병합(동시 tick 의 후퇴 방지) → 임시 파일 fsync → rename → 디렉터리 fsync.
+//   철회 쌍(rev_seq·rev_head)과 게시 쌍(ledger_seq·pub_n)은 각각 사전식 최고값을 고른다.
+function writeCheckpoint(base, cp) {
+  const hp = H.hpaths(base); const lk = (() => { try { return A.acquireLock(hp.lock) } catch (e) { return { ok: false } } })()
+  if (!lk.ok) return false
+  try {
+    const cur = readCheckpoint(base); if (cur && cur.err) return false
+    const m = cur ? { ...cur } : { ...cp }
+    if (cur) {
+      if (cp.rev_seq > cur.rev_seq) { m.rev_seq = cp.rev_seq; m.rev_head = cp.rev_head } else if (cp.rev_seq === cur.rev_seq && cp.rev_head !== cur.rev_head) return false // 같은 seq 다른 머리 = 분기
+      if (cp.ledger_seq > cur.ledger_seq || (cp.ledger_seq === cur.ledger_seq && cp.pub_n > cur.pub_n)) { m.ledger_seq = cp.ledger_seq; m.pub_n = cp.pub_n }
+    }
+    IS.replaceAtomic(cpFile(base), JSON.stringify({ rev_seq: m.rev_seq, rev_head: m.rev_head, ledger_seq: m.ledger_seq, pub_n: m.pub_n })); return true
+  } catch (e) { return false } finally { A.releaseLock(hp.lock, lk.me) }
+}
+const lastSeenOf = (cp) => (cp && !cp.err ? { seq: cp.rev_seq, head: cp.rev_head } : null)
+// 철회 체크포인트 올리기: 서명 객체(허가·게시)의 rev_seq 가 더 높으면 승인 폴더 체인의 같은 seq 머리와 대조 후 올림. 낮으면 무시.
+function raiseRev(cp, rev, seq, head) {
+  const cur = cp && !cp.err ? cp : { rev_seq: 0, rev_head: X.GENESIS, ledger_seq: 0, pub_n: 0 }
+  if (seq <= cur.rev_seq) return { cp: cur }
+  if (!rev || !Array.isArray(rev.heads) || seq >= rev.heads.length || rev.heads[seq] !== head) return { reason: 'revocations-behind' }
+  return { cp: { ...cur, rev_seq: seq, rev_head: head }, changed: true }
+}
+function report(o, id, permitId, event, detail, nowMs) {
+  if (!o.a4 || !o.a4.exDir) return
+  L.createDurable(path.join(IS.exPaths(o.a4.exDir).reports, id + '-' + event + '.json'), { task_id: id, permit_id: permitId, event, detail: String(detail || '').slice(0, 80), at: iso(nowMs) })
+}
+// 허가 관문: 내구 미결 요청 → (관리기) → 허가 검증. 반환 { permit, psha } | tick 결과(보류·정지).
+function permitGate(o, id, a, r, nowMs) {
+  if (!o.a4 || typeof o.a4.exDir !== 'string' || !path.isAbsolute(o.a4.exDir)) return { status: 'held', reason: 'a4-exchange-missing', request_id: id }
+  const P = IS.exPaths(o.a4.exDir); const reqF = path.join(P.requests, id + '.json')
+  const cur = C.readTrusted(reqF, IS.LIMITS.MAX_REQ_BYTES)
+  if (cur.err) return { status: 'held', reason: 'request-unreadable', request_id: id }
+  if (cur.missing) {
+    const q = { task_id: id, approval_sha: r.sha, session_id: a.session_id, signal_id: a.signal_id, req_nonce: crypto.randomBytes(16).toString('hex'), at: iso(nowMs) }
+    // 정규 순서(관리기 엄격 파서가 읽는 형식) + 내구 생성. 이 파일이 곧 채널의 미결 요청(재시작해도 남는다).
+    const fd = (() => { try { fs.mkdirSync(P.requests, { recursive: true, mode: 0o700 }); return IS.publishExclusive(reqF, JSON.stringify(Object.fromEntries(IS.REQ_FIELDS.map((k) => [k, q[k]])))) } catch (e) { return null } })()
+    if (fd === null) return { status: 'held', reason: 'request-unwritable', request_id: id }
+    return { status: 'held', reason: 'awaiting-permit', request_id: id }
+  }
+  const want = (() => { try { return JSON.parse(cur.raw) } catch (e) { return null } })()
+  if (!isObj(want) || want.task_id !== id || want.approval_sha !== r.sha || want.session_id !== a.session_id) return { status: 'stopped', ...stopRec(o, id, 'request-mismatch', nowMs) }
+  const pr = C.readTrusted(path.join(P.permits, id + '.json'), PM.LIMITS.MAX_BYTES)
+  if (pr.missing) return { status: 'held', reason: 'awaiting-permit', request_id: id }
+  if (pr.err) return { status: 'held', reason: 'permit-unreadable', request_id: id }
+  const pv = PM.verifyPermit(pr.raw, r.dv, want, nowMs)
+  if (!pv.ok) { if (pv.reason === 'p-expired') report(o, id, '', 'not-consumed', 'permit-expired', nowMs); return { status: 'stopped', ...stopRec(o, id, pv.reason === 'p-expired' ? 'permit-expired' : 'permit-invalid:' + pv.reason, nowMs) } }
+  // 철회 체크포인트 비후퇴(§2.5A-C): 허가가 본 철회 머리를 승인 폴더 체인과 대조
+  const cp = readCheckpoint(o.base); if (cp && cp.err) return { status: 'held', reason: cp.err, request_id: id }
+  const up = raiseRev(cp, r.rev, pv.p.rev_seq, pv.p.rev_head); if (up.reason) return { status: 'held', reason: up.reason, request_id: id }
+  if (up.changed && !writeCheckpoint(o.base, up.cp)) return { status: 'held', reason: 'checkpoint-unwritable', request_id: id }
+  return { permit: pv.p, psha: pv.sha }
+}
+// 상태 게시 관측(tick 마다): 유효하면 게시 순서(ledger_seq,pub_n) 최고값을 체크포인트에 올린다 — 훅의 후퇴 판정 기준(§2.5A-F 3행).
+function observeState(o, dv, rev, nowMs) {
+  if (!o.a4 || !o.a4.exDir) return { reason: 'a4-exchange-missing' }
+  const sr = C.readTrusted(path.join(IS.exPaths(o.a4.exDir).state, SPEC.project + '.json'), PM.LIMITS.MAX_BYTES); if (sr.missing || sr.err) return { reason: 'state-unreadable' }
+  const cp = readCheckpoint(o.base); if (cp && cp.err) return { reason: cp.err }
+  const sv = PM.verifyState(sr.raw, dv, nowMs, cp ? { ledger_seq: cp.ledger_seq, pub_n: cp.pub_n } : null); if (!sv.ok) return { reason: sv.reason }
+  const up = raiseRev(cp, rev, sv.s.rev_seq, sv.s.rev_head); if (up.reason) return { reason: up.reason }
+  const next = { ...up.cp, ledger_seq: sv.s.ledger_seq, pub_n: sv.s.pub_n }
+  if (!writeCheckpoint(o.base, next)) return { reason: 'checkpoint-unwritable' }
+  return { ok: true, state: sv }
+}
+
 // 설정 적재: 루트 지문 파일 + 승인 폴더 a4/delegation.json + a4/revocations/<6자리 seq>.json(연속). { v2 } | { reason }
 function loadV2(approvalDir, rootFprFile) {
   let fpr; try { fpr = fs.readFileSync(rootFprFile || ROOT_FPR_FILE, 'utf8').trim() } catch (e) { return { reason: 'root-fpr-unpinned' } }
@@ -487,11 +662,17 @@ function liveTarget(base, ctx) {
 // v2 어댑터(U1): tick 마다 위임서·철회를 다시 읽는다(철회 즉시 반영). 신뢰키(v1)는 쓰지 않는다.
 async function serveFireV2(x, cfg) {
   const lv = loadV2(x.approvalDir, cfg.rootFprFile); if (lv.reason) return { status: 'held', reason: lv.reason }
+  // U27: 철회 체크포인트(lastSeen)는 채널 체크포인트에서(§2.5A-C). 손상 = 보류. 상태 게시를 tick 마다 관측해 게시 순서 최고값을 올린다(훅 후퇴 판정).
+  const cp = readCheckpoint(x.base); if (cp && cp.err) return { status: 'held', reason: cp.err }
+  lv.v2.lastSeen = lastSeenOf(cp)
+  const a4 = { exDir: cfg.exDir }
+  { const rev = X.verifyRevocations(lv.v2.revEntries, lv.v2.rootFpr, lv.v2.lastSeen); const dv = rev.ok ? X.verifyDelegation(lv.v2.delegationRaw, { rootFpr: lv.v2.rootFpr, rev, now: x.now ? x.now() : Date.now() }) : rev
+    if (dv.ok) observeState({ base: x.base, a4 }, dv, rev, x.now ? x.now() : Date.now()) } // 관측 실패는 여기서 막지 않는다 — 훅이 3행으로 거부
   const lt = liveTarget(x.base, x.ctx); if (lt.reason) return { status: 'held', reason: lt.reason }
   // 고정 두 위치 중 이 경계의 고정 명령이 실제 등록된 파일(없으면 null → tick 이 boundary-settings-missing 으로 보류)
-  const rr = realOr(cfg.repo); const gc = rr ? gateCommand(x.base, rr) : null
+  const rr = realOr(cfg.repo); const gc = rr ? gateCommand(x.base, rr, undefined, undefined, undefined, { exDir: a4.exDir, approvalDir: x.approvalDir }) : null
   const hs = gc ? HOOK_SETTINGS_FOR(cfg.repo).find((f) => gateRegistered(readJ(f), gc)) || null : null
-  return tick({ base: x.base, approvalDir: x.approvalDir, v2: lv.v2, repo: cfg.repo, target: lt.target, txDir: x.txDir, now: x.now, hookSettings: hs,
+  return tick({ base: x.base, approvalDir: x.approvalDir, v2: lv.v2, a4, repo: cfg.repo, target: lt.target, txDir: x.txDir, now: x.now, hookSettings: hs,
     deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
 }
 async function serveFire(x, cfg) {
@@ -501,4 +682,4 @@ async function serveFire(x, cfg) {
     deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
 }
 
-module.exports = { gateRegistered, HOOK_SETTINGS_FOR, V2_LIMITS, ROOT_FPR_FILE, appDirV2, a4Dir, readApprovalV2, predecessorBound, approvalAfterFireV2, loadV2, serveFireV2, RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }
+module.exports = { toolGateV2, gateState, permitGate, observeState, readCheckpoint, writeCheckpoint, raiseRev, markerSeen, gateRegistered, HOOK_SETTINGS_FOR, V2_LIMITS, ROOT_FPR_FILE, appDirV2, a4Dir, readApprovalV2, predecessorBound, approvalAfterFireV2, loadV2, serveFireV2, RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }

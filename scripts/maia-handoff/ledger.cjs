@@ -193,6 +193,7 @@ function openLedger(dir, opts) {
           try { writeAll(fd, Buffer.from(texts.map((x) => x + '\n').join(''), 'utf8')); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
           if (fresh) fsyncDir(dir)
         } catch (e) { return no('ledger-write-failed') } // 성공으로 보고하지 않는다. 남은 조각은 다음 거래에서 잘린 쓰기로 정리
+        if (r && r.ok) return { ...r, last_seq: seq, last_sha: prev } // 허가(fired_seq·fired_line_sha)용: 이 거래가 마지막으로 쓴 줄
       }
       return r
     } finally { if (!release(dir, me)) lastReleaseFailed = true }
