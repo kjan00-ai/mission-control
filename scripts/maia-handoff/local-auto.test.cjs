@@ -175,3 +175,58 @@ test('도구 착수 기록 조건: ACK 착수 전 도구 = 기록 0 · ACK 뒤 �
   v.tick(1000); await vs.tick(); assert.strictEqual(v.toolStart(ID1), null)
   assert.ok(fs.existsSync(path.join(v.base, 'handoff', 'starts', ID1 + '.json'))) // 대조: ACK 착수는 기록됨
 })
+
+// ---- MC-LOCAL-START-GUARD-1640: 착수 기록 = 같은 턴의 첫 허용 도구 호출 + 같은 호출 ID 의 진짜 성공 결과 정확히 1건 ----
+// 발송·ACK 착수까지 끝낸 세계. use(name,input) = 도구 호출만(결과 없음), result(tid, o) = 결과 레코드.
+async function acked() {
+  const w = world(); w.full(ID1); const s = w.server(); w.predecessor()
+  await s.tick(); assert.strictEqual(w.sent.length, 1)
+  w.inject(w.sent[0]); w.add({ type: 'assistant', message: { id: rid('msg_'), content: [{ type: 'text', text: `MAIA-ACK ${ID1}` }] } })
+  w.tick(1000); await s.tick(); assert.ok(fs.existsSync(path.join(w.base, 'handoff', 'starts', ID1 + '.json')))
+  const use = (name, input, extra) => { const tid = rid('toolu_'); w.add({ type: 'assistant', message: { id: rid('msg_'), stop_reason: 'tool_use', content: [{ type: 'tool_use', id: tid, name, input }] }, ...(extra || {}) }); return tid }
+  const result = (tid, o) => { const { content, is_error, ...extra } = o || {}; return w.add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tid, content: content === undefined ? MC + '/CONTRIBUTING.md 내용' : content, ...(is_error === undefined ? {} : { is_error }) }] }, ...extra }) }
+  const read = { file_path: MC + '/CONTRIBUTING.md' }
+  const settle = async () => { w.tick(1000); await s.tick(); w.tick(1000); await s.tick() }
+  return { w, s, use, result, read, settle }
+}
+
+test('1640 정상 1건: 결과 없으면 대기 → 같은 ID 성공 결과 1건 → 기록(호출·결과 연결 필드) · 재기록 0', async () => {
+  const { w, use, result, read, settle } = await acked()
+  const tid = use('Read', read); await settle(); assert.strictEqual(w.toolStart(ID1), null) // 결과 누락 = 대기
+  const re = result(tid); await settle()
+  const t = w.toolStart(ID1); assert.ok(t)
+  assert.strictEqual(t.schema, LA.TOOL_START_SCHEMA); assert.strictEqual(t.tool, 'Read'); assert.strictEqual(t.tool_use_id, tid)
+  assert.strictEqual(t.result_uuid, re.uuid); assert.strictEqual(t.result_ok, true); assert.strictEqual(t.in_spec, true); assert.strictEqual(t.result_at, re.timestamp)
+  const before = JSON.stringify(t); result(use('Read', read)); await settle(); assert.strictEqual(JSON.stringify(w.toolStart(ID1)), before)
+})
+
+const ZERO = [
+  ['결과 오류(is_error)', (k, t) => k.result(t, { is_error: true, content: '실패' })],
+  ['결과 <tool_use_error>', (k, t) => k.result(t, { content: '<tool_use_error>File does not exist.</tool_use_error>' })],
+  ['거절(권한 거부 결과)', (k, t) => k.result(t, { is_error: true, content: "The user doesn't want to proceed with this tool use." })],
+  ['다른 호출 ID 결과(뒤에 같은 ID 성공 결과가 와도)', (k, t) => { k.result(rid('toolu_')); k.result(t) }],
+  ['중복 결과 2건', (k, t) => { k.result(t); k.result(t) }],
+  ['결과 전 대표님 입력', (k, t) => { k.w.owner('멈춰'); k.result(t) }],
+  ['사이드체인(다른 채널) 결과만', (k, t) => k.result(t, { isSidechain: true })],
+]
+for (const [name, act] of ZERO) {
+  test('1640 기록 0: ' + name, async () => {
+    const k = await acked(); const t = k.use('Read', k.read); act(k, t); await k.settle()
+    assert.strictEqual(k.w.toolStart(ID1), null)
+    k.result(k.use('Read', k.read)); await k.settle(); assert.strictEqual(k.w.toolStart(ID1), null) // 뒤이은 성공 호출로 대체 착수 0
+  })
+}
+
+test('1640 기록 0: 범위 밖 경로 · 사양 밖 도구 · 다른 턴(표지 턴 종료 뒤 도구) — 성공 결과가 있어도', async () => {
+  for (const [tool, input] of [['Read', { file_path: '/etc/hostname' }], ['Read', { file_path: MC + '/../x' }], ['Grep', { pattern: 'x', path: '/tmp' }], ['Bash', { command: 'cat CONTRIBUTING.md' }], ['Write', { file_path: MC + '/x.md', content: 'x' }]]) {
+    const k = await acked(); k.result(k.use(tool, input)); await k.settle()
+    assert.strictEqual(k.w.toolStart(ID1), null, tool + ' ' + JSON.stringify(input))
+  }
+  const k = await acked(); k.w.end('일단 여기까지'); k.result(k.use('Read', k.read)); await k.settle()
+  assert.strictEqual(k.w.toolStart(ID1), null)
+})
+
+test('1640 대조: 사이드체인 결과 뒤 본선 성공 결과 1건 → 기록(본선 결과 uuid)', async () => {
+  const k = await acked(); const t = k.use('Read', k.read); k.result(t, { isSidechain: true }); const re = k.result(t); await k.settle()
+  const r = k.w.toolStart(ID1); assert.ok(r); assert.strictEqual(r.result_uuid, re.uuid)
+})

@@ -341,6 +341,8 @@ function turnEndLinked(es, i, last, li, sid) {
     x.cwd === MC_CWD && !('message' in x) && isObj(x.attachment) && TURN_END_BRIDGE.includes(x.attachment.type) && x.parentUuid === last.uuid
 }
 const resultText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
+// 도구 결과 1건의 성공 여부(완료 판정·local-auto 착수 기록 공용): 오류 표시(is_error)·<tool_use_error> 본문 = 실패
+const toolResultOk = (c) => { const text = resultText(c.content); return { ok: c.is_error !== true && !/^\s*<tool_use_error>/.test(text), text } }
 const inMc = (p) => typeof p === 'string' && path.isAbsolute(p) && !p.split(/[\\/]/).includes('..') && inside(path.normalize(p), MC_CWD)
 // 도구 입력이 MC 작업 폴더 안을 가리키는지(경로 인자 없음 = 세션 cwd = 이미 확인한 MC 작업 폴더)
 function toolScopeOk(u) {
@@ -383,8 +385,7 @@ function completionOf(entries, sid, id, nonce, sinceMs, scope, kind) {
         const u = typeof c.tool_use_id === 'string' ? uses.get(c.tool_use_id) : null
         if (!u) return end('TOOL-RESULT-UNLINKED', e)
         if (u.result) return end('TOOL-RESULT-DUPLICATE', e)
-        const text = resultText(c.content)
-        u.result = { ok: c.is_error !== true && !/^\s*<tool_use_error>/.test(text), text }
+        u.result = toolResultOk(c)
       }
       continue
     }
@@ -722,7 +723,7 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, toolResultOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)

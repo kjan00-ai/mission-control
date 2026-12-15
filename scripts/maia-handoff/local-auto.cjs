@@ -7,7 +7,7 @@
 // 증거(언제 보낼지) = 같은 세션 트랜스크립트의 선행 작업 실제 완료(wake-auto.endEvidence 재사용):
 //   최종 end_turn 메시지 마지막 줄 `MAIA-TASK-END <선행 ID> <커밋40>` 정확히 1건 + 연결된 stop_hook_summary + 사용자 입력에 표지 없음 + 승인 뒤 완료 + 허용 저장소에 커밋 실재.
 // 배정 = 기존 visibleTick(선택만 이 모듈로 교체) → visible-handoff.step(예약·선점·READY 앵커·대표님 우선·재발송 금지) → 발송 문구 = 기존 handoffText([워렌 배정] 줄 + MAIA-HANDOFF 표지).
-// 착수 = 기존 starts/(같은 작업 ID 의 ACK) + 이 모듈의 tool-starts/(앵커 뒤 같은 표지 다음 첫 실제 도구 호출).
+// 착수 = 기존 starts/(같은 작업 ID 의 ACK) + 이 모듈의 tool-starts/(앵커 뒤 같은 표지가 연 턴의 첫 도구 호출 + 같은 호출 ID 의 성공 결과 정확히 1건).
 // 안전 정지(사유를 visible/auto/stops/<요청ID>.json 에 배타 기록, 그 요청은 다시 고르지 않음):
 //   중복(같은 선행 ID 연결 2개·완료 표지 2건) · 재시작(연결 세션 ≠ 현재 대상 세션, 발사 기록 뒤 계획 없이 끊김) · 사용자 직접 작업(완료 뒤 대표님 입력)
 //   · 승인 없음/무효(연결·가시 승인·요청) · L2 필요(kind 정책이 offline 아님) · 타임아웃(완료 뒤 DISPATCH_WINDOW_MS 안에 배정 못 함). 발송 뒤 착수·완료 시간 초과는 기존 step(holds/·TIMEOUT).
@@ -26,7 +26,7 @@ const ENABLE_ENV = 'MC_QUEUE_LOCAL_AUTO'
 const REPOS_ENV = 'MC_QUEUE_LOCAL_AUTO_REPOS' // 선행 커밋 허용 저장소(절대 경로, ':' 구분). MC 작업 폴더는 언제나 포함.
 const LINK_SCHEMA = 'maia.mc-local-link.v1'
 const LINK_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'predecessor_task_id', 'project', 'route', 'schema', 'session_id', 'sig', 'successor_request_id', 'successor_request_sha'])
-const TOOL_START_SCHEMA = 'maia.mc-local-tool-start.v1'
+const TOOL_START_SCHEMA = 'maia.mc-local-tool-start.v2' // v2(1640): 결과 연결(use_uuid·result_uuid·result_ok·result_at)
 const LIMITS = Object.freeze({ DISPATCH_WINDOW_MS: 30 * 60 * 1000, MAX_LINKS: 50, MAX_LINK_BYTES: 2048 })
 const HEX64 = /^[0-9a-f]{64}$/
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
@@ -129,7 +129,41 @@ function linkedSelect(o, target, nowMs) {
   return { jobs: [], policy: H.POLICY_OFFLINE, skipped: stops, skipped_total: stops.length, idle: waits.length ? 'awaiting-predecessor' : 'no-linked-request', waits }
 }
 
-// 같은 작업의 실제 도구 착수: 발사 기록·ACK 시작 기록(starts/)이 있는 요청마다, 앵커 뒤 같은 표지(채널 레코드) 다음 첫 도구 호출을 배타 기록. 그 사이 대표님 입력 = 기록 0.
+// 같은 작업의 실제 도구 착수(MC-LOCAL-START-GUARD-1640): 발사 기록·ACK 시작 기록(starts/)이 있는 요청마다, 앵커 뒤 같은 표지(채널 레코드)가 연 같은 턴의
+//   첫 도구 호출 u 가 ① 사양 도구·읽기 전용·유효하고 유일한 호출 ID·MC 작업 폴더 안(완료 판정과 같은 검사: spec.tools·READ_ONLY_TOOLS·toolScopeOk)이고
+//   ② 같은 tool_use_id 의 tool_result 가 정확히 1건이며 성공(toolResultOk: is_error·<tool_use_error> 아님)일 때만 배타 기록한다.
+//   결과 아직 없음 = 대기(다음 tick). 오류·거절·중복 결과·연결 안 된(모르는 ID) 결과·범위/사양 밖·턴 종료·대표님 입력 = 기록 0(정지는 완료 판정 몫).
+const TURN_END = (e) => e.type === 'system' && e.subtype === 'stop_hook_summary' && e.preventedContinuation !== true
+function firstToolStart(es, from, spec) {
+  let u = null; let ue = null; const ids = new Set(); const hits = []
+  for (let j = from; j < es.length; j++) {
+    const e = es[j]; if (e.isSidechain) continue
+    if (PX.isOwnerPrompt(e) || TURN_END(e)) break // 사용자 개입·다른 턴
+    if (!isObj(e.message) || !Array.isArray(e.message.content)) continue
+    if (e.type === 'assistant') {
+      for (const x of e.message.content) {
+        if (!x || x.type !== 'tool_use') continue
+        if (typeof x.id !== 'string' || !x.id || ids.has(x.id)) return { stop: 'tool-use-invalid' }
+        ids.add(x.id)
+        if (!u) {
+          u = x; ue = e
+          if (!spec.tools.includes(u.name) || !C.READ_ONLY_TOOLS.includes(u.name)) return { stop: 'not-in-spec' }
+          if (!C.toolScopeOk(u)) return { stop: 'out-of-scope' }
+        }
+      }
+    } else if (e.type === 'user') {
+      for (const c of e.message.content) {
+        if (!c || c.type !== 'tool_result') continue
+        if (typeof c.tool_use_id !== 'string' || !ids.has(c.tool_use_id)) return { stop: 'tool-result-unlinked' }
+        if (u && c.tool_use_id === u.id) hits.push({ c, e })
+      }
+    }
+  }
+  if (!u || !hits.length) return { wait: true }
+  if (hits.length !== 1) return { stop: 'tool-result-duplicate' }
+  if (!C.toolResultOk(hits[0].c).ok) return { stop: 'tool-error' }
+  return { u, ue, re: hits[0].e }
+}
 function recordToolStarts(o) {
   const ap = apaths(o.base); const hp = H.hpaths(o.base); const out = []
   let names; try { names = fs.readdirSync(ap.fired).filter((n) => n.endsWith('.json')).sort().slice(0, LIMITS.MAX_LINKS) } catch (e) { return out }
@@ -140,17 +174,12 @@ function recordToolStarts(o) {
     const an = a.anchor; const r = C.readAnchored(an); if (r.err) continue
     const es = r.entries.filter((e) => e.sessionId === an.session_id)
     const h = C.findHandoff(es, an.session_id, H.marker(id, an.nonce), Date.parse(an.at)); if (h.reason) continue
-    const spec = C.VISIBLE_SPECS[an.kind]
-    for (let j = h.idx + 1; j < es.length; j++) {
-      const e = es[j]; if (e.isSidechain) continue
-      if (PX.isOwnerPrompt(e)) break
-      if (e.type !== 'assistant' || !isObj(e.message) || !Array.isArray(e.message.content)) continue
-      const u = e.message.content.find((x) => x && x.type === 'tool_use'); if (!u) continue
-      const rec = { schema: TOOL_START_SCHEMA, request_id: id, session_id: an.session_id, nonce: an.nonce, handoff_uuid: h.uuid, tool: String(u.name).slice(0, 40), tool_use_id: String(u.id || '').slice(0, 80),
-        in_spec: !!spec && spec.tools.includes(u.name), at: e.timestamp, recorded_at: iso(o.now ? o.now() : Date.now()) }
-      const w = L.createDurable(path.join(ap.toolStarts, n), rec); if (w.ok && w.created) out.push({ request_id: id, tool: rec.tool, at: rec.at })
-      break
-    }
+    const spec = typeof an.kind === 'string' && Object.prototype.hasOwnProperty.call(C.VISIBLE_SPECS, an.kind) && C.visibleKindOk(an.kind) ? C.VISIBLE_SPECS[an.kind] : null
+    if (!spec) continue
+    const f = firstToolStart(es, h.idx + 1, spec); if (!f.u) continue
+    const rec = { schema: TOOL_START_SCHEMA, request_id: id, session_id: an.session_id, nonce: an.nonce, handoff_uuid: h.uuid, tool: String(f.u.name).slice(0, 40), tool_use_id: f.u.id.slice(0, 80),
+      in_spec: true, use_uuid: String(f.ue.uuid || ''), result_uuid: String(f.re.uuid || ''), result_ok: true, at: f.ue.timestamp, result_at: f.re.timestamp, recorded_at: iso(o.now ? o.now() : Date.now()) }
+    const w = L.createDurable(path.join(ap.toolStarts, n), rec); if (w.ok && w.created) out.push({ request_id: id, tool: rec.tool, at: rec.at })
   }
   return out
 }
@@ -169,4 +198,4 @@ function reposFromEnv(v) {
   return out
 }
 
-module.exports = { ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, recordToolStarts, localAutoTick, reposFromEnv }
+module.exports = { ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, firstToolStart, recordToolStarts, localAutoTick, reposFromEnv }
