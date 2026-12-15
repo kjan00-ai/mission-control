@@ -78,8 +78,26 @@ node $REL/scripts/maia-handoff/lifecycle-install.cjs health --state-dir ~/mc-lif
 node $REL/scripts/maia-handoff/lifecycle-install.cjs discover        # 기대 unconfigured / target-session-mismatch
 #    이 사이 발송 0(5와 같은 대조). 그 뒤 2)→4) 를 다시 하면 새 세션으로 회전, 새 세션 범위로 새로 서명한 승인만 실행.
 # 10) 새 범위 실행 확인(선택, 대표님 서명): 새 세션 범위 승인·연결 1건 → 정확히 1회 발송, 반복 tick 중복 0.
+#     선행 작업 시작 문장은 손으로 쓰지 않는다 — §3a 의 trial-seed 로 생성·검사한 $TEXT 만 영수증(2035 §3)→같은 바이트로 입력한다.
+#     SEED-REFUSED 면 입력하지 않고 그 자리에서 중단(사유 그대로 보고).
 # 되돌리기(역순): lifecycle-install revert → lifecycle-retarget revert (각 MAIA_*=1 … --confirm). 둘 다 원본 바이트 복원·지문 대조.
 ```
+
+## 3a. 시험 시작 문장 — 검사된 문장만 (MC-PREFLIGHT-WIRE-2152)
+- 원인(MC-READ-2140-PRE 실측): 시작 문장에 완성된 완료 표지 `MAIA-TASK-END <ID> <커밋40>` 가 들어가 조정기가 `predecessor-marker-in-user-input` 으로 정지했다. 판정은 옳았다 — 고칠 곳은 입력 쪽이다.
+- 생성(읽기 전용, 표준출력만): 
+```bash
+TEXT=$(node $REL/scripts/maia-handoff/trial-seed.cjs --task <선행ID> --head <검증한 커밋40> --session <현재 세션 UUID> \
+  --base $B/base --approval-dir $B/approvals --trust-key <신뢰 공개키 절대경로> --trust-fpr <지문64> --repo /home/bestconsulting/mission-control) || exit 1
+```
+- 입력 전 실패(exit 1, 표준출력 0, `SEED-REFUSED <사유>`):
+  - `completion-marker-in-input`: 문장에 완성 표지(어느 ID·커밋이든)
+  - `head-not-verified`: 커밋이 허용 저장소에 없음
+  - `session-mismatch`: `handoff-target.json` 세션 ≠ `--session`
+  - `scope-no-valid-link` / `scope-link-ambiguous` / `scope-not-turn-end` / `scope-session-mismatch`: 이 선행 ID 의 유효 서명 연결(turn-end)이 정확히 1건이 아니거나 다른 세션 범위
+  - `input-not-generated`: `--check <파일>` 로 준 문장이 생성 문장과 바이트 다름
+- 이미 만든 문장을 대조하려면 `--check <파일>` → `SEED-OK <후속 요청ID>`.
+- 생성 문장은 표지를 세 줄 토막(`MAIA-TASK-END` / `<ID>` / `<커밋>`)으로 두고 모델이 공백 하나로 잇게 한다. 종료 판정(`endEvidence`·`predecessorEnd`)·서명·재발송 방지·대표님 직접 입력 규칙은 바꾸지 않았다.
 
 ## 4. 검증 (이 단계)
 - 신규 시험:

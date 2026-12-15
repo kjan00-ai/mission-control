@@ -83,6 +83,7 @@ printf '%s' "$TEXT" | node $REL/scripts/maia-handoff/lifecycle-receipt.cjs write
   --task <작업ID> --mode auto --transport local|rc --session-name MC_DESKTOP
 # 그 다음 $TEXT 를 한 글자도 바꾸지 않고 발송. echo 로 넘기면 끝 줄바꿈이 붙어 해시가 달라진다 → 출처 unconfirmed(실패 닫힘).
 ```
+- 시험 시작(선행 작업) 배정의 `$TEXT` 는 손으로 쓰지 않고 `trial-seed.cjs` 출력만 쓴다(2057 런북 §3a, MC-PREFLIGHT-WIRE-2152). 거부되면 발송하지 않는다.
 
 ## 4. 대표님 결정 항목 (이 패키지가 하지 않는 것)
 1. **`handoff-target.json` 재지정** (현재 66f54d95, 실제 세션 00629502). 운영 쓰기이고 채널 발송 범위를 바꾸므로 대표님이 결정한다. 이 문제는 `/clear` 때마다 다시 생긴다. 해법 후보는 두 가지이며 별도 작업으로 다룬다:
