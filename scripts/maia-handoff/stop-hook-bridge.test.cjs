@@ -31,7 +31,7 @@ const claim = (o) => ({ task_id: TASK, session_id: SID, commit: COMMIT, claimed_
 const mut = (f) => { const es = fx(); f(es); return run(es) }
 
 test('실측 모양: Windows 플래그일 때만 연결(endEvidence), 플래그 없으면 기존대로 대기', () => {
-  assert.deepStrictEqual(run(fx()), { ok: true, bridge_uuid: 'h1' })
+  assert.deepStrictEqual(run(fx()), { ok: true, bridge_uuid: 'h1', hops: 1, snapshot_uuid: null })
   const ok = WA.endEvidence(fx(), claim({ winStopBridge: true }), 'summary')
   assert.strictEqual(ok.ok, true); assert.strictEqual(ok.evidence, 'stop-hook-summary-via-stop-attachment'); assert.strictEqual(ok.uuid, 'a2'); assert.strictEqual(ok.bridge_uuid, 'h1')
   assert.deepStrictEqual(WA.endEvidence(fx(), claim({}), 'summary'), { wait: 'turn-end-unlinked' }) // posix/MC 불변
@@ -89,4 +89,37 @@ test('posix(MC) channel-delivery.turnEndLinked 는 Stop attachment 경유를 받
   if (C.RP.win) return // Windows 경로 실행 시는 재현 판정 스크립트가 확인
   const es = fx().map((e) => (e.cwd ? { ...e, cwd: C.RP.cwd } : e))
   assert.strictEqual(C.turnEndLinked(es, I.sum, es[I.last], I.last, SID), false)
+})
+
+// MC-WIN-STOP-2HOP-1926: assistant(end_turn) → prompt_snapshot → Stop hook_success → summary (실측 첫 턴 모양, uuid 없는 하네스 기록이 사이에 끼어 있음)
+function fx2() {
+  const es = fx(); const att = es[I.att]
+  const snap = { ...base(), type: 'attachment', uuid: 'p1', parentUuid: 'a2', timestamp: '2026-12-15T10:07:59.300Z', attachment: { type: 'prompt_snapshot', systemPrompt: '[]' } }
+  att.parentUuid = 'p1'
+  es.splice(I.att, 0, snap, { type: 'last-prompt' }, { type: 'custom-title' }, { type: 'api-request-route' })
+  return es
+}
+const J = { last: 3, snap: 4, att: 8, sum: 9 }
+const run2 = (es, i = J.sum) => SB.winStopBridge(es, i, es[J.last], J.last, SID, CWD)
+const mut2 = (f) => { const es = fx2(); f(es); return run2(es) }
+test('2단 실측 모양: snapshot 정확히 1개 경유 허용(endEvidence 도), hops=2', () => {
+  assert.deepStrictEqual(run2(fx2()), { ok: true, bridge_uuid: 'h1', hops: 2, snapshot_uuid: 'p1' })
+  const r = WA.endEvidence(fx2(), claim({ winStopBridge: true }), 'summary'); assert.strictEqual(r.ok, true); assert.strictEqual(r.bridge_hops, 2)
+  assert.deepStrictEqual(WA.endEvidence(fx2(), claim({}), 'summary'), { wait: 'turn-end-unlinked' }) // Windows 플래그 없으면 불변
+})
+test('2단 거부: snapshot 범위·부모·위치·중복·다른 종류·순서 역전, 사이 사용자 입력·Stop 2개·3단', () => {
+  assert.strictEqual(mut2((es) => { es[J.snap].cwd = 'D:\\Projects\\Ai-Insight\\ModuCare' }).reason, 'snapshot-scope')
+  assert.strictEqual(mut2((es) => { es[J.snap].sessionId = 'c513cc30-1b99-43c9-870c-bedfae417ebe' }).reason, 'snapshot-scope')
+  assert.strictEqual(mut2((es) => { es[J.snap].isSidechain = true }).reason, 'snapshot-scope')
+  assert.strictEqual(mut2((es) => { es[J.snap].message = { content: MK } }).reason, 'snapshot-scope') // 가짜 표지 실은 snapshot
+  assert.strictEqual(mut2((es) => { es[J.snap].parentUuid = 'a1' }).reason, 'snapshot-parent')
+  assert.strictEqual(mut2((es) => { es[J.snap].attachment.type = 'todo_reminder' }).reason, 'interleaved-record') // snapshot 아닌 attachment 경유
+  assert.strictEqual(mut2((es) => { es.push({ ...es[J.snap] }) }).reason, 'interleaved-record') // snapshot uuid 중복 → 경유 불인정
+  { const es = fx2(); es.splice(J.att, 0, { ...base(), type: 'user', uuid: 'u9', parentUuid: 'p1', timestamp: '2026-12-15T10:07:59.400Z', message: { role: 'user', content: 'wait' } }); assert.strictEqual(run2(es, J.sum + 1).reason, 'interleaved-record') }
+  { const es = fx2(); es.splice(J.att, 0, { ...es[J.att], uuid: 'h0', parentUuid: 'p1' }); es[J.att + 1].parentUuid = 'h0'; assert.strictEqual(run2(es, J.sum + 1).reason, 'interleaved-record') } // snapshot → Stop → Stop
+  { const es = fx2(); es.splice(J.snap + 1, 0, { ...es[J.snap], uuid: 'p2', parentUuid: 'p1' }); es[J.att + 1].parentUuid = 'p2'; assert.strictEqual(run2(es, J.sum + 1).reason, 'snapshot-parent') } // snapshot 2개(3단)
+  assert.strictEqual(mut2((es) => { es[J.snap].timestamp = '2026-12-15T10:07:59.900Z' }).reason, 'bridge-time') // snapshot 이 Stop 뒤 시각
+  assert.strictEqual(mut2((es) => { es[J.att].attachment.toolUseID = '00000000-0000-4000-8000-000000000000' }).reason, 'bridge-tooluseid')
+  assert.strictEqual(mut2((es) => { es[J.att].attachment.hookEvent = 'SubagentStop' }).reason, 'bridge-not-stop-success')
+  assert.strictEqual(mut2((es) => { es[J.att].parentUuid = 'a2' }).reason, 'interleaved-record') // Stop 이 assistant 에 매달렸는데 snapshot 이 따로 끼어 있음
 })

@@ -107,7 +107,7 @@ function endEvidence(entries, c, mode) {
     const si = es.findIndex((e, i) => i > li && e.type === 'system' && e.subtype === 'stop_hook_summary')
     if (si >= 0 && es[si].preventedContinuation === true) return { wait: 'continuation-prevented' }
     const b = si >= 0 ? SB.winStopBridge(es, si, last, li, c.session_id, c.cwd) : null
-    if (b && b.ok) return { ok: true, at, evidence: 'stop-hook-summary-via-stop-attachment', uuid: last.uuid, bridge_uuid: b.bridge_uuid }
+    if (b && b.ok) return { ok: true, at, evidence: 'stop-hook-summary-via-stop-attachment', uuid: last.uuid, bridge_uuid: b.bridge_uuid, bridge_hops: b.hops }
   }
   if (mode === 'stop-hook' && !es.slice(li + 1).some(e => e.type === 'user' || e.type === 'assistant')) return { ok: true, at, evidence: 'stop-hook', uuid: last.uuid }
   return { wait: 'turn-end-unlinked' }
