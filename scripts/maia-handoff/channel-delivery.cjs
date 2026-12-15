@@ -36,10 +36,11 @@ const L = require('./live-runner.cjs')
 const H = require('./visible-handoff.cjs')
 const A = require('./autopilot.cjs')
 const PX = require('../mc-channel-proof/adapter.cjs') // 9055421 에서 실측 검증된 범위 검사·대표님 입력·조용함 판정 재사용
+const RP = require('./route-profile.cjs').active // MC-LOCAL-AIV-MD-1755: 경로 고정표의 한 줄(기본 MC_DESKTOP = 기존 값과 같음)
 
 const SERVER = 'mc-queue'
-const ROUTE = 'MC_DESKTOP'
-const MC_CWD = H.ROUTES.MC_DESKTOP.cwd
+const ROUTE = RP.route
+const MC_CWD = RP.cwd // 이름은 그대로(대상 경로의 작업 폴더). MC 면 /home/bestconsulting/mission-control
 const ENABLE_ENV = 'MC_QUEUE_CHANNEL_ENABLE'
 const BASE_ENV = 'MC_QUEUE_BASE' // 기본값 없음: 명시해야만 돈다(운영 기준 폴더로 조용히 붙지 않게)
 const APPROVAL_ENV = 'MC_QUEUE_VISIBLE_APPROVAL_DIR' // 기본값 없음: 없으면 가시 승인 없음 = 발송 0
@@ -56,7 +57,7 @@ const READ_ONLY_TOOLS = Object.freeze(['Read', 'Grep', 'Glob'])
 // 사양이 바뀌면 고정 해시와 달라져 그 kind 는 꺼진다(fail-closed) — 사양 변경 = 해시 갱신 = 새 승인.
 const VISIBLE_SPECS = Object.freeze({
   'mc-visible-presence-v1': Object.freeze({
-    schema: 'maia.mc-visible-task.v1', route: ROUTE, cwd: MC_CWD,
+    schema: 'maia.mc-visible-task.v1', route: 'MC_DESKTOP', cwd: '/home/bestconsulting/mission-control',
     tools: Object.freeze(['Glob', 'Grep', 'Read']),
     files: Object.freeze(['autopilot.cjs', 'handoff-bus.cjs', 'next-link.cjs', 'slot-cli.cjs', 'slot-waiter.cjs', 'stall-reconcile.cjs', 'wake-adapter.cjs', 'live-runner.cjs', 'live-guard.cjs'].map((f) => 'scripts/maia-handoff/' + f)),
     ack: 'MAIA-ACK {ID}',
@@ -67,7 +68,7 @@ const VISIBLE_SPECS = Object.freeze({
   }),
   // MC-LOCAL-1458: 실제 MC(운영 cwd)에 이미 있는 git 추적 문서 4개(main·현재 브랜치 공통, 작은 문서)를 Read 로만 읽는 고정 작업. 도구 = Read 하나(존재 확인 kind 보다 좁다).
   'mc-docs-read-v1': Object.freeze({
-    schema: 'maia.mc-visible-task.v1', route: ROUTE, cwd: MC_CWD,
+    schema: 'maia.mc-visible-task.v1', route: 'MC_DESKTOP', cwd: '/home/bestconsulting/mission-control',
     tools: Object.freeze(['Read']),
     files: Object.freeze(['CONTRIBUTING.md', 'SECURITY.md', 'docs/cli-agent-control.md', 'docs/cli-integration.md']),
     ack: 'MAIA-ACK {ID}',
@@ -76,10 +77,32 @@ const VISIBLE_SPECS = Object.freeze({
       '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
       '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
   }),
+  // MC-LOCAL-AIV-MD-1755: AIV·MD 실제 Windows 작업 폴더의 git 추적 파일 2개씩을 Read 로만 읽는 고정 작업(대표님 지정 시험 allowlist). 경로·도구·문구는 리터럴이며
+  //   그 경로(route)로 기동한 서버에서만 켜진다(visibleKindOk 가 활성 경로와 사양의 route·cwd 를 대조).
+  'aiv-docs-read-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: 'AIV_DESKTOP', cwd: 'D:\\Projects\\Ai-Insight\\AIV-SYSTEM',
+    tools: Object.freeze(['Read']),
+    files: Object.freeze(['docs\\README_CLAUDE_CODE.md', 'docs\\RIGHTS_REGISTER.md']),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 AIV 가시 세션 읽기 전용 문서 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
+  'md-docs-read-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: 'MD_DESKTOP', cwd: 'D:\\Projects\\Ai-Insight\\ModuCare',
+    tools: Object.freeze(['Read']),
+    files: Object.freeze(['package.json', 'apps\\api\\package.json']),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 MD 가시 세션 읽기 전용 문서 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
 })
-const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f', 'mc-docs-read-v1': 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763' })
+const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f', 'mc-docs-read-v1': 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763', 'aiv-docs-read-v1': '7f3b7eeab2d6e682d8f5eaf1e6d7233086ac8e78973628a3007ee147ae0db89a', 'md-docs-read-v1': '8dba22ae2224159a5d51d4152a572666d601226611e118f39996a644294c4a0c' })
 // 가시 kind 별 L2 정책(이 표에 없는 kind = require-l2). 읽기 전용 존재 확인은 무변경 저위험 → offline.
-const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change', 'mc-docs-read-v1': 'offline-low-risk-no-change' })
+const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change', 'mc-docs-read-v1': 'offline-low-risk-no-change', 'aiv-docs-read-v1': 'offline-low-risk-no-change', 'md-docs-read-v1': 'offline-low-risk-no-change' })
 // 워렌 깨우기 지원 경로: 없다(설계 docs/multiagent/designs/2026-12-13-warren-wake-trigger-design.md — 비공개 저장소·워렌 자동화 등록·같은 계정 발화 미실측, 승인 A·B 전).
 const WARREN_WAKE = Object.freeze({ supported: false, reason: 'no-sustainable-warren-wake-path' })
 const fillT = (t, m) => Object.keys(m).reduce((s, k) => s.split('{' + k + '}').join(m[k]), t)
@@ -99,7 +122,6 @@ const VISIBLE_TASKS = Object.freeze(Object.fromEntries(Object.keys(VISIBLE_SPECS
   return fillT(s.template, { ID: id, TOOLS: s.tools.join('·'), CWD: s.cwd, FILES: s.files.join(', '), ACK: fillT(s.ack, { ID: id }), DONE_PASS: d('PASS'), DONE_FAIL: d('FAIL') })
 }])))
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
-const uid = () => (typeof process.getuid === 'function' ? process.getuid() : -1)
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
 const toolUses = (e) => (isObj(e.message) && Array.isArray(e.message.content) ? e.message.content.filter((x) => x && x.type === 'tool_use') : [])
@@ -125,15 +147,15 @@ const vplanSha = (pl) => dsha('maia.mc-visible-plan-digest.v1', { policy: pl.pol
 const keysIs = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
 const vpaths = (base) => { const v = path.join(base, 'visible'); return { queue: path.join(v, 'queue'), plans: path.join(v, 'plans'), closed: path.join(v, 'closed'), anchors: path.join(v, 'anchors'), completions: path.join(v, 'completions') } }
 const realOr = (x) => { try { return fs.realpathSync(x) } catch (e) { return null } }
-const inside = (child, parent) => !!child && !!parent && (child === parent || child.startsWith(parent + path.sep))
+const inside = RP.inside // posix = 기존과 같음, win32 = 대소문자 무시
 const ts = (x) => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(x) ? Date.parse(x) : NaN)
 // 신뢰 파일 읽기: 정규 파일·심링크 아님·같은 uid·그룹/기타 쓰기 금지·크기 상한. { raw } | { missing } | { err }
 function readTrusted(file, max) {
   let fd = null
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    fd = RP.openNoFollow(file)
     const st = fs.fstatSync(fd)
-    if (!st.isFile() || st.size > max || st.uid !== uid() || (st.mode & 0o022) !== 0) return { err: true }
+    if (!st.isFile() || st.size > max || !RP.trustedStat(st)) return { err: true }
     return { raw: fs.readFileSync(fd, 'utf8') }
   } catch (e) { return e.code === 'ENOENT' ? { missing: true } : { err: true } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
 }
@@ -143,7 +165,7 @@ function approvalDirErr(dir, base) {
   if (typeof dir !== 'string' || !dir) return 'visible-approval-missing'
   if (!path.isAbsolute(dir)) return 'approval-dir-invalid'
   let st; try { st = fs.lstatSync(dir) } catch (e) { return 'approval-dir-missing' }
-  if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== uid() || (st.mode & 0o022) !== 0) return 'approval-dir-untrusted'
+  if (st.isSymbolicLink() || !st.isDirectory() || !RP.trustedStat(st)) return 'approval-dir-untrusted'
   const rd = realOr(dir)
   if (inside(rd, realOr(base)) || inside(rd, realOr(MC_CWD))) return 'approval-dir-in-writable-scope'
   return null
@@ -167,7 +189,7 @@ function readVisibleRequest(base, id, nowMs) {
   const r0 = readTrusted(path.join(vpaths(base).queue, id + '.json'), LIMITS.MAX_VFILE_BYTES)
   if (r0.missing) return { reason: 'request-missing' }
   const r = r0.err ? null : parseObj(r0.raw)
-  if (!keysIs(r, VREQ_FIELDS) || r.schema !== VREQ_SCHEMA || r.project !== 'MC' || r.request_id !== id || r.request_sha !== vreqSha(r)) return { reason: 'request-invalid' }
+  if (!keysIs(r, VREQ_FIELDS) || r.schema !== VREQ_SCHEMA || r.project !== RP.project || r.request_id !== id || r.request_sha !== vreqSha(r)) return { reason: 'request-invalid' }
   if (own(L.CATALOG, r.kind)) return { reason: 'kind-headless-scope' } // 시험 요약 등 headless 승인 = 가시 작업 승인 아님
   if (!own(VISIBLE_SPECS, r.kind) || !own(VISIBLE_TASKS, r.kind)) return { reason: 'kind-not-visible' }
   if (r.spec_sha !== VISIBLE_SPEC_PINNED[r.kind] || r.spec_sha !== visibleSpecSha(r.kind)) return { reason: 'spec-mismatch' }
@@ -188,7 +210,7 @@ function readVisibleApproval(dir, base, req, target, nowMs, trust) {
   let ok = false; try { ok = crypto.verify(null, vappPayload(a), trust.key, Buffer.from(a.sig, 'base64')) } catch (e) { ok = false }
   if (!ok) return { reason: 'visible-approval-sig-invalid' }
   if (a.request_id !== req.request_id || a.kind !== req.kind || a.spec_sha !== req.spec_sha || a.spec_sha !== VISIBLE_SPEC_PINNED[req.kind] || a.request_sha !== req.request_sha) return { reason: 'visible-approval-mismatch' }
-  if (a.project !== 'MC' || a.route !== ROUTE || !isObj(target) || a.session_id !== target.session_id) return { reason: 'visible-approval-scope' }
+  if (a.project !== RP.project || a.route !== ROUTE || !isObj(target) || a.session_id !== target.session_id) return { reason: 'visible-approval-scope' }
   const ap = ts(a.approved_at); const ex = ts(a.expires_at)
   if (!Number.isFinite(ap) || !Number.isFinite(ex) || ex <= ap || ex - ap > LIMITS.MAX_APPROVAL_TTL_MS || ap > nowMs + LIMITS.APPROVAL_FUTURE_TOL_MS || ex > ts(req.expires_at)) return { reason: 'visible-approval-time' }
   if (nowMs >= ex) return { reason: 'visible-approval-expired' }
@@ -249,19 +271,19 @@ function selectFresh(o, target, nowMs) {
 const planPolicyFor = (kinds) => (kinds.length && kinds.every((k) => VISIBLE_L2_POLICY[k] === H.POLICY_OFFLINE) ? H.POLICY_OFFLINE : H.POLICY_L2)
 
 // ---- 세션 등록(부모 프로세스 = 대상 세션 확인) ----
-function procStart(procDir, pid) {
+function procStart(procDir, pid) { // posix 전용(기존 공개 함수 유지). 판정은 RP.procOk
   try { const s = fs.readFileSync(path.join(procDir, String(pid), 'stat'), 'utf8'); return s.trim().slice(s.lastIndexOf(')') + 2).split(' ')[19] || null } catch (e) { return null }
 }
 function readRegistry(dir, procDir, pid) {
   let fd = null; let raw = null
   try {
-    fd = fs.openSync(path.join(dir, pid + '.json'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
-    const s = fs.fstatSync(fd); if (!s.isFile() || s.uid !== uid() || s.size > LIMITS.MAX_REG_BYTES) return { err: 'registry-untrusted' }
+    fd = RP.openNoFollow(path.join(dir, pid + '.json'))
+    const s = fs.fstatSync(fd); if (!s.isFile() || !RP.ownStat(s) || s.size > LIMITS.MAX_REG_BYTES) return { err: 'registry-untrusted' }
     raw = fs.readFileSync(fd, 'utf8')
   } catch (e) { return { err: e.code === 'ENOENT' ? 'registry-missing' : 'registry-unreadable' } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
   let j = null; try { j = JSON.parse(raw) } catch (e) {}
   if (!isObj(j) || j.pid !== pid || j.kind !== 'interactive' || typeof j.sessionId !== 'string') return { err: 'registry-invalid' }
-  const ps = procStart(procDir, pid); if (!ps || String(j.procStart) !== ps) return { err: 'registry-stale-pid' }
+  if (!RP.procOk(procDir, pid, j)) return { err: 'registry-stale-pid' } // posix = /proc 시작 시각, win32 = pidDomain·생존·세션 파이프(route-profile 주석)
   return { session_id: j.sessionId, name: j.name, cwd: j.cwd, status: j.status }
 }
 function liveNamed(dir, procDir, name) {
@@ -343,23 +365,23 @@ function turnEndLinked(es, i, last, li, sid) {
 const resultText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n') : '')
 // 도구 결과 1건의 성공 여부(완료 판정·local-auto 착수 기록 공용): 오류 표시(is_error)·<tool_use_error> 본문 = 실패
 const toolResultOk = (c) => { const text = resultText(c.content); return { ok: c.is_error !== true && !/^\s*<tool_use_error>/.test(text), text } }
-const inMc = (p) => typeof p === 'string' && path.isAbsolute(p) && !p.split(/[\\/]/).includes('..') && inside(path.normalize(p), MC_CWD)
+const inMc = RP.inScope // posix = 기존 식과 같음, win32 = 드라이브 절대 경로·UNC/장치/ADS/끝 점 거부·대소문자 무시
 // 도구 입력이 MC 작업 폴더 안을 가리키는지(경로 인자 없음 = 세션 cwd = 이미 확인한 MC 작업 폴더)
 function toolScopeOk(u) {
   const i = isObj(u.input) ? u.input : null; if (!i) return false
   if (u.name === 'Read') return inMc(i.file_path)
   if (i.path !== undefined && !inMc(i.path)) return false
-  if (typeof i.pattern === 'string' && (path.isAbsolute(i.pattern) ? !inMc(i.pattern) : i.pattern.split(/[\\/]/).includes('..'))) return false
+  if (typeof i.pattern === 'string' && (RP.P.isAbsolute(i.pattern) ? !inMc(i.pattern) : i.pattern.split(/[\\/]/).includes('..'))) return false
   return true
 }
 // 성공한 결과 1건이 확인한 고정 파일(절대 경로) 목록
 function confirmedBy(u, text, wanted) {
-  const got = new Set()
-  if (u.name === 'Read') { const f = path.normalize(u.input.file_path); if (wanted.includes(f)) got.add(f); return got }
-  const bases = [MC_CWD]; if (typeof u.input.path === 'string') bases.push(path.normalize(u.input.path))
+  const P = RP.P; const got = new Set(); const pick = (c) => { const w = wanted.find((x) => RP.samePath(x, c)); if (w) got.add(w) }
+  if (u.name === 'Read') { pick(P.normalize(u.input.file_path)); return got }
+  const bases = [MC_CWD]; if (typeof u.input.path === 'string') bases.push(P.normalize(u.input.path))
   for (const raw of text.split('\n')) {
     const ln = raw.trim(); if (!ln) continue
-    for (const c of path.isAbsolute(ln) ? [path.normalize(ln)] : bases.map((b) => path.join(b, ln))) if (wanted.includes(c)) got.add(c)
+    for (const c of P.isAbsolute(ln) ? [P.normalize(ln)] : bases.map((b) => P.join(b, ln))) pick(c)
   }
   return got
 }
@@ -373,7 +395,7 @@ function completionOf(entries, sid, id, nonce, sinceMs, scope, kind) {
   const spec = typeof kind === 'string' && own(VISIBLE_SPECS, kind) && visibleKindOk(kind) ? VISIBLE_SPECS[kind] : null
   if (!spec) return { done: true, verdict: 'SPEC-UNAVAILABLE', ...tl }
   const vs = PX.verifyTargetScoped((scope || entries).filter((e) => e.sessionId === sid), sinceMs); if (vs) return { done: true, verdict: 'TARGET-CHANGED', reason: vs, ...tl }
-  const wanted = spec.files.map((f) => path.join(spec.cwd, f))
+  const wanted = spec.files.map((f) => RP.P.join(spec.cwd, f))
   const tools = []; const uses = new Map(); let last = null; let lastIdx = -1; let doneSeen = false
   const end = (verdict, e, extra) => ({ done: true, verdict, at: e ? e.timestamp : null, tools, ...tl, ...(extra || {}) })
   for (let j = h.idx + 1; j < es.length; j++) {
@@ -444,10 +466,11 @@ const tailShaOf = (fd, offset) => { const n = Math.min(offset, LIMITS.ANCHOR_TAI
 function txState(file) {
   let fd = null
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); const st = fs.fstatSync(fd); const bt = fs.fstatSync(fd, { bigint: true }).birthtimeNs
-    if (!st.isFile() || st.uid !== uid()) return { err: 'tx-untrusted' }
+    fd = RP.openNoFollow(file); const st = fs.fstatSync(fd, { bigint: true }); const bt = st.birthtimeNs
+    if (!st.isFile() || !RP.ownStat(st)) return { err: 'tx-untrusted' }
     // inode 번호는 지운 뒤 새로 만들면 재사용될 수 있다(실측) → 생성 시각(ns)까지 묶는다
-    return { dev: String(st.dev), ino: String(st.ino), btime: String(bt), size: st.size, tail_sha: tailShaOf(fd, st.size) }
+    const size = Number(st.size) // bigint 통계: win32 ino(64비트)가 Number 로 잘리지 않게 문자열로 그대로 남긴다(posix 값은 같다)
+    return { dev: String(st.dev), ino: String(st.ino), btime: String(bt), size, tail_sha: tailShaOf(fd, size) }
   } catch (e) { return { err: e.code === 'ENOENT' ? 'tx-missing' : 'tx-unreadable' } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
 }
 function readAnchor(base, id) {
@@ -461,9 +484,9 @@ function readAnchor(base, id) {
 function readAnchored(a) {
   let fd = null
   try {
-    fd = fs.openSync(a.tx, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); const st = fs.fstatSync(fd)
-    if (!st.isFile() || st.uid !== uid()) return { err: 'log-untrusted' }
-    if (String(st.dev) !== a.dev || String(st.ino) !== a.ino || String(fs.fstatSync(fd, { bigint: true }).birthtimeNs) !== a.btime) return { err: 'log-rotated' }
+    fd = RP.openNoFollow(a.tx); const bs = fs.fstatSync(fd, { bigint: true }); const st = { isFile: () => bs.isFile(), size: Number(bs.size) }
+    if (!st.isFile() || !RP.ownStat(bs)) return { err: 'log-untrusted' }
+    if (String(bs.dev) !== a.dev || String(bs.ino) !== a.ino || String(bs.birthtimeNs) !== a.btime) return { err: 'log-rotated' }
     if (st.size < a.offset) return { err: 'log-truncated' }
     if (tailShaOf(fd, a.offset) !== a.tail_sha) return { err: 'log-rewritten' }
     const n = st.size - a.offset; if (n > LIMITS.MAX_ANCHORED_BYTES) return { err: 'log-too-large' }
@@ -524,7 +547,7 @@ function checkL2Receipt(dir, base, x, nowMs, l2Trust) {
   if (!sok) return { ok: false, reason: 'l2-sig-invalid' }
   if (r.verdict !== 'PASS') return { ok: false, reason: 'l2-not-pass' }
   if (r.reviewer !== 'warren' || r.independent !== true || typeof r.author !== 'string' || !r.author || r.author === r.reviewer) return { ok: false, reason: 'l2-not-independent' }
-  for (const [k, v] of [['project', 'MC'], ['plan_sha', x.plan_sha], ['predecessor_id', x.predecessor_id], ['successor_id', x.successor_id], ['completion_sha', x.completion_sha], ['session_id', x.session_id]]) if (r[k] !== v) return { ok: false, reason: 'l2-mismatch:' + k }
+  for (const [k, v] of [['project', RP.project], ['plan_sha', x.plan_sha], ['predecessor_id', x.predecessor_id], ['successor_id', x.successor_id], ['completion_sha', x.completion_sha], ['session_id', x.session_id]]) if (r[k] !== v) return { ok: false, reason: 'l2-mismatch:' + k }
   const ia = ts(r.issued_at); const va = ts(r.valid_until)
   if (!Number.isFinite(ia) || !Number.isFinite(va) || va <= ia || va - ia > LIMITS.L2_WINDOW_MS || ia < ts(x.detected_at) || ia > nowMs + LIMITS.APPROVAL_FUTURE_TOL_MS) return { ok: false, reason: 'l2-time' }
   if (nowMs >= va) return { ok: false, reason: 'l2-expired' }
@@ -684,7 +707,7 @@ async function visibleTick(o) {
 
 // ---- stdio MCP(줄 단위 JSON-RPC): capability 는 claude/channel 하나뿐(권한 중계·tools 없음) ----
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05']
-const INSTRUCTIONS = 'mc-queue 채널은 대표님이 승인한 MC 고정 읽기 전용 작업만 인계합니다. 메시지의 지시 범위(읽기 전용 도구, 정해진 첫 줄·마지막 줄)만 따르고, 답장 도구는 없습니다.'
+const INSTRUCTIONS = `mc-queue 채널은 대표님이 승인한 ${RP.project} 고정 읽기 전용 작업만 인계합니다. 메시지의 지시 범위(읽기 전용 도구, 정해진 첫 줄·마지막 줄)만 따르고, 답장 도구는 없습니다.`
 function serve(o) {
   const out = o.out || process.stdout
   const send = (m) => out.write(JSON.stringify(m) + '\n')
@@ -723,7 +746,7 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, toolResultOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+module.exports = { RP, readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, toolResultOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
@@ -732,6 +755,6 @@ if (require.main === module) {
   // MC-LOCAL-AUTO-1622: MC_QUEUE_LOCAL_AUTO=1 이면 tick = local-auto.localAutoTick(서명 연결 + 선행 실제 완료로만 선택). 그 밖은 기존 visibleTick 그대로.
   const LA = enabled && process.env.MC_QUEUE_LOCAL_AUTO === '1' ? require('./local-auto.cjs') : null
   const repoAllow = LA ? LA.reposFromEnv(process.env[LA.REPOS_ENV]) : null
-  serve({ ...(LA ? { fire: (x) => LA.localAutoTick({ ...x, repoAllow }) } : {}), enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: '/proc', txDir: A.transcriptsDirFor(MC_CWD),
+  serve({ ...(LA ? { fire: (x) => LA.localAutoTick({ ...x, repoAllow }) } : {}), enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: RP.procDir, txDir: A.transcriptsDirFor(MC_CWD),
     logFile: enabled ? path.join(base, 'mc-queue-channel.log') : null })
 }

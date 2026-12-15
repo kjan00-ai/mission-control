@@ -95,7 +95,7 @@ function endEvidence(entries, c, mode) {
   if (!hits.length) return { wait: 'end-not-found' }
   if (hits.length > 1) return { reject: 'marker-duplicate' }
   const { last, li } = hits[0]
-  if (last.cwd !== MC_CWD) return { reject: 'cwd' }
+  if (last.cwd !== (typeof c.cwd === 'string' ? c.cwd : MC_CWD)) return { reject: 'cwd' } // MC-LOCAL-AIV-MD-1755: 호출자가 활성 경로 cwd 를 준다(없으면 MC)
   const t = Date.parse(last.timestamp); if (!Number.isFinite(t)) return { reject: 'timestamp' }
   if (t < Date.parse(c.claimed_at) - CLOCK_TOL_MS) return { reject: 'end-before-claim' }
   const at = B.utcNow(t)

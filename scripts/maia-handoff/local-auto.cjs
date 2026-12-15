@@ -21,9 +21,10 @@ const C = require('./channel-delivery.cjs')
 const W = require('./wake-auto.cjs')
 const B = require('./handoff-bus.cjs')
 const PX = require('../mc-channel-proof/adapter.cjs')
+const RP = require('./route-profile.cjs').active // MC-LOCAL-AIV-MD-1755
 
 const ENABLE_ENV = 'MC_QUEUE_LOCAL_AUTO'
-const REPOS_ENV = 'MC_QUEUE_LOCAL_AUTO_REPOS' // 선행 커밋 허용 저장소(절대 경로, ':' 구분). MC 작업 폴더는 언제나 포함.
+const REPOS_ENV = 'MC_QUEUE_LOCAL_AUTO_REPOS' // 선행 커밋 허용 저장소(절대 경로, posix ':' · win32 ';' 구분). 활성 경로 작업 폴더는 언제나 포함.
 const LINK_SCHEMA = 'maia.mc-local-link.v1'
 const LINK_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'predecessor_task_id', 'project', 'route', 'schema', 'session_id', 'sig', 'successor_request_id', 'successor_request_sha'])
 // MC-LOCAL-BATCH-1706: 연결 v2 = 선행 종류를 서명 안에 명시. 'turn-end'(v1 과 같은 MAIA-TASK-END 턴 표지) | 'channel-pass'(이전 채널 요청의 완료 원장 PASS + 재검증).
@@ -60,7 +61,7 @@ function readLink(dir, name, trust, nowMs) {
   if (!isObj(trust) || !trust.key || k.key_fpr !== trust.fpr) return { reason: 'link-key-untrusted' }
   let ok = false; try { ok = crypto.verify(null, linkPayload(k), trust.key, Buffer.from(k.sig, 'base64')) } catch (e) { ok = false }
   if (!ok) return { reason: 'link-sig-invalid' }
-  if (k.project !== 'MC' || k.route !== 'MC_DESKTOP') return { reason: 'link-scope' }
+  if (k.project !== RP.project || k.route !== RP.route) return { reason: 'link-scope' }
   const ap = ts(k.approved_at); const ex = ts(k.expires_at)
   if (!Number.isFinite(ap) || !Number.isFinite(ex) || ex <= ap || ex - ap > C.LIMITS.MAX_APPROVAL_TTL_MS || ap > nowMs + C.LIMITS.APPROVAL_FUTURE_TOL_MS) return { reason: 'link-time' }
   if (nowMs >= ex) return { reason: 'link-expired' }
@@ -80,7 +81,7 @@ function predecessorEnd(entries, link, sid, repos) {
   if (!commits.size) return { wait: 'predecessor-not-complete' }
   if (commits.size > 1) return { stop: 'predecessor-end-ambiguous' }
   const commit = [...commits][0]
-  const ev = W.endEvidence(entries, { task_id: link.predecessor_task_id, session_id: sid, commit, claimed_at: link.approved_at }, 'summary')
+  const ev = W.endEvidence(entries, { task_id: link.predecessor_task_id, session_id: sid, commit, claimed_at: link.approved_at, cwd: RP.cwd }, 'summary')
   if (ev.reject) return { stop: 'predecessor-' + ev.reject }
   if (ev.wait) return { wait: 'predecessor-' + ev.wait }
   if (!repos.some((r) => B.verifyCommit(r, commit))) return { stop: 'predecessor-commit-unknown' }
@@ -142,7 +143,7 @@ function linkedSelect(o, target, nowMs) {
     if (byPre.get(k.predecessor_task_id) > 1) { stop('link-duplicate-predecessor'); continue }
     if (k.session_id !== sid) { stop('link-session-mismatch'); continue } // 세션 교체·재시작 = 그 연결은 끝
     const cp = predKind(k) === 'channel-pass'
-    const pe = cp ? predecessorPass(o, entries, k, sid) : predecessorEnd(entries, k, sid, o.repoAllow || [W.MC_CWD])
+    const pe = cp ? predecessorPass(o, entries, k, sid) : predecessorEnd(entries, k, sid, o.repoAllow || [RP.cwd])
     if (pe.wait) { waits.push({ request_id: id, reason: pe.wait }); continue }
     if (pe.stop) { stop(pe.stop); continue }
     if (entries.slice(pe.idx + 1).some((e) => e.sessionId === sid && PX.isOwnerPrompt(e))) { stop('owner-intervened', { completed_at: pe.at }); continue }
@@ -247,8 +248,8 @@ function batchReport(o) {
 
 // 서버 시작 시 1회: 허용 저장소 목록(절대 경로·실재 디렉터리). 잘못된 항목은 버린다(MC 작업 폴더는 언제나 포함).
 function reposFromEnv(v) {
-  const out = [W.MC_CWD]
-  for (const p of String(v || '').split(':')) { if (!p || !path.isAbsolute(p)) continue; try { if (fs.lstatSync(p).isDirectory() && !out.includes(p)) out.push(p) } catch (e) {} }
+  const out = [RP.cwd]
+  for (const p of String(v || '').split(RP.delimiter)) { if (!p || !RP.P.isAbsolute(p)) continue; try { if (fs.lstatSync(p).isDirectory() && !out.includes(p)) out.push(p) } catch (e) {} }
   return out
 }
 

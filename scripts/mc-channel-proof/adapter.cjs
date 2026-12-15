@@ -14,8 +14,9 @@ const crypto = require('crypto')
 const H = require('../maia-handoff/visible-handoff.cjs')
 const A = require('../maia-handoff/autopilot.cjs')
 
-const MC_CWD = H.ROUTES.MC_DESKTOP.cwd
-const ROUTE = 'MC_DESKTOP'
+const RP = require('../maia-handoff/route-profile.cjs').active // MC-LOCAL-AIV-MD-1755
+const MC_CWD = RP.cwd
+const ROUTE = RP.route
 const DEFAULT_ROOT = path.join(__dirname, '..', '..', 'run')
 const ARM_SCHEMA = 'mc.channel-proof.arm.v1'
 const RUN_RE = /^[0-9a-f]{12}$/

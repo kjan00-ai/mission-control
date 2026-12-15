@@ -30,7 +30,8 @@ const AL = require('./assign-label.cjs')
 
 const TARGET_SCHEMA = 'maia.handoff-target.v1'
 const TARGET_FIELDS = ['route', 'schema', 'session_id']
-const ROUTES = Object.freeze({ MC_DESKTOP: Object.freeze({ project: 'MC', cwd: '/home/bestconsulting/mission-control' }) })
+const RP = require('./route-profile.cjs').active // MC-LOCAL-AIV-MD-1755: 활성 경로 한 줄만(기본 MC_DESKTOP = 기존 표와 같음)
+const ROUTES = Object.freeze({ [RP.route]: Object.freeze({ project: RP.project, cwd: RP.cwd }) })
 const POLICY_OFFLINE = 'offline-low-risk-no-change'
 const POLICY_L2 = 'require-l2'
 const MAX_JOBS = 2
@@ -54,19 +55,18 @@ const marker = (id, nonce) => `MAIA-HANDOFF ${id} ${nonce}`
 const ackOf = (id) => `MAIA-ACK ${id}`
 // 가시 세션에 보낼 고정 문구(작업 내용은 요청 ID 로만 가리킨다 — 임의 프롬프트 없음)
 // 첫 줄 = 워렌 배정 출처 표시(assign-label, 별도 줄 — 표지 줄 일치 판정 불변). 승인·서명·표지와 무관.
-const handoffText = (id, nonce) => AL.withAssignLabel(`${marker(id, nonce)}\n사전 승인된 MC 사슬 작업 ${id} 를 인계합니다. 첫 출력은 정확히 "${ackOf(id)}" 한 줄로 시작하세요.`, id)
+const handoffText = (id, nonce) => AL.withAssignLabel(`${marker(id, nonce)}\n사전 승인된 ${RP.project} 사슬 작업 ${id} 를 인계합니다. 첫 출력은 정확히 "${ackOf(id)}" 한 줄로 시작하세요.`, id)
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 const keysAre = (x, list) => isObj(x) && Object.keys(x).sort().join() === list.slice().sort().join()
-const uid = () => (typeof process.getuid === 'function' ? process.getuid() : -1)
 
 // 정규 파일 읽기(O_NOFOLLOW·크기 상한). trusted 면 같은 소유자·그룹/기타 쓰기 금지도 요구. { missing } / { raw } / { err }
 function readFileSafe(file, max, trusted) {
   let fd = null
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    fd = RP.openNoFollow(file)
     const s = fs.fstatSync(fd)
     if (!s.isFile() || s.size > max) return { err: true }
-    if (trusted && (s.uid !== uid() || (s.mode & 0o022) !== 0)) return { err: true }
+    if (trusted && !RP.trustedStat(s)) return { err: true }
     return { raw: fs.readFileSync(fd, 'utf8') }
   } catch (e) { return e.code === 'ENOENT' ? { missing: true } : { err: true } } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
 }

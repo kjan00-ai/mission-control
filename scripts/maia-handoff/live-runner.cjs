@@ -58,10 +58,8 @@ const ymd = (ms) => G.kstDate(ms).replace(/-/g, '')
 // 존재 확인: true / false(ENOENT) / null(그 밖의 오류 = 판정 불가 → 호출자는 fail-closed)
 const probe = (f) => { try { fs.lstatSync(f); return true } catch (e) { return e.code === 'ENOENT' ? false : null } }
 // 디렉터리 항목 내구성: 파일 fsync 만으로는 전원 손실 시 디렉터리 항목이 사라질 수 있다 → 디렉터리 fd 를 fsync. 실패 = 내구성 미확인(false)
-function fsyncDir(dir) {
-  let fd = null
-  try { fd = fs.openSync(dir, 'r'); fs.fsyncSync(fd); return true } catch (e) { return false } finally { if (fd != null) try { fs.closeSync(fd) } catch (e) {} }
-}
+// MC-LOCAL-AIV-MD-1755: 호스트별(route-profile). posix = 위 설명 그대로, win32 = 디렉터리 fsync 불가(EPERM 실측) → 실재 디렉터리 확인 + 호출자의 존재 재확인(내구성 한 단계 낮음).
+const fsyncDir = (dir) => require('./route-profile.cjs').active.fsyncDir(dir)
 // 큐 요청 원문: 심볼릭 링크·비정규 파일·크기 초과·읽기 오류는 모두 null (O_NOFOLLOW 로 열어 검사와 읽기 사이 교체도 거부)
 function readReq(file) {
   let fd = null
