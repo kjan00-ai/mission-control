@@ -20,6 +20,7 @@ const H = require('./visible-handoff.cjs')
 const C = require('./channel-delivery.cjs')
 const W = require('./wake-auto.cjs')
 const B = require('./handoff-bus.cjs')
+const A = require('./autopilot.cjs')
 const PX = require('../mc-channel-proof/adapter.cjs')
 const RP = require('./route-profile.cjs').active // MC-LOCAL-AIV-MD-1755
 
@@ -217,9 +218,58 @@ function recordToolStarts(o) {
   return out
 }
 
-// 서버 tick 대체: 기존 visibleTick(선택 = linkedSelect) → 도구 착수 기록
+// MC-READ-QUEUE-2203: 열린 계획이 영원히 못 나아가 뒤의 독립 묶음을 막는 경우만 닫는다(정지 기록 + 닫힘 기록, 재발송·되살리기 0).
+//   ① unsent-ineligible: 그 작업의 선점(claim)·발송 기록이 없고(= 한 번도 전달 안 됨) 자격이 영구히 사라짐(승인·요청 만료·철회·무효)
+//   ② session-reset: 선점됐지만 시작 미확인 보류이고, 선점 세션이 더는 살아 있지 않으며 대상 세션도 바뀜(재시작·/clear·재부팅) — 그 메시지가 도착할 세션이 없다
+//   그 밖은 모두 그대로 막는다(fail-closed): 같은 세션의 시작 미확인(start-unconfirmed: 늦게 도착할 수 있음) · 판정 불가 · 일시 사유(대표님 입력 중 등).
+const PERMANENT = new Set(['request-missing', 'request-invalid', 'request-expired', 'kind-headless-scope', 'kind-not-visible', 'spec-mismatch', 'id-collides-headless',
+  'visible-approval-missing', 'visible-approval-invalid', 'visible-approval-key-untrusted', 'visible-approval-sig-invalid', 'visible-approval-mismatch', 'visible-approval-scope', 'visible-approval-expired',
+  'link-missing', 'link-invalid', 'link-key-untrusted', 'link-sig-invalid', 'link-scope', 'link-expired', 'link-request-mismatch'])
+function releaseStuck(o, nowMs) {
+  if (!isObj(o.trust) || !o.trust.key) return null // 신뢰키 없음 = 설정 문제, 자격 판정 불가 → 해제하지 않음
+  const ap0 = C.activePlan(o.base); if (!ap0.plan) return null
+  const plan = ap0.plan; const hp = H.hpaths(o.base); const ap = apaths(o.base); const ctx = o.ctx || {}
+  const lk = (() => { try { return A.acquireLock(hp.lock) } catch (e) { return { ok: false } } })()
+  if (!lk.ok) return null // step 진행 중 = 이번 tick 은 손대지 않음
+  try {
+    const again = C.activePlan(o.base); if (!again.plan || again.plan.plan_sha !== plan.plan_sha) return null
+    const tg = H.readTarget(hp); if (tg.err) return null
+    let why = null; let id = null
+    for (const j of plan.jobs) {
+      id = j.request_id
+      const pr = [path.join(hp.hclaims, id + '.json'), path.join(hp.hsent, id + '.json'), path.join(hp.hstarts, id + '.json'), path.join(ap.stops, id + '.json')].map(exists)
+      if (pr.includes(null)) return { held: 'state-unknown', request_id: id }
+      const [claimed, sent, started, stopped] = pr
+      if (started) continue // 시작 확인된 작업은 기존 완료 판정이 닫는다
+      if (!claimed && !sent) {
+        if (stopped) { why = 'unsent-ineligible:revoked'; break }
+        const lr = readLink(linksDir(o.approvalDir), id + '.json', o.trust, nowMs)
+        const e = lr.reason ? { reason: lr.reason } : C.eligible(o, id, tg.target, nowMs)
+        if (!e.reason && e.req.request_sha !== j.request_sha) e.reason = 'link-request-mismatch'
+        if (e.reason && PERMANENT.has(e.reason)) { why = 'unsent-ineligible:' + e.reason; break }
+        return null // 자격 그대로 또는 일시 사유 = 기존 step 이 계속 판단
+      }
+      const hold = exists(path.join(hp.hholds, id + '.json')); if (hold === null) return { held: 'state-unknown', request_id: id }
+      if (!hold) return null // 시작 대기 창 안 = 기존 step 몫
+      let claim = null; try { claim = JSON.parse(fs.readFileSync(path.join(hp.hclaims, id + '.json'), 'utf8')) } catch (e) { return { held: 'state-unknown', request_id: id } }
+      const live = C.liveNamed(ctx.sessionsDir, ctx.procDir, 'MC_DESKTOP'); if (!live) return { held: 'state-unknown', request_id: id }
+      if (live.some((x) => x.session_id === claim.session_id) || tg.target.session_id === claim.session_id) return { held: 'start-unconfirmed', request_id: id }
+      why = 'session-reset'; break
+    }
+    if (!why) return null
+    const s = L.createDurable(path.join(ap.stops, id + '.json'), { request_id: id, reason: 'plan-released:' + why, plan_sha: plan.plan_sha, at: iso(nowMs) })
+    if (!s.ok) return { held: 'release-unwritable', request_id: id }
+    const c = L.createDurable(path.join(C.vpaths(o.base).closed, plan.plan_sha + '.json'), { plan_sha: plan.plan_sha, status: 'stopped', reason: ('released:' + why).slice(0, 64), at: iso(nowMs) })
+    if (!c.ok) return { held: 'release-unwritable', request_id: id }
+    return { released: why, request_id: id, plan_sha: plan.plan_sha }
+  } finally { A.releaseLock(hp.lock, lk.me) }
+}
+
+// 서버 tick 대체: (막힌 계획 해제 판정) → 기존 visibleTick(선택 = linkedSelect) → 도구 착수 기록
 async function localAutoTick(o) {
-  const r = await C.visibleTick({ ...o, select: (oo, target, nowMs) => linkedSelect({ ...oo, repoAllow: o.repoAllow }, target, nowMs) })
+  const rel = releaseStuck(o, o.now ? o.now() : Date.now())
+  const r0 = await C.visibleTick({ ...o, select: (oo, target, nowMs) => linkedSelect({ ...oo, repoAllow: o.repoAllow }, target, nowMs) })
+  const r = rel ? { ...r0, release: rel } : r0
   const ts0 = recordToolStarts({ base: o.base, now: o.now })
   return ts0.length ? { ...r, tool_starts: ts0 } : r
 }
