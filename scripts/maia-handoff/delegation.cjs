@@ -12,16 +12,17 @@
 const crypto = require('crypto')
 
 const MS_H = 3600 * 1000
-const LIMITS = Object.freeze({ MAX_D_MS: 7 * 24 * MS_H, MAX_APP_MS: 4 * MS_H, FUTURE_TOL_MS: 60 * 1000, MAX_TASKS: 50, MAX_TASKS_PER_DAY: 10, MAX_D_BYTES: 8192, MAX_APP_BYTES: 4096, MAX_REV_BYTES: 2048, MAX_STR: 512, MAX_ARR: 32 })
+const LIMITS = Object.freeze({ MAX_D_MS: 7 * 24 * MS_H, MAX_APP_MS: 4 * MS_H, MAX_COMPLETION_AGE_MS: 72 * MS_H, FUTURE_TOL_MS: 60 * 1000, MAX_TASKS: 50, MAX_TASKS_PER_DAY: 10, MAX_D_BYTES: 8192, MAX_APP_BYTES: 4096, MAX_REV_BYTES: 2048, MAX_STR: 512, MAX_ARR: 32 })
 const NS = Object.freeze({ delegation: 'maia-delegation', revocation: 'maia-revocation' })
 const GENESIS = '0'.repeat(64)
 // 코드 기본 금지 집합(§2.3). D 의 deny 는 이 닫힌 집합의 부분집합만 허용되고, 효력은 항상 기본 집합 전체다(D 가 빼지 못한다).
 const DENY_TOKENS = Object.freeze(['external-send', 'install', 'merge', 'migration', 'push', 'secret-file', 'shell-exec'])
 // 허용 작업 종류 표(§2.3, §2.9). l2 = 'none' 인 종류만 위임 가능. require-l2 종류는 영수증 계약 전까지 발급 불가.
+// 산출 폴더는 doc-one 고정 사양표(DOC_TABLE)와 같아야 한다(§2.4 v0.6 단일 출처, doc-one.test 가 일치를 고정). v0.5 까지 MC·BC·SF 모두 달라 v2 승인이 항상 거부됐다.
 const KINDS = Object.freeze({
-  'mc-doc-one-v1': Object.freeze({ project: 'MC', l2: 'none', out_dir_rel: 'docs/multiagent/doc-one' }),
-  'bc-doc-one-v1': Object.freeze({ project: 'BC', l2: 'none', out_dir_rel: 'docs/multiagent/doc-one' }),
-  'sf-doc-one-v1': Object.freeze({ project: 'SF', l2: 'none', out_dir_rel: 'docs/multiagent/doc-one' }),
+  'mc-doc-one-v1': Object.freeze({ project: 'MC', l2: 'none', out_dir_rel: 'docs/multiagent/reports/doc-one' }),
+  'bc-doc-one-v1': Object.freeze({ project: 'BC', l2: 'none', out_dir_rel: 'docs/maia/doc-one' }),
+  'sf-doc-one-v1': Object.freeze({ project: 'SF', l2: 'none', out_dir_rel: 'docs/maia/doc-one' }),
 })
 const l2Rank = (x) => (x === 'none' ? 0 : x === 'require-l2' ? 1 : -1) // in 연산자 금지(상속 프로퍼티 toString 등 통과 방지)
 
@@ -33,11 +34,17 @@ const R_SCHEMA = 'maia.revocation.v1'
 const R_FIELDS = Object.freeze(['schema', 'seq', 'prev_sha', 'target_type', 'target', 'reason', 'at', 'sig'])
 const R_INTS = Object.freeze(['seq'])
 const A_SCHEMA = 'maia.task-approval.v2'
-const A_FIELDS = Object.freeze(['approved_at', 'candidate_id', 'candidate_list_sha', 'delegation_id', 'delegation_sha', 'expires_at', 'issuer_seq', 'key_fpr', 'kind', 'l2_policy', 'nonce', 'output_rel', 'predecessor_task_id', 'project', 'repo', 'request_id', 'route', 'schema', 'session_id', 'sig', 'signal_id', 'spec_sha', 'text_sha'])
+// v0.6: 선행 완료 결합 predecessor_commit·predecessor_end_uuid·predecessor_completed_at(§2.11-1). 필드는 사전순.
+const A_FIELDS = Object.freeze(['approved_at', 'candidate_id', 'candidate_list_sha', 'delegation_id', 'delegation_sha', 'expires_at', 'issuer_seq', 'key_fpr', 'kind', 'l2_policy', 'nonce', 'output_rel', 'predecessor_commit', 'predecessor_completed_at', 'predecessor_end_uuid', 'predecessor_task_id', 'project', 'repo', 'request_id', 'route', 'schema', 'session_id', 'sig', 'signal_id', 'spec_sha', 'text_sha'])
 const A_INTS = Object.freeze(['issuer_seq'])
 const DOMAIN = Object.freeze({ dSig: 'maia.delegation-sig.v1', dDigest: 'maia.delegation-digest.v1', rSig: 'maia.revocation-sig.v1', rDigest: 'maia.revocation-digest.v1', aSig: 'maia.task-approval-sig.v2', aDigest: 'maia.task-approval-digest.v2' })
 
 const HEX64 = /^[0-9a-f]{64}$/
+const COMMIT_RE = /^[0-9a-f]{40}$/
+const UUID_RE = /^[A-Za-z0-9-]{1,64}$/
+// T_c 정규형(§2.11-1): 초 단위 UTC, 밀리초 없음 = handoff-bus.utcNow·wake-auto.endEvidence 의 at 과 같은 형식
+const TC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
+const tcOk = (x) => typeof x === 'string' && TC_RE.test(x) && Number.isFinite(Date.parse(x)) && new Date(Date.parse(x)).toISOString().slice(0, 19) + 'Z' === x
 const WIN_RESERVED = /^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)(\..*)?$/i // §2.8 Windows 예약 이름(확장자 붙어도 장치)
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
@@ -277,6 +284,12 @@ function verifyApproval(raw, dv, o) {
     if (ap > now + LIMITS.FUTURE_TOL_MS) return no('a-not-yet')
     if (now >= ex) return no('a-expired')
     if (!HEX64.test(a.candidate_list_sha) || !ID_RE.test(a.candidate_id) || !ID_RE.test(a.signal_id)) return no('a-candidate')
+    // 선행 완료 결합·순서·수명(§2.11-1~3). 같은 턴 재확인은 호출자(doc-one)가 트랜스크립트로 한다.
+    if (!COMMIT_RE.test(a.predecessor_commit) || !UUID_RE.test(a.predecessor_end_uuid)) return no('a-predecessor')
+    if (!tcOk(a.predecessor_completed_at)) return no('a-completed-at-form')
+    const tc = Date.parse(a.predecessor_completed_at)
+    if (tc > ap + LIMITS.FUTURE_TOL_MS) return no('a-before-completion')
+    if (ap - tc > LIMITS.MAX_COMPLETION_AGE_MS) return no('a-completion-stale')
     return { ok: true, a, sha: digest(DOMAIN.aDigest, A_FIELDS, a) }
   } catch (e) { return no('a-error') }
 }
@@ -296,4 +309,4 @@ function signApproval(fields, subPriv) {
 }
 const toJson = (fields, obj) => JSON.stringify(Object.fromEntries(fields.map((f) => [f, obj[f]])))
 
-module.exports = { LIMITS, NS, GENESIS, DENY_TOKENS, KINDS, D_SCHEMA, D_FIELDS, R_SCHEMA, R_FIELDS, A_SCHEMA, A_FIELDS, DOMAIN, parseStrict, checkShape, canon, digest, verifySshsig, sshFpr, parseSshPub, verifyRevocations, verifyDelegation, verifyApproval, quotaOk, globMatch, globOk, relOk, signApproval, toJson, wstr }
+module.exports = { tcOk, LIMITS, NS, GENESIS, DENY_TOKENS, KINDS, D_SCHEMA, D_FIELDS, R_SCHEMA, R_FIELDS, A_SCHEMA, A_FIELDS, DOMAIN, parseStrict, checkShape, canon, digest, verifySshsig, sshFpr, parseSshPub, verifyRevocations, verifyDelegation, verifyApproval, quotaOk, globMatch, globOk, relOk, signApproval, toJson, wstr }

@@ -235,13 +235,16 @@ function runGate(cmd, payload, probeId) {
   const r = RP.win ? spawnSync(cmd, { ...opt, shell: true }) : spawnSync('/bin/sh', ['-c', cmd], opt)
   return r.status
 }
+// 고정 명령이 전체 matcher('*'·''·없음)로 PreToolUse 에 등록돼 있는가 — 경계 증거와 설정 파일 선택이 같은 조건을 쓴다
+function gateRegistered(s, cmd) {
+  return isObj(s) && isObj(s.hooks) && Array.isArray(s.hooks.PreToolUse) && s.hooks.PreToolUse.some((m) => isObj(m) && (m.matcher === '*' || m.matcher === '' || m.matcher == null) && Array.isArray(m.hooks) && m.hooks.some((h) => isObj(h) && h.type === 'command' && h.command === cmd))
+}
 // 경계 활성 증거: { ok:true } | { reason }
 function boundaryEvidence(o, id, repoReal) {
   if (typeof o.hookSettings !== 'string' || !RP.P.isAbsolute(o.hookSettings)) return { reason: 'boundary-settings-missing' }
   const s = readJ(o.hookSettings); if (!isObj(s) || !isObj(s.hooks) || !Array.isArray(s.hooks.PreToolUse)) return { reason: 'boundary-not-registered' }
   const cmd = gateCommand(o.base, repoReal)
-  const reg = s.hooks.PreToolUse.some((m) => isObj(m) && (m.matcher === '*' || m.matcher === '' || m.matcher == null) && Array.isArray(m.hooks) && m.hooks.some((h) => isObj(h) && h.type === 'command' && h.command === cmd))
-  if (!reg) return { reason: 'boundary-not-registered' }
+  if (!gateRegistered(s, cmd)) return { reason: 'boundary-not-registered' }
   if (!GATE_SHA || fileSha(GATE_SCRIPT) !== GATE_SHA) return { reason: 'boundary-gate-changed' }
   if (runGate(cmd, { tool_name: 'Bash', tool_input: { command: 'true' } }, id) !== 2) return { reason: 'boundary-probe-not-denied' }
   if (runGate(cmd, { tool_name: 'Read', tool_input: { file_path: RP.P.join(repoReal, 'README.md') } }, id) !== 0) return { reason: 'boundary-probe-not-allowed' }
@@ -265,14 +268,15 @@ async function tick(o) {
     return verifyProgress(o, id, nowMs, repoReal, d)
   }
   // (2) 새 전달 후보
-  let names; try { names = fs.readdirSync(appDir(o.approvalDir)).filter((n) => n.endsWith('.json')).sort() } catch (e) { return { status: 'idle', reason: 'no-approval' } }
+  const V2 = o.v2 != null // v2(사양 v0.6 §2.11): 위임서·철회·승인 v2 검증 + 선행 완료 결합 + 승인 기산 전달 창. 승인 폴더도 분리(doc-one-v2).
+  let names; try { names = fs.readdirSync(V2 ? appDirV2(o.approvalDir) : appDir(o.approvalDir)).filter((n) => n.endsWith('.json')).sort() } catch (e) { return { status: 'idle', reason: 'no-approval' } }
   if (names.length > LIMITS.MAX_APPROVALS) return { status: 'held', reason: 'approvals-overfull' }
   const skipped = []
   for (const n of names) {
     const id = n.slice(0, -5); if (!ID_RE.test(id)) continue
     const pr = [dp.stops, dp.completions, dp.fired].map((d) => L.probe(path.join(d, n))); if (pr.includes(null)) return { status: 'held', reason: 'state-unknown', request_id: id }
     if (pr.some(Boolean)) continue // 정지·완료·결정(발송 또는 철회) 있음
-    const r = readApproval(o, id, nowMs)
+    const r = V2 ? readApprovalV2(o, id, nowMs) : readApproval(o, id, nowMs)
     if (r.reason) { if (r.permanent) skipped.push(stopRec(o, id, r.reason, nowMs)); else skipped.push({ request_id: id, reason: r.reason, wait: true }); continue }
     const a = r.app
     if (!o.target || a.session_id !== o.target.session_id) { skipped.push(stopRec(o, id, 'session-mismatch', nowMs)); continue } // 낡은 세션·재시작
@@ -282,34 +286,37 @@ async function tick(o) {
     const tx = H.readTranscript(path.join(o.txDir, a.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
     const tf = C.verifyTargetFresh(tx.entries, { session_id: a.session_id, route: SPEC.route }); if (tf) return { status: 'held', reason: tf, request_id: id }
     const es = tx.entries.filter((e) => e.sessionId === a.session_id)
-    const pe = LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.approved_at }, a.session_id, [repoReal])
+    const pe = V2 ? predecessorBound(es, a, repoReal) : LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.approved_at }, a.session_id, [repoReal])
     if (pe.wait) { skipped.push({ request_id: id, reason: pe.wait, wait: true }); continue }
     if (pe.stop) { skipped.push(stopRec(o, id, pe.stop, nowMs)); continue }
     if (es.slice(pe.idx + 1).some((e) => PX.isOwnerPrompt(e))) { skipped.push(stopRec(o, id, 'owner-intervened', nowMs, { completed_at: pe.at })); continue }
-    if (nowMs - Date.parse(pe.at) > LIMITS.DISPATCH_WINDOW_MS) { skipped.push(stopRec(o, id, 'dispatch-window-expired', nowMs)); continue }
+    // 전달 창: v1 = 완료 기산 30분, v2 = 승인 기산 20분(§2.11-4, 발급 10분과 합계 30분)
+    if (V2 ? nowMs - Date.parse(a.approved_at) > V2_LIMITS.DISPATCH_MS : nowMs - Date.parse(pe.at) > LIMITS.DISPATCH_WINDOW_MS) { skipped.push(stopRec(o, id, 'dispatch-window-expired', nowMs)); continue }
     const lastConv = [...es].reverse().find((e) => (e.type === 'user' || e.type === 'assistant') && !e.isSidechain)
     if (!lastConv || lastConv.type !== 'assistant' || !isObj(lastConv.message) || lastConv.message.stop_reason !== 'end_turn') return { status: 'held', reason: 'session-busy', request_id: id } // 세션 턴 진행 중 = 기다림, 기록 없음
     const base0 = repoState(repoReal); if (!base0) return { status: 'held', reason: 'repo-state-unknown', request_id: id }
     if (base0.some((l) => l.slice(3) === a.output_rel || l.slice(3).startsWith(a.output_rel))) { skipped.push(stopRec(o, id, 'output-exists', nowMs)); continue }
     const text = renderText(id, a.nonce); if (sha(text) !== a.text_sha) { skipped.push(stopRec(o, id, 'approval-content-mismatch', nowMs)); continue }
     const be = boundaryEvidence(o, id, repoReal); if (be.reason) return { status: 'held', reason: be.reason, request_id: id } // 경계 활성 증거 없음 = 무조건 보류(기록 없음)
-    return fireOnce(o, { id, n, a, pe, base0, text, nowMs, skipped })
+    return fireOnce(o, { id, n, a, pe, base0, text, nowMs, skipped, asha: V2 ? r.sha : appSha(a), v: V2 ? 2 : 1 })
   }
   return { status: 'idle', reason: skipped.some((s) => s.wait) ? 'awaiting-predecessor' : 'no-eligible', skipped }
 }
 
 // 잠금(가시 step 과 같은 tick.lock) 안: 교차 확인 → 배타 결정 → 교차 재확인 → 1회 전달(기한) → 전달 기록
 async function fireOnce(o, x) {
-  const { id, n, a, pe, base0, text, nowMs, skipped } = x; const dp = dpaths(o.base); const hp = H.hpaths(o.base)
+  const { id, n, a, pe, base0, text, nowMs, skipped, asha, v } = x; const dp = dpaths(o.base); const hp = H.hpaths(o.base)
   const lk = (() => { try { return A.acquireLock(hp.lock) } catch (e) { return { ok: false } } })()
   if (!lk.ok) return { status: 'held', reason: 'queue-locked', request_id: id }
   try {
     const vb = visibleBusy(o.base); if (vb !== false) return { status: 'held', reason: vb === null ? 'state-unknown' : 'other-kind-active', request_id: id }
-    const rec = { decision: 'fire', request_id: id, approval_sha: appSha(a), text_sha: a.text_sha, session_id: a.session_id, predecessor_task_id: a.predecessor_task_id, predecessor_commit: pe.commit, predecessor_end_uuid: pe.uuid,
+    const rec = { decision: 'fire', v: v || 1, request_id: id, approval_sha: asha, text_sha: a.text_sha, session_id: a.session_id, predecessor_task_id: a.predecessor_task_id, predecessor_commit: pe.commit, predecessor_end_uuid: pe.uuid,
       repo_state: base0, at: iso(nowMs), deliver_by_real: Date.now() + DELIVER_TIMEOUT_MS }
     const fw = L.createDurable(path.join(dp.fired, n), rec)
     if (!fw.ok) return { status: 'held', reason: 'decision-unwritable', request_id: id }
     if (!fw.created) { const cur = readJ(path.join(dp.fired, n)); return { status: 'held', reason: cur && cur.decision === 'revoked' ? 'revoked' : 'concurrent-fire', request_id: id } } // 철회·다른 tick 이 먼저 = 전달 0
+    // 발사 직전 기한 재확인(코드 L2 지적): tick 시작 뒤 git 조회·훅 탐침으로 시간이 흘러 창·승인 만료를 넘겼으면 전달 없이 정지
+    if (v === 2) { const t1 = o.now ? o.now() : Date.now(); if (t1 - Date.parse(a.approved_at) > V2_LIMITS.DISPATCH_MS || t1 >= Date.parse(a.expires_at)) return { status: 'stopped', ...stopRec(o, id, 'dispatch-window-expired', t1) } }
     const vb2 = visibleBusy(o.base); if (vb2 !== false) return { status: 'stopped', ...stopRec(o, id, vb2 === null ? 'cross-check-unknown' : 'other-kind-active', nowMs) } // 결정 뒤 겹침 = 전달 없이 정지
     let timer; const timeout = new Promise((res) => { timer = setTimeout(() => res({ ok: false, timeout: true }), DELIVER_TIMEOUT_MS); if (timer.unref) timer.unref() })
     let d; try { d = await Promise.race([Promise.resolve().then(() => o.deliver(text, id)), timeout]) } catch (e) { d = { ok: false } } finally { clearTimeout(timer) }
@@ -326,9 +333,12 @@ function verifyProgress(o, id, nowMs, repoReal, f) {
     if (Number.isFinite(f.deliver_by_real) && Date.now() < f.deliver_by_real) return { status: 'delivering', request_id: id } // 다른 tick 이 전달 중일 수 있다 = 손대지 않음
     return { status: 'stopped', ...stopRec(o, id, 'delivery-unconfirmed', nowMs) } // 기한 뒤에도 전달 기록 없음 = 재전달 0, 대표님 확인
   }
-  const r = readApproval(o, id, nowMs)
-  const a = r.app || (() => { const x = readJ(path.join(appDir(o.approvalDir), n)); return x && x.request_id === id && x.nonce && x.output_rel === outputRelFor(id) ? x : null })()
-  if (!a || appSha(a) !== f.approval_sha) return { status: 'stopped', ...stopRec(o, id, 'approval-changed-after-fire', nowMs) }
+  const a = f.v === 2 ? approvalAfterFireV2(o, id, f) : (() => {
+    const r = readApproval(o, id, nowMs)
+    const x = r.app || (() => { const y = readJ(path.join(appDir(o.approvalDir), n)); return y && y.request_id === id && y.nonce && y.output_rel === outputRelFor(id) ? y : null })()
+    return x && appSha(x) === f.approval_sha ? x : null
+  })()
+  if (!a) return { status: 'stopped', ...stopRec(o, id, 'approval-changed-after-fire', nowMs) }
   const tx = H.readTranscript(path.join(o.txDir, f.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
   const es = tx.entries.filter((e) => e.sessionId === f.session_id)
   const h = C.findHandoff(es, f.session_id, handoffMarker(id, a.nonce), Date.parse(sent.at))
@@ -338,7 +348,12 @@ function verifyProgress(o, id, nowMs, repoReal, f) {
   const s = scanTurn(es, h.idx + 1, a, outAbs, repoReal)
   if (s.stop) return { status: 'stopped', ...stopRec(o, id, s.stop, nowMs) }
   // 착수: 전달 레코드 뒤 같은 턴 첫 도구 호출(경계 안) + 같은 호출 ID 성공 결과 정확히 1건
-  if (s.first && s.first.ok && L.probe(path.join(dp.starts, n)) === false) {
+  // 착수 창(§2.11-5, v1 공통 — 코드 L2 지적): 전달 뒤 15분 안의 첫 도구만 착수로 인정. 늦은 첫 도구·창이 지나도록 착수 없음 = 정지.
+  //   기산 = 실제 수신(전사의 인계 메시지 시각). sent.at 은 tick 시작 시각이라 검사 시간만큼 이르다(코드 L2 r2).
+  const recvAt = Date.parse(es[h.idx] && es[h.idx].timestamp); const startDeadline = (Number.isFinite(recvAt) ? recvAt : Date.parse(sent.at)) + LIMITS.START_WINDOW_MS; const hasStart = L.probe(path.join(dp.starts, n))
+  if (hasStart === false && s.first && s.first.ok && !(Date.parse(s.first.t.e.timestamp) <= startDeadline)) return { status: 'stopped', ...stopRec(o, id, 'start-timeout', nowMs) }
+  if (hasStart === false && !(s.first && s.first.ok) && nowMs > startDeadline) return { status: 'stopped', ...stopRec(o, id, 'start-timeout', nowMs) }
+  if (s.first && s.first.ok && hasStart === false) {
     const t = s.first.t
     L.createDurable(path.join(dp.starts, n), { request_id: id, session_id: f.session_id, handoff_uuid: h.uuid, tool: t.u.name, tool_use_id: t.u.id, use_uuid: String(t.e.uuid || ''), result_uuid: String(t.results[0].e.uuid || ''), at: t.e.timestamp })
   }
@@ -386,6 +401,81 @@ function toolGate(o, toolUse, probeId) {
   return toolInBoundary(toolUse, RP.P.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true } : { allow: false, reason: 'doc-one-boundary', request_id: id }
 }
 
+// ---- MAIA-A4 v2: 위임 체인 승인(사양 v0.6 §2.4·§2.7-1~5·§2.11) ----
+// o.v2 = { rootFpr, delegationRaw, revEntries, lastSeen? } — 루트 지문은 설치본 고정 파일(ROOT_FPR_FILE), 위임서·철회는 승인 폴더 a4/(loadV2).
+// 한계(§2.11-8): 원장 결합(issued→fired 전이·신호 소유권·수량)은 U27(5단계). 그 전까지 철회 체크포인트 lastSeen 은 없고(null = 최초 실행),
+//   롤백은 D.revocation_seq ≤ 원장 길이로만 막힌다. 그래서 v2 결선은 기본 off 이고 운영 판정에 쓰지 않는다.
+const X = require('./delegation.cjs')
+const V2_LIMITS = Object.freeze({ DISPATCH_MS: 20 * 60 * 1000 })
+const appDirV2 = (approvalDir) => path.join(approvalDir, 'doc-one-v2')
+// 훅 설정 위치 고정(코드 L2 BLOCKER): 환경변수로 받으면 Claude 가 읽지 않는 사본으로 경계 증거를 통과한다.
+//   Claude Code 가 실제로 읽는 프로젝트 설정 두 곳만. 세션에 실제 적용됐다는 증거는 U4(대표 훅 등록 후 관측)에서 결합한다.
+const HOOK_SETTINGS_FOR = (repo) => [path.join(repo, '.claude', 'settings.local.json'), path.join(repo, '.claude', 'settings.json')]
+const ROOT_FPR_FILE = path.join(__dirname, 'a4-root.fpr') // 설치본과 함께 고정(U2 설치 해시 대상). 환경변수로 바꾸지 않는다(§2.7-1).
+const a4Dir = (approvalDir) => path.join(approvalDir, 'a4')
+// 정지/보류(코드 L2 지적 반영): 철회 원장·위임서 단계 실패는 현재 설정 탓일 수 있으므로(다른 D 의 철회·교체 전 만료) 보류.
+//   다만 승인 파일 자체의 expires_at 이 지났으면(형식만 읽어 판정) 어떤 설정이 와도 유효해질 수 없으므로 영구 정지. 전달은 어느 쪽이든 0.
+const V2_PERMANENT = new Set(['d-revoked', 'd-sub-key-revoked'])
+function v2Field(raw, k) { const p = X.parseStrict(raw, X.LIMITS.MAX_APP_BYTES); return p.ok && isObj(p.value) && typeof p.value[k] === 'string' ? p.value[k] : null }
+function v2ExpiredByOwnTime(raw, nowMs) { const e = v2Field(raw, 'expires_at'); const ex = e ? Date.parse(e) : NaN; return Number.isFinite(ex) && nowMs >= ex }
+// 철회가 '이 승인이 묶인' 위임·하위 키를 가리킬 때만 영구(그 승인은 다시 유효해질 수 없다). 다른 위임의 철회·교체 전 설정은 보류.
+//   (승인 서명은 아직 검증 전이지만 영구 정지는 전달을 더 막는 쪽이라 안전: 위조 승인이 남의 ID 를 적어도 그 ID 의 정지 기록만 생긴다.)
+function v2RevokedBinds(raw, reason, v) {
+  const d = X.parseStrict(v.delegationRaw, X.LIMITS.MAX_D_BYTES); if (!d.ok || !isObj(d.value)) return false
+  if (reason === 'd-revoked') return v2Field(raw, 'delegation_id') === d.value.delegation_id
+  if (reason === 'd-sub-key-revoked') return v2Field(raw, 'key_fpr') === d.value.sub_key_fpr
+  return false
+}
+function readApprovalV2(o, id, nowMs) {
+  const bad = (reason, permanent) => ({ reason, permanent: permanent !== false })
+  const v = o.v2; if (!isObj(v)) return bad('v2-config-missing', false)
+  const r0 = C.readTrusted(path.join(appDirV2(o.approvalDir), id + '.json'), X.LIMITS.MAX_APP_BYTES)
+  if (r0.missing) return bad('approval-missing'); if (r0.err) return bad('approval-invalid')
+  const rev = X.verifyRevocations(v.revEntries, v.rootFpr, v.lastSeen === undefined ? null : v.lastSeen)
+  if (!rev.ok) return v2ExpiredByOwnTime(r0.raw, nowMs) ? bad('approval-expired') : bad('v2-' + rev.reason, false)
+  const dv = X.verifyDelegation(v.delegationRaw, { rootFpr: v.rootFpr, rev, now: nowMs })
+  if (!dv.ok) return v2ExpiredByOwnTime(r0.raw, nowMs) ? bad('approval-expired') : bad('v2-' + dv.reason, !!V2_PERMANENT.has(dv.reason) && v2RevokedBinds(r0.raw, dv.reason, v))
+  const rr = realOr(o.repo); if (!rr) return bad('repo-unreadable', false)
+  const av = X.verifyApproval(r0.raw, dv, { now: nowMs, repo: rr }); if (!av.ok) return bad('v2-' + av.reason, av.reason !== 'a-not-yet')
+  const a = av.a
+  if (a.request_id !== id) return bad('approval-invalid')
+  if (a.kind !== SPEC.kind || a.spec_sha !== SPEC_SHA || a.project !== SPEC.project || a.route !== SPEC.route) return bad('approval-spec-mismatch')
+  if (!NONCE_RE.test(a.nonce) || a.output_rel !== outputRelFor(id) || a.text_sha !== sha(renderText(id, a.nonce))) return bad('approval-content-mismatch')
+  if (!B.RE.task.test(a.predecessor_task_id) || a.predecessor_task_id === id || !B.RE.session.test(a.session_id)) return bad('approval-invalid')
+  return { app: a, sha: av.sha }
+}
+// 선행 완료 결합(§2.11-1): 승인이 서명한 완료(턴 끝 ID·커밋·초 단위 시각)를 같은 세션에서 다시 찾아 셋 다 같아야 한다.
+//   기산 = 서명된 완료 시각(승인 시각이 아님). 찾지 못하거나(승인이 완료를 앞지를 수 없다) 다르면 정지.
+function predecessorBound(es, a, repoReal) {
+  const pe = LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.predecessor_completed_at }, a.session_id, [repoReal])
+  if (pe.wait || pe.stop) return { stop: 'predecessor-binding-missing:' + (pe.wait || pe.stop) }
+  if (pe.uuid !== a.predecessor_end_uuid || pe.commit !== a.predecessor_commit || pe.at !== a.predecessor_completed_at) return { stop: 'predecessor-binding-mismatch' }
+  return pe
+}
+// 발송 뒤 승인 재확인: 서명은 발송 때 검증했으므로 내용 지문만 대조(만료돼도 진행 판정은 계속).
+function approvalAfterFireV2(o, id, f) {
+  const r0 = C.readTrusted(path.join(appDirV2(o.approvalDir), id + '.json'), X.LIMITS.MAX_APP_BYTES); if (r0.missing || r0.err) return null
+  const p = X.parseStrict(r0.raw, X.LIMITS.MAX_APP_BYTES); if (!p.ok) return null
+  const sh = X.checkShape(p.value, X.A_FIELDS, [], ['issuer_seq']); if (!sh.ok) return null
+  const a = p.value; if (a.request_id !== id || a.output_rel !== outputRelFor(id) || !NONCE_RE.test(a.nonce)) return null
+  return X.digest(X.DOMAIN.aDigest, X.A_FIELDS, a) === f.approval_sha ? a : null
+}
+// 설정 적재: 루트 지문 파일 + 승인 폴더 a4/delegation.json + a4/revocations/<6자리 seq>.json(연속). { v2 } | { reason }
+function loadV2(approvalDir, rootFprFile) {
+  let fpr; try { fpr = fs.readFileSync(rootFprFile || ROOT_FPR_FILE, 'utf8').trim() } catch (e) { return { reason: 'root-fpr-unpinned' } }
+  if (!/^[0-9a-f]{64}$/.test(fpr)) return { reason: 'root-fpr-unpinned' }
+  const dr = C.readTrusted(path.join(a4Dir(approvalDir), 'delegation.json'), X.LIMITS.MAX_D_BYTES); if (dr.missing) return { reason: 'delegation-missing' }; if (dr.err) return { reason: 'delegation-unreadable' }
+  const rd = path.join(a4Dir(approvalDir), 'revocations'); let names
+  try { names = fs.readdirSync(rd).sort() } catch (e) { if (e.code !== 'ENOENT') return { reason: 'revocations-unreadable' }; names = [] }
+  const revEntries = []
+  for (let k = 0; k < names.length; k++) {
+    if (names[k] !== String(k + 1).padStart(6, '0') + '.json') return { reason: 'revocations-gap' } // 다른 파일·빈 번호 = 판단 불가
+    const r = C.readTrusted(path.join(rd, names[k]), X.LIMITS.MAX_REV_BYTES); if (r.missing || r.err) return { reason: 'revocations-unreadable' }
+    revEntries.push(r.raw)
+  }
+  return { v2: { rootFpr: fpr, delegationRaw: dr.raw, revEntries } }
+}
+
 // 채널 서버(serve) 의 fire 포트용 어댑터(후보 — 운영 서버에는 연결하지 않았다). 대상 = handoff-target 이 가리키고 지금 살아 있는 MC_DESKTOP 하나.
 function liveTarget(base, ctx) {
   const t = H.readTarget(H.hpaths(base)); if (t.err) return { reason: t.err }
@@ -394,6 +484,16 @@ function liveTarget(base, ctx) {
   if (live.length !== 1 || live[0].session_id !== t.target.session_id) return { reason: 'live-session-mismatch' }
   return { target: t.target }
 }
+// v2 어댑터(U1): tick 마다 위임서·철회를 다시 읽는다(철회 즉시 반영). 신뢰키(v1)는 쓰지 않는다.
+async function serveFireV2(x, cfg) {
+  const lv = loadV2(x.approvalDir, cfg.rootFprFile); if (lv.reason) return { status: 'held', reason: lv.reason }
+  const lt = liveTarget(x.base, x.ctx); if (lt.reason) return { status: 'held', reason: lt.reason }
+  // 고정 두 위치 중 이 경계의 고정 명령이 실제 등록된 파일(없으면 null → tick 이 boundary-settings-missing 으로 보류)
+  const rr = realOr(cfg.repo); const gc = rr ? gateCommand(x.base, rr) : null
+  const hs = gc ? HOOK_SETTINGS_FOR(cfg.repo).find((f) => gateRegistered(readJ(f), gc)) || null : null
+  return tick({ base: x.base, approvalDir: x.approvalDir, v2: lv.v2, repo: cfg.repo, target: lt.target, txDir: x.txDir, now: x.now, hookSettings: hs,
+    deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
+}
 async function serveFire(x, cfg) {
   if (!isObj(x.trust) || !x.trust.key) return { status: 'held', reason: x.trustErr || 'trust-missing' }
   const lt = liveTarget(x.base, x.ctx); if (lt.reason) return { status: 'held', reason: lt.reason }
@@ -401,4 +501,4 @@ async function serveFire(x, cfg) {
     deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
 }
 
-module.exports = { RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }
+module.exports = { gateRegistered, HOOK_SETTINGS_FOR, V2_LIMITS, ROOT_FPR_FILE, appDirV2, a4Dir, readApprovalV2, predecessorBound, approvalAfterFireV2, loadV2, serveFireV2, RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }

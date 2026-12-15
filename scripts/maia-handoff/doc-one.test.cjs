@@ -260,3 +260,153 @@ test('하네스: serve 경유 완료→제약→전달→훅 경유 착수→실
     await sv.tick(); assert.strictEqual(sent.length, 1) // 재전달 0
   } finally { inp.end() }
 })
+
+// ================= MAIA-A4 v2(사양 v0.6 §2.11) =================
+const X = require('./delegation.cjs')
+const TS = require('./fixtures/a4-test-signer.cjs')
+const sha256 = (t) => crypto.createHash('sha256').update(t).digest('hex')
+const utc = (ms) => new Date(ms).toISOString().slice(0, 19) + 'Z'
+// 선행 완료 뒤 v2 체인 준비. 완료 턴 끝(ID·시각) 을 트랜스크립트에서 읽어 둔다.
+function v2world(opt) {
+  opt = opt || {}; const w = world(); w.predecessor()
+  const endE = [...w.entries].reverse().find((e) => e.type === 'assistant' && JSON.stringify(e.message.content).includes('MAIA-TASK-END'))
+  w.tc = utc(Date.parse(endE.timestamp)); w.endUuid = endE.uuid; w.tcMs = Date.parse(w.tc)
+  w.c = TS.chain(); w.rr = fs.realpathSync(w.repo)
+  w.dRaw = w.c.delegation({ repo: w.rr, issued_at: iso(w.tcMs - 3600e3), expires_at: iso(w.tcMs + 6 * 86400e3), ...(opt.d || {}) })
+  w.revs = opt.revs || []
+  w.dv = () => X.verifyDelegation(w.dRaw, { rootFpr: w.c.rootFpr, rev: X.verifyRevocations(w.c.revocations([]), w.c.rootFpr, null), now: w.now() })
+  w.v2 = () => ({ rootFpr: w.c.rootFpr, delegationRaw: w.dRaw, revEntries: w.c.revocations(w.revs) })
+  fs.mkdirSync(path.join(w.appr, 'doc-one-v2'), { recursive: true, mode: 0o700 })
+  w.approve2 = (f, id) => {
+    id = id || ID; const ap = w.now() - 5000; const dv = w.dv(); assert.ok(dv.ok, dv.reason)
+    const a = { approved_at: iso(ap), candidate_id: 'CAND-1', candidate_list_sha: 'a'.repeat(64), delegation_id: dv.d.delegation_id, delegation_sha: dv.sha,
+      expires_at: iso(ap + 3600e3), issuer_seq: 1, key_fpr: w.c.subFpr, kind: D.SPEC.kind, l2_policy: 'none', nonce: NONCE, output_rel: D.outputRelFor(id),
+      predecessor_commit: w.COMMIT, predecessor_completed_at: w.tc, predecessor_end_uuid: w.endUuid, predecessor_task_id: PRE, project: D.SPEC.project, repo: w.rr,
+      request_id: id, route: D.SPEC.route, session_id: SID, signal_id: 'MC-SIG-1', spec_sha: D.SPEC_SHA, text_sha: sha256(D.renderText(id, NONCE)), ...(f || {}) }
+    const raw = w.c.approve(a); fs.writeFileSync(path.join(w.appr, 'doc-one-v2', id + '.json'), raw); return JSON.parse(raw)
+  }
+  w.o2 = (x) => w.o({ trust: undefined, v2: w.v2(), ...(x || {}) })
+  return w
+}
+
+test('v2 정상: 완료 1시간 뒤 승인 → 1회 전달(결정 기록 v=2) → 착수 → 문서 PASS', async () => {
+  const w = v2world(); w.adv(3600e3); w.approve2()
+  const r = await D.tick(w.o2()); assert.strictEqual(r.status, 'sent', JSON.stringify(r)); assert.strictEqual(w.delivered.length, 1)
+  const f = JSON.parse(fs.readFileSync(path.join(D.dpaths(w.base).fired, ID + '.json'), 'utf8')); assert.strictEqual(f.v, 2)
+  w.work(); const r2 = await D.tick(w.o2()); assert.strictEqual(r2.verdict, 'PASS', JSON.stringify(r2))
+})
+test('v2 지연 반환(예약 폴백 2h50m)·72h 경계: 72h−1분 통과, 72h+1분 영구 정지', async () => {
+  const a = v2world(); a.adv(2 * 3600e3 + 50 * 60e3); a.approve2(); assert.strictEqual((await D.tick(a.o2())).status, 'sent')
+  const b = v2world(); b.adv(72 * 3600e3 - 60e3); b.approve2(); assert.strictEqual((await D.tick(b.o2())).status, 'sent')
+  const c = v2world(); c.adv(72 * 3600e3 + 65e3); c.approve2(); const r = await D.tick(c.o2())
+  assert.strictEqual(c.delivered.length, 0); assert.strictEqual(stopOf(c), 'v2-a-completion-stale', JSON.stringify(r))
+})
+test('v2 승인이 완료보다 앞섬·비정규 시각 = 영구 정지, 전달 0', async () => {
+  const a = v2world(); a.adv(3600e3); a.approve2({ approved_at: iso(a.tcMs - 5 * 60e3) }); await D.tick(a.o2())
+  assert.strictEqual(a.delivered.length, 0); assert.strictEqual(stopOf(a), 'v2-a-before-completion')
+  const b = v2world(); b.adv(3600e3); b.approve2({ predecessor_completed_at: iso(b.tcMs) }); await D.tick(b.o2()) // 밀리초 포함
+  assert.strictEqual(b.delivered.length, 0); assert.strictEqual(stopOf(b), 'v2-a-completed-at-form')
+})
+test('v2 선행 완료 결합: 턴 끝 ID·커밋·시각 하나라도 다르면 정지, 완료 자체가 없으면 정지', async () => {
+  for (const f of [{ predecessor_end_uuid: 'other-turn-uuid' }, { predecessor_commit: 'f'.repeat(40) }, { predecessor_completed_at: null }]) {
+    const w = v2world(); w.adv(3600e3); if (f.predecessor_completed_at === null) f.predecessor_completed_at = utc(w.tcMs + 1000)
+    w.approve2(f); await D.tick(w.o2())
+    assert.strictEqual(w.delivered.length, 0, JSON.stringify(f)); assert.match(String(stopOf(w)), /^predecessor-binding-(mismatch|missing)/, JSON.stringify(f) + ' ' + stopOf(w))
+  }
+  const w = v2world(); w.adv(3600e3); w.approve2({ predecessor_task_id: 'MC-DOC-ONE-2234-NEVER' }); await D.tick(w.o2())
+  assert.strictEqual(w.delivered.length, 0); assert.match(String(stopOf(w)), /^predecessor-binding-missing/)
+})
+test('v2 전달 창: 승인 기산 20분 — 19분 통과, 21분 정지, 보류 중 창 만료도 정지', async () => {
+  const a = v2world(); a.adv(3600e3); a.approve2({ approved_at: iso(a.now() - 19 * 60e3) }); assert.strictEqual((await D.tick(a.o2())).status, 'sent')
+  const b = v2world(); b.adv(3600e3); b.approve2({ approved_at: iso(b.now() - 21 * 60e3) }); await D.tick(b.o2()); assert.strictEqual(stopOf(b), 'dispatch-window-expired'); assert.strictEqual(b.delivered.length, 0)
+  const c = v2world(); c.adv(3600e3); c.approve2()
+  c.add({ type: 'assistant', message: { id: rid('msg_'), stop_reason: 'tool_use', content: [{ type: 'tool_use', id: rid('toolu_'), name: 'Read', input: { file_path: path.join(c.repo, 'README.md') } }] } }) // 턴 진행 중
+  assert.strictEqual((await D.tick(c.o2())).reason, 'session-busy'); assert.strictEqual(stopOf(c), null)
+  c.adv(21 * 60e3); await D.tick(c.o2()); assert.strictEqual(stopOf(c), 'dispatch-window-expired'); assert.strictEqual(c.delivered.length, 0)
+})
+test('v2 대표 개입(완료 뒤 대표 입력) = 정지', async () => {
+  const w = v2world(); w.adv(3600e3); w.owner('다른 일 해 줘'); w.end('네'); w.approve2(); await D.tick(w.o2())
+  assert.strictEqual(w.delivered.length, 0); assert.strictEqual(stopOf(w), 'owner-intervened')
+})
+test('v2 철회: 위임·하위 키 철회 = 영구 정지, 철회 원장 위조 = 보류(기록 없음), 전달 0', async () => {
+  const a = v2world({ revs: [['delegation', 'D-MC-TEST-01']] }); a.adv(3600e3); a.approve2(); await D.tick(a.o2())
+  assert.strictEqual(a.delivered.length, 0); assert.strictEqual(stopOf(a), 'v2-d-revoked')
+  const b = v2world(); b.revs = [['sub-key', b.c.subFpr]]; b.adv(3600e3); b.approve2(); await D.tick(b.o2()); assert.strictEqual(stopOf(b), 'v2-d-sub-key-revoked')
+  const c = v2world(); c.adv(3600e3); c.approve2(); const v2 = c.v2(); v2.revEntries = TS.chain().revocations([['delegation', 'x-1']]) // 다른 루트가 서명
+  const r = await D.tick(c.o2({ v2 })); assert.strictEqual(c.delivered.length, 0); assert.strictEqual(stopOf(c), null); assert.strictEqual(r.status, 'idle'); assert.match(r.skipped[0].reason, /^v2-rev-/)
+})
+test('v2 위임 범위: 다른 하위 키 서명·다른 종류·다른 저장소 = 정지, 전달 0', async () => {
+  const a = v2world(); a.adv(3600e3); const ap = a.approve2(); const other = crypto.generateKeyPairSync('ed25519')
+  fs.writeFileSync(path.join(a.appr, 'doc-one-v2', ID + '.json'), a.c.approve({ ...ap, sig: undefined }, other.privateKey)); await D.tick(a.o2())
+  assert.strictEqual(a.delivered.length, 0); assert.strictEqual(stopOf(a), 'v2-a-sig-invalid')
+  const b = v2world(); b.adv(3600e3); b.approve2({ route: 'BC_DESKTOP' }); await D.tick(b.o2()); assert.strictEqual(stopOf(b), 'v2-a-scope-project'); assert.strictEqual(b.delivered.length, 0)
+  const e = v2world(); e.adv(3600e3); e.approve2({ repo: e.d }); await D.tick(e.o2()); assert.strictEqual(stopOf(e), 'v2-a-scope-repo'); assert.strictEqual(e.delivered.length, 0)
+  const c = v2world(); c.adv(3600e3); c.approve2({ spec_sha: 'e'.repeat(64) }); await D.tick(c.o2()); assert.strictEqual(stopOf(c), 'approval-spec-mismatch')
+})
+test('v2·v1 승인 폴더 분리: v2 모드는 v1 승인을, v1 모드는 v2 승인을 읽지 않는다(정지 기록도 없음)', async () => {
+  const w = v2world(); w.adv(3600e3); w.approve() // v1 승인만
+  const r = await D.tick(w.o2()); assert.strictEqual(r.reason, 'no-eligible'); assert.strictEqual(stopOf(w), null); assert.strictEqual(w.delivered.length, 0)
+  const u = v2world(); u.adv(3600e3); u.approve2() // v2 승인만, v1 모드로
+  fs.rmSync(path.join(u.appr, 'doc-one'), { recursive: true }); const r2 = await D.tick(u.o()); assert.strictEqual(r2.reason, 'no-approval'); assert.strictEqual(stopOf(u), null)
+})
+test('v2 발송 뒤 승인 파일 변조 = 정지(approval-changed-after-fire)', async () => {
+  const w = v2world(); w.adv(3600e3); const ap = w.approve2(); assert.strictEqual((await D.tick(w.o2())).status, 'sent')
+  fs.writeFileSync(path.join(w.appr, 'doc-one-v2', ID + '.json'), JSON.stringify({ ...ap, candidate_id: 'CAND-2' })); w.work()
+  await D.tick(w.o2()); assert.strictEqual(stopOf(w), 'approval-changed-after-fire')
+})
+test('v2 설정 적재(loadV2): 루트 지문 고정 파일·위임서·연속 철회만', () => {
+  const w = v2world(); const fprFile = path.join(w.d, 'root.fpr'); const a4 = D.a4Dir(w.appr)
+  assert.strictEqual(D.loadV2(w.appr, path.join(w.d, 'none.fpr')).reason, 'root-fpr-unpinned')
+  fs.writeFileSync(fprFile, 'not-hex\n'); assert.strictEqual(D.loadV2(w.appr, fprFile).reason, 'root-fpr-unpinned')
+  fs.writeFileSync(fprFile, w.c.rootFpr + '\n'); assert.strictEqual(D.loadV2(w.appr, fprFile).reason, 'delegation-missing')
+  fs.mkdirSync(path.join(a4, 'revocations'), { recursive: true }); fs.writeFileSync(path.join(a4, 'delegation.json'), w.dRaw)
+  const ok = D.loadV2(w.appr, fprFile); assert.ok(ok.v2, ok.reason); assert.strictEqual(ok.v2.rootFpr, w.c.rootFpr); assert.deepStrictEqual(ok.v2.revEntries, [])
+  const revs = w.c.revocations([['delegation', 'x-1'], ['delegation', 'x-2']])
+  fs.writeFileSync(path.join(a4, 'revocations', '000001.json'), revs[0]); fs.writeFileSync(path.join(a4, 'revocations', '000003.json'), revs[1])
+  assert.strictEqual(D.loadV2(w.appr, fprFile).reason, 'revocations-gap')
+  fs.renameSync(path.join(a4, 'revocations', '000003.json'), path.join(a4, 'revocations', '000002.json')); assert.strictEqual(D.loadV2(w.appr, fprFile).v2.revEntries.length, 2)
+  assert.strictEqual(D.ROOT_FPR_FILE, path.join(__dirname, 'a4-root.fpr')) // 설치본 고정 위치(환경변수 아님)
+})
+test('종류 표 단일 출처: delegation KINDS 산출 폴더 = doc-one 고정 사양표(MC·BC·SF)', () => {
+  for (const [route, k] of [['MC_DESKTOP', 'mc-doc-one-v1'], ['BC_DESKTOP', 'bc-doc-one-v1'], ['SF_DESKTOP', 'sf-doc-one-v1']]) assert.strictEqual(X.KINDS[k].out_dir_rel, D.DOC_TABLE[route].out_dir_rel, route)
+})
+
+// ---- 코드 L2(4단계) 지적 반영 시험 ----
+test('착수 창(§2.11-5): 전달 뒤 15분이 지나 첫 도구 = 착수 아님 정지, 메시지만 받고 도구 없이 15분 = 정지', async () => {
+  const a = v2world(); a.adv(3600e3); a.approve2(); assert.strictEqual((await D.tick(a.o2())).status, 'sent')
+  a.channel(a.delivered[0]); a.adv(16 * 60e3); a.tool('Read', { file_path: path.join(a.repo, 'README.md') })
+  await D.tick(a.o2()); assert.strictEqual(stopOf(a), 'start-timeout')
+  const b = v2world(); b.adv(3600e3); b.approve2(); await D.tick(b.o2()); b.channel(b.delivered[0])
+  b.adv(14 * 60e3); assert.strictEqual((await D.tick(b.o2())).status, 'awaiting-start'); assert.strictEqual(stopOf(b), null)
+  b.adv(2 * 60e3); await D.tick(b.o2()); assert.strictEqual(stopOf(b), 'start-timeout')
+  const c = v2world(); c.adv(3600e3); c.approve2(); await D.tick(c.o2()); c.adv(14 * 60e3); c.work() // 창 안 착수 = 정상
+  assert.strictEqual((await D.tick(c.o2())).verdict, 'PASS')
+})
+test('발사 직전 기한 재확인: tick 도중 20분 창을 넘기면 전달 0·정지', async () => {
+  const w = v2world(); w.adv(3600e3); const T = w.now(); w.approve2({ approved_at: iso(T - 19 * 60e3 - 30e3) })
+  let calls = 0; const late = () => (calls++ === 0 ? T : T + 60e3) // 첫 판정은 19분 30초, 그 뒤 시계는 20분 30초
+  const r = await D.tick(w.o2({ now: late })); assert.strictEqual(w.delivered.length, 0, JSON.stringify(r)); assert.strictEqual(stopOf(w), 'dispatch-window-expired')
+})
+test('철회 영구 정지는 승인이 묶인 위임·키일 때만: 다른 위임의 철회·위임 만료 = 보류, 승인 자체 만료 뒤 = 영구', async () => {
+  const a = v2world({ revs: [['delegation', 'D-MC-TEST-01']] }); a.adv(3600e3); a.approve2({ delegation_id: 'D-MC-OTHER-02' })
+  const r = await D.tick(a.o2()); assert.strictEqual(a.delivered.length, 0); assert.strictEqual(stopOf(a), null); assert.strictEqual(r.skipped[0].reason, 'v2-d-revoked')
+  const b = v2world({ d: { expires_at: null } }); b.dRaw = b.c.delegation({ repo: b.rr, issued_at: iso(b.tcMs - 3600e3), expires_at: iso(b.tcMs + 3600e3 + 60e3) })
+  b.adv(3600e3); b.approve2(); b.adv(2 * 60e3)
+  const r2 = await D.tick(b.o2()); assert.strictEqual(b.delivered.length, 0); assert.strictEqual(stopOf(b), null); assert.strictEqual(r2.skipped[0].reason, 'v2-d-expired')
+  b.adv(3600e3); await D.tick(b.o2()); assert.strictEqual(stopOf(b), 'approval-expired')
+})
+test('훅 설정 위치 고정: 프로젝트 .claude 두 곳만(환경변수 경로 없음)', () => {
+  assert.deepStrictEqual(D.HOOK_SETTINGS_FOR('/r'), [path.join('/r', '.claude', 'settings.local.json'), path.join('/r', '.claude', 'settings.json')])
+  assert.strictEqual(require('./channel-delivery.cjs').DOC_ONE_HOOK_ENV, undefined)
+})
+test('착수 창 기산 = 실제 수신 시각(코드 L2 r2): 발송 1분 뒤 수신, 수신 14분 30초 뒤 첫 도구 = 정상 착수', async () => {
+  const w = v2world(); w.adv(3600e3); w.approve2(); await D.tick(w.o2()); w.adv(60e3)
+  w.channel(w.delivered[0]); w.adv(14 * 60e3 + 30e3); w.tool('Read', { file_path: path.join(w.repo, 'README.md') })
+  const r = await D.tick(w.o2()); assert.strictEqual(stopOf(w), null, JSON.stringify(r)); assert.strictEqual(r.status, 'started')
+})
+test('훅 등록 판정(gateRegistered): 전체 matcher 의 고정 명령만 — 제한 matcher·다른 명령·형식 오류 = 미등록', () => {
+  const cmd = 'node /x/gate.cjs'; const reg = (m, c) => ({ hooks: { PreToolUse: [{ matcher: m, hooks: [{ type: 'command', command: c }] }] } })
+  for (const m of ['*', '', undefined]) assert.strictEqual(D.gateRegistered(reg(m, cmd), cmd), true, String(m))
+  assert.strictEqual(D.gateRegistered(reg('Bash', cmd), cmd), false); assert.strictEqual(D.gateRegistered(reg('*', cmd + ' '), cmd), false)
+  assert.strictEqual(D.gateRegistered(null, cmd), false); assert.strictEqual(D.gateRegistered({ hooks: {} }, cmd), false)
+})

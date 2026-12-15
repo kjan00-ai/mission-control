@@ -64,7 +64,7 @@ const revOf = (entries, last) => X.verifyRevocations(entries, R_FPR, last || nul
 // ---- 위임서 ----
 function dFields(over) {
   return Object.assign({ schema: X.D_SCHEMA, delegation_id: 'D-MC-20261216-01', project: 'MC', route: 'MC_DESKTOP', repo: REPO, root_key_fpr: R_FPR,
-    sub_key_fpr: KP_FPR, sub_key_spki: KP_SPKI.toString('base64'), kinds: ['mc-doc-one-v1'], write_globs: ['docs/multiagent/doc-one/*.md'], deny: ['push', 'secret-file'],
+    sub_key_fpr: KP_FPR, sub_key_spki: KP_SPKI.toString('base64'), kinds: ['mc-doc-one-v1'], write_globs: ['docs/multiagent/reports/doc-one/*.md'], deny: ['push', 'secret-file'],
     max_tasks: 20, max_tasks_per_day: 5, l2_policy_min: 'none', revocation_seq: 0, revocation_head_sha: X.GENESIS, policy_version: 1,
     issued_at: iso(NOW - H), expires_at: iso(NOW + 6 * 24 * H) }, over || {})
 }
@@ -76,7 +76,7 @@ const vD = (raw, rev, now) => X.verifyDelegation(raw, { rootFpr: R_FPR, rev: rev
 function aFields(dv, over) {
   return Object.assign({ approved_at: iso(NOW - 60000), candidate_id: 'CAND-1', candidate_list_sha: 'a'.repeat(64), delegation_id: dv.d.delegation_id, delegation_sha: dv.sha,
     expires_at: iso(NOW + 3 * H), issuer_seq: 1, key_fpr: KP_FPR, kind: 'mc-doc-one-v1', l2_policy: 'none', nonce: '0123456789ab',
-    output_rel: 'docs/multiagent/doc-one/MC-DOC-1.md', predecessor_task_id: 'MC-PRE-1', project: 'MC', repo: REPO, request_id: 'MC-DOC-1', route: 'MC_DESKTOP',
+    output_rel: 'docs/multiagent/reports/doc-one/MC-DOC-1.md', predecessor_commit: 'd'.repeat(40), predecessor_completed_at: iso(NOW - 3600000).slice(0, 19) + 'Z', predecessor_end_uuid: 'e1b2c3d4-0000-4000-8000-000000000001', predecessor_task_id: 'MC-PRE-1', project: 'MC', repo: REPO, request_id: 'MC-DOC-1', route: 'MC_DESKTOP',
     session_id: 'f838a308-836d-4cb6-97eb-7b9018fb27d2', signal_id: 'MC-TASK_COMPLETED-0123456789abcdef', spec_sha: 'b'.repeat(64), text_sha: 'c'.repeat(64) }, over || {})
 }
 const aRaw = (dv, over, key) => X.toJson(X.A_FIELDS, X.signApproval(aFields(dv, over), key || KP.privateKey))
@@ -211,7 +211,7 @@ test('승인: 서명·위임 결합·키 지문', () => {
   assert.strictEqual(vA(aRaw(dv, { delegation_sha: 'd'.repeat(64) }), dv).reason, 'a-delegation')
   assert.strictEqual(vA(aRaw(dv, { delegation_id: 'D-OTHER' }), dv).reason, 'a-delegation')
   assert.strictEqual(vA(aRaw(dv, { key_fpr: 'f'.repeat(64) }), dv).reason, 'a-key-fpr')
-  const t = JSON.parse(aRaw(dv)); t.output_rel = 'docs/multiagent/doc-one/OTHER.md'; assert.strictEqual(vA(JSON.stringify(t), dv).reason, 'a-sig-invalid')
+  const t = JSON.parse(aRaw(dv)); t.output_rel = 'docs/multiagent/reports/doc-one/OTHER.md'; assert.strictEqual(vA(JSON.stringify(t), dv).reason, 'a-sig-invalid')
   assert.strictEqual(X.verifyApproval(aRaw(dv), { ok: false }, { now: NOW, repo: REPO }).reason, 'd-unverified')
 })
 
@@ -225,14 +225,14 @@ test('승인: 범위(프로젝트·저장소·종류·L2·경로)', () => {
   assert.strictEqual(vA(aRaw(dv, { kind: 'bc-doc-one-v1' }), dv).reason, 'a-kind')
   assert.strictEqual(vA(aRaw(dv, { l2_policy: 'require-l2' }), dv).reason, 'a-l2-unsupported')
   const dv2 = vD(dRaw({ l2_policy_min: 'require-l2' })); assert.strictEqual(vA(aRaw(dv2), dv2).reason, 'a-l2-policy')
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/../../x.md' }), dv).reason, 'a-output-path')
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/../../x.md' }), dv).reason, 'a-output-path')
   assert.strictEqual(vA(aRaw(dv, { output_rel: '/etc/x.md' }), dv).reason, 'a-output-path')
   assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs\\multiagent\\doc-one\\x.md' }), dv).reason, 'a-output-path')
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/x.md:ads' }), dv).reason, 'a-output-path')
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/PROGRA~1.md' }), dv).reason, 'a-output-path')
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/sub/x.md' }), dv).reason, 'a-output-kind')
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/x.md:ads' }), dv).reason, 'a-output-path')
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/PROGRA~1.md' }), dv).reason, 'a-output-path')
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/sub/x.md' }), dv).reason, 'a-output-kind')
   assert.strictEqual(vA(aRaw(dv, { output_rel: 'src/x.md' }), dv).reason, 'a-output-kind')
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/x.txt' }), dv).reason, 'a-output-glob')
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/x.txt' }), dv).reason, 'a-output-glob')
 })
 
 test('승인: 시간(4h·위임 만료·위임 이전·미래·만료)', () => {
@@ -296,6 +296,25 @@ test('L2 회귀: 수량 상한 누락·비정수 거부', () => {
 })
 test('L2 회귀: Windows 예약 이름 거부(확장자 포함, 대소문자 무관)', () => {
   const dv = goodD()
-  for (const n of ['CON.md', 'con.md', 'NUL.md', 'COM1.md', 'lpt9.md', 'AUX.txt.md', 'CONIN$.md']) assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/' + n }), dv).reason, 'a-output-path', n)
-  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/doc-one/CONSOLE.md' }), dv).ok, true)
+  for (const n of ['CON.md', 'con.md', 'NUL.md', 'COM1.md', 'lpt9.md', 'AUX.txt.md', 'CONIN$.md']) assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/' + n }), dv).reason, 'a-output-path', n)
+  assert.strictEqual(vA(aRaw(dv, { output_rel: 'docs/multiagent/reports/doc-one/CONSOLE.md' }), dv).ok, true)
+})
+
+// ---- v0.6 §2.11 선행 완료 결합·순서·수명 ----
+test('v0.6 승인 v2: 선행 완료 시각 정규형·순서·72h 수명·커밋/턴 끝 ID 형식', () => {
+  const dv = goodD(); const tcIso = (ms) => iso(ms).slice(0, 19) + 'Z'
+  const ap = NOW - 60000
+  // 정상 경계: 완료가 승인 60초 뒤까지(시계 허용오차), 72h 정확히
+  assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: tcIso(ap + 60000) }), dv).ok, true)
+  assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: tcIso(ap + 61000) }), dv).reason, 'a-before-completion')
+  assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: tcIso(ap - 72 * H) }), dv).ok, true)
+  assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: tcIso(ap - 72 * H - 60000) }), dv).reason, 'a-completion-stale')
+  assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: tcIso(ap - 2 * H - 50 * 60000) }), dv).ok, true) // 지연 반환·예약 폴백
+  // 정규형: 밀리초·오프셋·날짜만·존재하지 않는 날짜 거부
+  for (const bad of [iso(ap - H), '2026-12-15T23:00:00+09:00', '2026-12-15', '2026-02-30T00:00:00Z', '2026-12-15T23:00:00z', 123])
+    assert.strictEqual(vA(aRaw(dv, { predecessor_completed_at: bad }), dv).reason, typeof bad === 'number' ? 'a-shape-string:predecessor_completed_at' : 'a-completed-at-form', String(bad))
+  for (const [k, v] of [['predecessor_commit', 'D'.repeat(40)], ['predecessor_commit', 'd'.repeat(39)], ['predecessor_end_uuid', ''], ['predecessor_end_uuid', 'a/b'], ['predecessor_end_uuid', 'x'.repeat(65)]])
+    assert.strictEqual(vA(aRaw(dv, { [k]: v }), dv).reason, 'a-predecessor', k + '=' + v)
+  // 서명 대상: 결합 필드를 바꾸면 서명 무효
+  const t = JSON.parse(aRaw(dv)); t.predecessor_end_uuid = 'other-turn'; assert.strictEqual(vA(JSON.stringify(t), dv).reason, 'a-sig-invalid')
 })

@@ -743,6 +743,7 @@ function serve(o) {
     notify: (params) => send({ jsonrpc: '2.0', method: 'notifications/claude/channel', params }) }
   // 승인 폴더·신뢰 검증키는 서버 시작 인자(환경 변수)로만 정하고, 키는 여기서 한 번 읽어 고정한다(이후 파일이 바뀌어도 무관). 메시지·요청·로그에서 받지 않는다.
   const tr = loadTrust(o.trustKey, o.trustFpr, o.base, o.approvalDir)
+  log({ ev: 'start', enabled: o.enabled === true, mode: o.mode || 'visible', ...(o.startInfo ? { config: o.startInfo } : {}) }) // U1·U2 증거: 선택 모드·설정 경로
   const tick = async () => {
     if (o.enabled !== true || !initialized) return { status: 'disabled', reason: o.enabled !== true ? 'not-enabled' : 'not-initialized' }
     if (busy) return { status: 'held', reason: 'tick-busy' }
@@ -772,15 +773,35 @@ function serve(o) {
   return { tick, ctx }
 }
 
-module.exports = { RP, readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, toolResultOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
+// 시작 모드 선택(U1): 환경변수 두 개가 동시에 켜지면 mode-conflict(비활성). 꺼져 있으면 'visible'(기존).
+const DOC_ONE_ENV = 'MC_QUEUE_DOC_ONE'
+const MODE_OFF = Object.freeze(['mode-conflict', 'mode-invalid'])
+// main 이 serve 에 넘길 모드 판정만 분리(시험용): { mode, enabled }
+function mainOptions(env, enabled) { const sel = modeFromEnv(env, enabled); return { mode: sel.mode, enabled: enabled && !MODE_OFF.includes(sel.mode) } }
+function modeFromEnv(env, enabled) {
+  if (!enabled) return { mode: 'disabled' }
+  // '1' 도 빈 값도 아닌 값(true·yes·0 …) = 의도 불명 → 비활성(코드 L2 지적: 그대로 두면 다른 모드가 돌았다)
+  for (const k of ['MC_QUEUE_LOCAL_AUTO', DOC_ONE_ENV]) if (env[k] !== undefined && env[k] !== '' && env[k] !== '1') return { mode: 'mode-invalid' }
+  const la = env.MC_QUEUE_LOCAL_AUTO === '1'; const doc = env[DOC_ONE_ENV] === '1'
+  if (la && doc) return { mode: 'mode-conflict' }
+  return { mode: doc ? 'doc-one-v2' : la ? 'local-auto' : 'visible' }
+}
+module.exports = { modeFromEnv, mainOptions, DOC_ONE_ENV, RP, readTrusted, CRITERIA, TURN_END_BRIDGE, turnEndLinked, L2_SOURCE, l2rPayload, evaluate, passRevalidated, LEGACY_SCHEMAS, EVIDENCE_FIELDS, toolScopeOk, toolResultOk, ANCHOR_SCHEMA, ANCHOR_FIELDS, COMP_SCHEMA, COMP_FIELDS, anchorSha, compSha, txState, readAnchor, readAnchored, readCompletion, L2R_SCHEMA, L2R_FIELDS, l2rSha, checkL2Receipt, L2_DIR_ENV, VISIBLE_L2_POLICY, WARREN_WAKE, planPolicyFor, serve, makeDeps, visibleTick, loadTrust, vappPayload, spkiFpr, TRUST_KEY_ENV, TRUST_FPR_ENV, selectFresh, activePlan, eligible, readVisibleRequest, readVisibleApproval, approvalDirErr, vreqSha, vappSha, vplanSha, vpaths, VREQ_SCHEMA, VREQ_FIELDS, VAPP_SCHEMA, VAPP_FIELDS, APPROVAL_ENV, VISIBLE_SPECS, VISIBLE_SPEC_PINNED, visibleSpecSha, visibleKindOk, readRegistry, liveNamed, procStart, findHandoff, isQueueRecord, startEvidence, completionOf, verifyTargetFresh, doneLine, VISIBLE_TASKS, SERVER, ENABLE_ENV, BASE_ENV, LIMITS, READ_ONLY_TOOLS }
 if (require.main === module) {
   const base = process.env[BASE_ENV]
   const enabled = process.env[ENABLE_ENV] === '1' && typeof base === 'string' && path.isAbsolute(base)
   const approvalDir = enabled && typeof process.env[APPROVAL_ENV] === 'string' && path.isAbsolute(process.env[APPROVAL_ENV]) ? process.env[APPROVAL_ENV] : null
   const env = (k) => (enabled && typeof process.env[k] === 'string' ? process.env[k] : null)
   // MC-LOCAL-AUTO-1622: MC_QUEUE_LOCAL_AUTO=1 이면 tick = local-auto.localAutoTick(서명 연결 + 선행 실제 완료로만 선택). 그 밖은 기존 visibleTick 그대로.
-  const LA = enabled && process.env.MC_QUEUE_LOCAL_AUTO === '1' ? require('./local-auto.cjs') : null
+  // MAIA-A4 U1(사양 v0.6 §2.11-9): MC_QUEUE_DOC_ONE=1 이면 tick = doc-one v2(위임 체인 승인). 기본 off.
+  //   두 모드가 동시에 켜지면 어느 쪽도 고르지 않고 비활성(기본 visibleTick 으로도 폴백하지 않음) — 시작 기록 mode-conflict.
+  const sel = modeFromEnv(process.env, enabled)
+  const LA = sel.mode === 'local-auto' ? require('./local-auto.cjs') : null
+  const DOC = sel.mode === 'doc-one-v2' ? require('./doc-one.cjs') : null
   const repoAllow = LA ? LA.reposFromEnv(process.env[LA.REPOS_ENV]) : null
-  serve({ ...(LA ? { fire: (x) => LA.localAutoTick({ ...x, repoAllow }) } : {}), enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: RP.procDir, txDir: A.transcriptsDirFor(MC_CWD),
+  const docCfg = DOC ? { repo: RP.cwd, rootFprFile: DOC.ROOT_FPR_FILE } : null
+  serve({ ...(LA ? { fire: (x) => LA.localAutoTick({ ...x, repoAllow }) } : {}), ...(DOC ? { fire: (x) => DOC.serveFireV2(x, docCfg) } : {}),
+    mode: sel.mode, startInfo: { exec: process.execPath, script: __filename, approvalDir, ...(docCfg ? { hookSettingsCandidates: DOC.HOOK_SETTINGS_FOR(docCfg.repo), rootFprFile: docCfg.rootFprFile, a4Dir: approvalDir ? DOC.a4Dir(approvalDir) : null } : {}) },
+    enabled: mainOptions(process.env, enabled).enabled, base, approvalDir, l2Dir: enabled && typeof process.env[L2_DIR_ENV] === 'string' && path.isAbsolute(process.env[L2_DIR_ENV]) ? process.env[L2_DIR_ENV] : null, trustKey: env(TRUST_KEY_ENV), trustFpr: env(TRUST_FPR_ENV), ppid: process.ppid, sessionsDir: path.join(os.homedir(), '.claude', 'sessions'), procDir: RP.procDir, txDir: A.transcriptsDirFor(MC_CWD),
     logFile: enabled ? path.join(base, 'mc-queue-channel.log') : null })
 }
