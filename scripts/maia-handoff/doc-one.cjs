@@ -20,38 +20,46 @@ const B = require('./handoff-bus.cjs')
 const LA = require('./local-auto.cjs')
 const PX = require('../mc-channel-proof/adapter.cjs')
 
-// ---- 고정 사양: 단 하나의 문서 작업 ----
-const SPEC = Object.freeze({
-  kind: 'mc-doc-one-v1',
-  project: 'MC',
-  route: 'MC_DESKTOP',
-  subject: 'MC 다음 작업 연결 현황 — 채널 연결 원장(approvals/links)·기존 다음 작업 기록(handoff-bus NEXT_TASK)·승인 원장의 연결 상태와 빠진 지점을 저장소 안 문서만 읽고 정리',
-  out_dir_rel: 'docs/multiagent/reports/doc-one',
-  tools: Object.freeze(['Read', 'Glob', 'Grep', 'Write']),
-  max_bytes: 64 * 1024,
+// ---- 고정 사양: 경로(프로젝트)마다 단 하나의 문서 작업 ----
+// MAIA-ALLROUTES-2310: 사양은 활성 경로(route-profile)에서만 정해진다. 경로마다 주제·산출 폴더가 고정표에 있고, 표에 없는 경로는 사양이 없다(적재 실패).
+//   MC 값은 이전 후보와 바이트 동일(같은 SPEC_SHA). 서명에 project·route·spec_sha 가 들어가므로 한 프로젝트의 승인을 다른 프로젝트에서 쓸 수 없다.
+const RP = require('./route-profile.cjs').active
+const DOC_TABLE = Object.freeze({
+  MC_DESKTOP: { subject: 'MC 다음 작업 연결 현황 — 채널 연결 원장(approvals/links)·기존 다음 작업 기록(handoff-bus NEXT_TASK)·승인 원장의 연결 상태와 빠진 지점을 저장소 안 문서만 읽고 정리', out_dir_rel: 'docs/multiagent/reports/doc-one' },
+  AIV_DESKTOP: { subject: 'AIV 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
+  MD_DESKTOP: { subject: 'MD 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
+  BC_DESKTOP: { subject: 'BC 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
+  SF_DESKTOP: { subject: 'SF 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
 })
-const SPEC_SHA = crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-doc-one-spec.v1', v: Object.keys(SPEC).sort().map((k) => [k, SPEC[k]]) })).digest('hex')
+function specFor(rp) {
+  const t = DOC_TABLE[rp.route]; if (!t) throw new Error('doc-one-route-unknown:' + String(rp.route).slice(0, 32))
+  return Object.freeze({ kind: rp.project.toLowerCase() + '-doc-one-v1', project: rp.project, route: rp.route, subject: t.subject, out_dir_rel: t.out_dir_rel, tools: Object.freeze(['Read', 'Glob', 'Grep', 'Write']), max_bytes: 64 * 1024 })
+}
+const specSha = (sp) => crypto.createHash('sha256').update(JSON.stringify({ domain: 'maia.mc-doc-one-spec.v1', v: Object.keys(sp).sort().map((k) => [k, sp[k]]) })).digest('hex')
+const idReFor = (project) => new RegExp('^' + project + '-DOC-\\d{8}T\\d{6}-[0-9a-f]{6}$') // 읽기 큐(MC-LIVE)·다른 프로젝트와 다른 이름공간
+const SPEC = specFor(RP)
+const SPEC_SHA = specSha(SPEC)
 const APP_SCHEMA = 'maia.mc-doc-one-approval.v1'
 const APP_FIELDS = Object.freeze(['approved_at', 'expires_at', 'key_fpr', 'kind', 'l2_policy', 'nonce', 'output_rel', 'predecessor_task_id', 'project', 'repo', 'request_id', 'route', 'schema', 'session_id', 'sig', 'spec_sha', 'text_sha'])
 const L2_POLICIES = Object.freeze(['none', 'require-l2'])
-const ID_RE = /^MC-DOC-\d{8}T\d{6}-[0-9a-f]{6}$/ // MC-LIVE(읽기 큐)와 다른 이름공간
+const ID_RE = idReFor(SPEC.project)
 const NONCE_RE = /^[0-9a-f]{12}$/
 const LIMITS = Object.freeze({ MAX_TTL_MS: 4 * 3600 * 1000, FUTURE_TOL_MS: 60 * 1000, DISPATCH_WINDOW_MS: 30 * 60 * 1000, START_WINDOW_MS: 15 * 60 * 1000, MAX_APPROVALS: 20, MAX_APP_BYTES: 4096 })
 const iso = (ms) => new Date(ms).toISOString()
 const ts = (x) => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(x) ? Date.parse(x) : NaN)
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
-const outputRelFor = (id) => SPEC.out_dir_rel + '/' + id + '.md'
+const outputRelFor = (id, sp) => (sp || SPEC).out_dir_rel + '/' + id + '.md'
 const handoffMarker = (id, nonce) => `MAIA-DOC-HANDOFF ${id} ${nonce}`
 const doneLine = (id, nonce) => `MAIA-DONE ${id} ${nonce} PASS`
 const docEndLine = (id, nonce) => `MAIA-DOC-END ${id} ${nonce}`
 
 // 전달 문구: 고정 사양 + ID·nonce·고정 경로만. 자유 문장 입력 없음.
-function renderText(id, nonce) {
-  const out = outputRelFor(id)
+function renderText(id, nonce, sp) {
+  sp = sp || SPEC; const out = outputRelFor(id, sp)
   return [`[워렌 배정] ${id}`, handoffMarker(id, nonce),
-    `사전 서명된 MC 문서 작성 1건(${SPEC.kind})입니다. 새 파일 ${out} 하나만 Write 로 만드세요. 다른 파일 생성·수정, 명령 실행 금지. Read/Glob/Grep 은 이 저장소 안에서만.`,
-    `내용: ${SPEC.subject}`,
+    `사전 서명된 ${sp.project} 문서 작성 1건(${sp.kind})입니다. 새 파일 ${out} 하나만 Write 로 만드세요. 다른 파일 생성·수정, 명령 실행 금지. Read/Glob/Grep 은 이 저장소 안에서만.`,
+    `내용: ${sp.subject}`,
     `파일 첫 줄은 "# ${id}", 파일 마지막 줄은 "${docEndLine(id, nonce)}".`,
     `응답 마지막 줄은 정확히 "${doneLine(id, nonce)}".`].join('\n')
 }
@@ -88,7 +96,7 @@ function readApproval(o, id, nowMs) {
   if (!NONCE_RE.test(a.nonce) || a.output_rel !== outputRelFor(id) || a.text_sha !== sha(renderText(id, a.nonce))) return bad('approval-content-mismatch')
   if (!L2_POLICIES.includes(a.l2_policy)) return bad('approval-invalid')
   if (!B.RE.task.test(a.predecessor_task_id) || a.predecessor_task_id === id || !B.RE.session.test(a.session_id)) return bad('approval-invalid')
-  const rr = realOr(o.repo); if (!rr || !path.isAbsolute(a.repo) || realOr(a.repo) !== rr) return bad('approval-repo-mismatch')
+  const rr = realOr(o.repo); if (!rr || !RP.P.isAbsolute(a.repo) || !RP.samePath(realOr(a.repo), rr)) return bad('approval-repo-mismatch')
   const ap = ts(a.approved_at); const ex = ts(a.expires_at)
   if (!Number.isFinite(ap) || !Number.isFinite(ex) || ex <= ap || ex - ap > LIMITS.MAX_TTL_MS) return bad('approval-time')
   if (ap > nowMs + LIMITS.FUTURE_TOL_MS) return bad('approval-not-yet', false)
@@ -105,13 +113,22 @@ function repoState(repo) {
 
 // ---- 착수·완료 판정 (전달 뒤, 같은 세션 트랜스크립트) ----
 // 경계: 전달 레코드 다음부터 그 턴 끝까지 모든 도구 호출이 사양 도구이고, Write 는 정확히 고정 경로 1회, 읽기 도구는 저장소 안.
-function toolInBoundary(u, outAbs, repoReal) {
+// 경로 규칙은 활성 경로의 플랫폼을 따른다(win32 = 대소문자 무시·드라이브 절대 경로만·UNC/장치/ADS/'..'/금지 문자 거부). rp 는 시험 주입용.
+function inRepoFor(rp, repoReal) {
+  return (p) => {
+    if (typeof p !== 'string' || !rp.P.isAbsolute(p) || p.split(/[\\/]/).includes('..')) return false
+    if (rp.win && (!/^[A-Za-z]:[\\/]/.test(p) || p.indexOf(':', 2) >= 0 || /[*?"<>|\u0000-\u001f]/.test(p))) return false
+    return rp.inside(rp.P.normalize(p), repoReal)
+  }
+}
+function toolInBoundary(u, outAbs, repoReal, rp) {
+  rp = rp || RP; const sp = rp === RP ? SPEC : specFor(rp)
   const i = isObj(u.input) ? u.input : null
-  if (!SPEC.tools.includes(u.name) || !i) return false
-  const inRepo = (p) => typeof p === 'string' && path.isAbsolute(p) && (() => { const rel = path.relative(repoReal, path.resolve(p)); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)) })()
-  if (u.name === 'Write') return i.file_path === outAbs
+  if (!sp.tools.includes(u.name) || !i) return false
+  const inRepo = inRepoFor(rp, repoReal)
+  if (u.name === 'Write') return inRepo(i.file_path) && rp.samePath(i.file_path, outAbs)
   if (u.name === 'Read') return inRepo(i.file_path)
-  return i.path == null ? true : inRepo(i.path) // Glob·Grep: 경로 없음 = 세션 cwd(호출자가 확인한 MC 작업 폴더)
+  return i.path == null ? true : inRepo(i.path) // Glob·Grep: 경로 없음 = 세션 cwd(호출자가 확인한 작업 폴더)
 }
 const TURN_END = (e) => e.type === 'system' && e.subtype === 'stop_hook_summary' && e.preventedContinuation !== true
 function scanTurn(es, from, app, outAbs, repoReal) {
@@ -156,7 +173,7 @@ function scanTurn(es, from, app, outAbs, repoReal) {
 function checkFile(app, outAbs, repoReal, write) {
   let st; try { st = fs.lstatSync(outAbs) } catch (e) { return 'file-missing' }
   if (!st.isFile() || st.isSymbolicLink()) return 'file-not-regular'
-  if (realOr(outAbs) !== path.join(repoReal, app.output_rel)) return 'file-path-escaped'
+  if (!RP.samePath(realOr(outAbs), RP.P.join(repoReal, app.output_rel))) return 'file-path-escaped'
   if (st.size > SPEC.max_bytes || st.size === 0) return 'file-size'
   const buf = fs.readFileSync(outAbs); const text = buf.toString('utf8')
   const ls = text.split('\n').map((x) => x.replace(/\r$/, '')).filter((x) => x.trim() !== '')
@@ -205,21 +222,29 @@ function visibleBusy(base) {
   return false
 }
 
-const gateCommand = (base, repoReal) => ['node', GATE_SCRIPT, '--base', base, '--repo', repoReal].map((x) => JSON.stringify(x)).join(' ')
+// 훅 명령: node 실행 파일을 절대 경로로 고정(PATH 비의존). posix = sh 따옴표(JSON), win32 = cmd 큰따옴표(값에 " 금지).
+//   ★ win32 에서 Claude Code 가 훅 명령을 어떤 셸(cmd·Git Bash)로 실행하는지는 미실측 — 등록 전 실측 필요.
+function gateCommand(base, repoReal, rp, nodeExe, gateScript) {
+  rp = rp || RP; const parts = [nodeExe || process.execPath, gateScript || GATE_SCRIPT, '--base', base, '--repo', repoReal]
+  if (!rp.win) return parts.map((x) => JSON.stringify(x)).join(' ')
+  if (parts.some((x) => /["%\r\n]/.test(x))) throw new Error('gate-command-unquotable')
+  return parts.map((x) => (x.startsWith('--') ? x : '"' + x + '"')).join(' ')
+}
 function runGate(cmd, payload, probeId) {
-  const r = spawnSync('/bin/sh', ['-c', cmd], { input: JSON.stringify(payload), encoding: 'utf8', timeout: 10000, env: { ...process.env, MAIA_DOC_ONE_PROBE: probeId || '' } })
+  const opt = { input: JSON.stringify(payload), encoding: 'utf8', timeout: 10000, env: { ...process.env, MAIA_DOC_ONE_PROBE: probeId || '' }, windowsHide: true }
+  const r = RP.win ? spawnSync(cmd, { ...opt, shell: true }) : spawnSync('/bin/sh', ['-c', cmd], opt)
   return r.status
 }
 // 경계 활성 증거: { ok:true } | { reason }
 function boundaryEvidence(o, id, repoReal) {
-  if (typeof o.hookSettings !== 'string' || !path.isAbsolute(o.hookSettings)) return { reason: 'boundary-settings-missing' }
+  if (typeof o.hookSettings !== 'string' || !RP.P.isAbsolute(o.hookSettings)) return { reason: 'boundary-settings-missing' }
   const s = readJ(o.hookSettings); if (!isObj(s) || !isObj(s.hooks) || !Array.isArray(s.hooks.PreToolUse)) return { reason: 'boundary-not-registered' }
   const cmd = gateCommand(o.base, repoReal)
   const reg = s.hooks.PreToolUse.some((m) => isObj(m) && (m.matcher === '*' || m.matcher === '' || m.matcher == null) && Array.isArray(m.hooks) && m.hooks.some((h) => isObj(h) && h.type === 'command' && h.command === cmd))
   if (!reg) return { reason: 'boundary-not-registered' }
   if (!GATE_SHA || fileSha(GATE_SCRIPT) !== GATE_SHA) return { reason: 'boundary-gate-changed' }
   if (runGate(cmd, { tool_name: 'Bash', tool_input: { command: 'true' } }, id) !== 2) return { reason: 'boundary-probe-not-denied' }
-  if (runGate(cmd, { tool_name: 'Read', tool_input: { file_path: path.join(repoReal, 'README.md') } }, id) !== 0) return { reason: 'boundary-probe-not-allowed' }
+  if (runGate(cmd, { tool_name: 'Read', tool_input: { file_path: RP.P.join(repoReal, 'README.md') } }, id) !== 0) return { reason: 'boundary-probe-not-allowed' }
   return { ok: true }
 }
 
@@ -251,7 +276,7 @@ async function tick(o) {
     if (r.reason) { if (r.permanent) skipped.push(stopRec(o, id, r.reason, nowMs)); else skipped.push({ request_id: id, reason: r.reason, wait: true }); continue }
     const a = r.app
     if (!o.target || a.session_id !== o.target.session_id) { skipped.push(stopRec(o, id, 'session-mismatch', nowMs)); continue } // 낡은 세션·재시작
-    const outAbs = path.join(repoReal, a.output_rel)
+    const outAbs = RP.P.join(repoReal, a.output_rel)
     const ex = L.probe(outAbs); if (ex === null) return { status: 'held', reason: 'state-unknown', request_id: id }
     if (ex) { skipped.push(stopRec(o, id, 'output-exists', nowMs)); continue } // 신규 산출물만
     const tx = H.readTranscript(path.join(o.txDir, a.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
@@ -309,7 +334,7 @@ function verifyProgress(o, id, nowMs, repoReal, f) {
   const h = C.findHandoff(es, f.session_id, handoffMarker(id, a.nonce), Date.parse(sent.at))
   if (h.reason === 'handoff-not-received') return nowMs - Date.parse(sent.at) > LIMITS.START_WINDOW_MS ? { status: 'stopped', ...stopRec(o, id, 'start-timeout', nowMs) } : { status: 'awaiting-start', request_id: id }
   if (h.reason) return { status: 'stopped', ...stopRec(o, id, h.reason, nowMs) }
-  const outAbs = path.join(repoReal, a.output_rel)
+  const outAbs = RP.P.join(repoReal, a.output_rel)
   const s = scanTurn(es, h.idx + 1, a, outAbs, repoReal)
   if (s.stop) return { status: 'stopped', ...stopRec(o, id, s.stop, nowMs) }
   // 착수: 전달 레코드 뒤 같은 턴 첫 도구 호출(경계 안) + 같은 호출 ID 성공 결과 정확히 1건
@@ -358,7 +383,7 @@ function toolGate(o, toolUse, probeId) {
   if (!id) return { allow: true }
   const repoReal = realOr(o.repo); if (!repoReal) return { allow: false, reason: 'repo-unreadable' }
   if (!isObj(toolUse) || typeof toolUse.name !== 'string') return { allow: false, reason: 'tool-unknown' }
-  return toolInBoundary(toolUse, path.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true } : { allow: false, reason: 'doc-one-boundary', request_id: id }
+  return toolInBoundary(toolUse, RP.P.join(repoReal, outputRelFor(id)), repoReal) ? { allow: true } : { allow: false, reason: 'doc-one-boundary', request_id: id }
 }
 
 // 채널 서버(serve) 의 fire 포트용 어댑터(후보 — 운영 서버에는 연결하지 않았다). 대상 = handoff-target 이 가리키고 지금 살아 있는 MC_DESKTOP 하나.
@@ -376,4 +401,4 @@ async function serveFire(x, cfg) {
     deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
 }
 
-module.exports = { SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }
+module.exports = { RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }

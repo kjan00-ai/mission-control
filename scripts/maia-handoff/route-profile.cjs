@@ -22,6 +22,9 @@ const PROFILES = Object.freeze({
   MC_DESKTOP: Object.freeze({ route: 'MC_DESKTOP', project: 'MC', platform: 'posix', cwd: '/home/bestconsulting/mission-control', host: null }),
   AIV_DESKTOP: Object.freeze({ route: 'AIV_DESKTOP', project: 'AIV', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\AIV-SYSTEM', host: 'tenbillion' }),
   MD_DESKTOP: Object.freeze({ route: 'MD_DESKTOP', project: 'MD', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\ModuCare', host: 'tenbillion' }),
+  // MAIA-ALLROUTES-2310: BC·SF (Windows 작업 폴더, 같은 호스트). 값은 이 표에서만 정한다.
+  BC_DESKTOP: Object.freeze({ route: 'BC_DESKTOP', project: 'BC', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\best-consulting-hp', host: 'tenbillion' }),
+  SF_DESKTOP: Object.freeze({ route: 'SF_DESKTOP', project: 'SF', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\StarFollow', host: 'tenbillion' }),
 })
 const PIPE_DIR = '\\\\.\\pipe\\'
 const PIPE_RE = /^\\\\\.\\pipe\\(LOCAL\\cc-msg-[0-9a-f]{32})$/

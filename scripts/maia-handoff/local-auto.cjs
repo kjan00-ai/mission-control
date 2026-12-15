@@ -256,7 +256,7 @@ function releaseStuck(o, nowMs) {
       const hold = exists(path.join(hp.hholds, id + '.json')); if (hold === null) return { held: 'state-unknown', request_id: id }
       if (!hold) return null // 시작 대기 창 안 = 기존 step 몫
       let claim = null; try { claim = JSON.parse(fs.readFileSync(path.join(hp.hclaims, id + '.json'), 'utf8')) } catch (e) { return { held: 'state-unknown', request_id: id } }
-      const live = C.liveNamed(ctx.sessionsDir, ctx.procDir, 'MC_DESKTOP'); if (!live) return { held: 'state-unknown', request_id: id }
+      const live = C.liveNamed(ctx.sessionsDir, ctx.procDir, RP.route); if (!live) return { held: 'state-unknown', request_id: id }
       if (live.some((x) => x.session_id === claim.session_id) || tg.target.session_id === claim.session_id) return { held: 'start-unconfirmed', request_id: id }
       why = 'session-reset'; break
     }

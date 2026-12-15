@@ -18,7 +18,7 @@ const C = require('./channel-delivery.cjs')
 const LA = require('./local-auto.cjs')
 const L = require('./live-runner.cjs')
 
-const KINDS = { MC_DESKTOP: 'mc-docs-read-v1', AIV_DESKTOP: 'aiv-docs-read-v1', MD_DESKTOP: 'md-docs-read-v1' }
+const KINDS = { MC_DESKTOP: 'mc-docs-read-v1', AIV_DESKTOP: 'aiv-docs-read-v1', MD_DESKTOP: 'md-docs-read-v1', BC_DESKTOP: 'bc-docs-read-v1', SF_DESKTOP: 'sf-docs-read-v1' } // MAIA-ALLROUTES-2310: BC·SF
 const KIND = KINDS[RP.route]
 const CWD = RP.cwd
 const SID = 'f838a308-836d-4cb6-97eb-7b9018fb27d2'

@@ -20,10 +20,12 @@ const A = require('./autopilot.cjs')
 const LA = require('./local-auto.cjs')
 const RP = require('./route-profile.cjs').active
 
-const KIND = 'mc-docs-read-v1'
+// MAIA-ALLROUTES-2310: 활성 경로의 고정 읽기 kind (경로마다 하나, 표에 없으면 kind 없음 = 발급 거부)
+const READ_KIND_BY_ROUTE = Object.freeze({ MC_DESKTOP: 'mc-docs-read-v1', AIV_DESKTOP: 'aiv-docs-read-v1', MD_DESKTOP: 'md-docs-read-v1', BC_DESKTOP: 'bc-docs-read-v1', SF_DESKTOP: 'sf-docs-read-v1' })
+const KIND = READ_KIND_BY_ROUTE[RP.route] || null
 const MAX_BATCH = 5
 const iso = (ms) => new Date(ms).toISOString()
-const ROUTE = 'MC_DESKTOP'
+const ROUTE = RP.route
 
 // 이 ID 의 흔적이 어느 원장에든 있는가: true / false / null(판정 불가)
 function idTrace(o, id) {
@@ -56,7 +58,7 @@ function addBatch(o) {
   if (!o || !o.trust || !o.trust.key || !o.signKey) return no('issuer-config')
   let pub; try { pub = crypto.createPublicKey(o.signKey) } catch (e) { return no('issuer-config') }
   if (C.spkiFpr(pub) !== o.trust.fpr) return no('signer-not-pinned') // 고정 신뢰키와 다른 키 = 조정기가 받지 않을 서명
-  if (!C.visibleKindOk(KIND)) return no('kind-disabled')
+  if (!KIND || !C.visibleKindOk(KIND)) return no('kind-disabled')
   const ids = o.ids
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_BATCH || new Set(ids).size !== ids.length || !ids.every((x) => L.REQ_RE.test(x))) return no('ids-invalid')
   if (!B.RE.task.test(o.predecessor || '') || L.REQ_RE.test(o.predecessor) || ids.includes(o.predecessor)) return no('predecessor-invalid')
@@ -121,4 +123,4 @@ function revoke(o, id, nowMs) {
   } finally { A.releaseLock(hp.lock, lk.me) }
 }
 
-module.exports = { KIND, MAX_BATCH, addBatch, revoke, idTrace }
+module.exports = { KIND, READ_KIND_BY_ROUTE, MAX_BATCH, addBatch, revoke, idTrace }

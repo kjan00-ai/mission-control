@@ -100,10 +100,31 @@ const VISIBLE_SPECS = Object.freeze({
       '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
       '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
   }),
+  // MAIA-ALLROUTES-2310: BC·SF 실제 Windows 작업 폴더의 git 추적 문서 2개씩(작은 문서)을 Read 로만 읽는 고정 작업. AIV·MD 와 같은 형식·같은 판정.
+  'bc-docs-read-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: 'BC_DESKTOP', cwd: 'D:\\Projects\\Ai-Insight\\best-consulting-hp',
+    tools: Object.freeze(['Read']),
+    files: Object.freeze(['README.md', 'docs\\00_Instructions\\00_Project_Instructions.md']),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 BC 가시 세션 읽기 전용 문서 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
+  'sf-docs-read-v1': Object.freeze({
+    schema: 'maia.mc-visible-task.v1', route: 'SF_DESKTOP', cwd: 'D:\\Projects\\Ai-Insight\\StarFollow',
+    tools: Object.freeze(['Read']),
+    files: Object.freeze(['README.md', 'CLAUDE.md']),
+    ack: 'MAIA-ACK {ID}',
+    done: 'MAIA-DONE {ID} {NONCE} {VERDICT}',
+    template: '사전 승인된 SF 가시 세션 읽기 전용 문서 확인 {ID} 입니다. {TOOLS} 만 쓰고 파일을 만들거나 바꾸지 말고 명령도 실행하지 마세요. ' +
+      '{CWD} 의 다음 추적 문서를 각각 Read 로 한 번씩 읽으세요(내용 요약·인용 없이): {FILES}. ' +
+      '첫 줄은 정확히 "{ACK}", 마지막 줄은 정확히 "{DONE_PASS}"(모두 읽음) 또는 "{DONE_FAIL}" 로 끝내세요.',
+  }),
 })
-const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f', 'mc-docs-read-v1': 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763', 'aiv-docs-read-v1': '7f3b7eeab2d6e682d8f5eaf1e6d7233086ac8e78973628a3007ee147ae0db89a', 'md-docs-read-v1': '8dba22ae2224159a5d51d4152a572666d601226611e118f39996a644294c4a0c' })
+const VISIBLE_SPEC_PINNED = Object.freeze({ 'mc-visible-presence-v1': '6f5890220b7cbf280bbf2ee16447d30ba7d82ebd5cae8f9b196949070ad5f12f', 'mc-docs-read-v1': 'b3a28e7f247b1e68c9e65726244b5f21ef9beb7fde01605d04e16411a8bc5763', 'aiv-docs-read-v1': '7f3b7eeab2d6e682d8f5eaf1e6d7233086ac8e78973628a3007ee147ae0db89a', 'md-docs-read-v1': '8dba22ae2224159a5d51d4152a572666d601226611e118f39996a644294c4a0c' , 'bc-docs-read-v1': '06e371f873860a631c13c00e6ac1f319ba4d7f54d9dc45b2c161b8eabe84a99b', 'sf-docs-read-v1': '47b467d6ab3cab2e776c0d7032ebf961d1e47635d048955b4428df71bf4685b3' })
 // 가시 kind 별 L2 정책(이 표에 없는 kind = require-l2). 읽기 전용 존재 확인은 무변경 저위험 → offline.
-const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change', 'mc-docs-read-v1': 'offline-low-risk-no-change', 'aiv-docs-read-v1': 'offline-low-risk-no-change', 'md-docs-read-v1': 'offline-low-risk-no-change' })
+const VISIBLE_L2_POLICY = Object.freeze({ 'mc-visible-presence-v1': 'offline-low-risk-no-change', 'mc-docs-read-v1': 'offline-low-risk-no-change', 'aiv-docs-read-v1': 'offline-low-risk-no-change', 'md-docs-read-v1': 'offline-low-risk-no-change', 'bc-docs-read-v1': 'offline-low-risk-no-change', 'sf-docs-read-v1': 'offline-low-risk-no-change' })
 // 워렌 깨우기 지원 경로: 없다(설계 docs/multiagent/designs/2026-12-13-warren-wake-trigger-design.md — 비공개 저장소·워렌 자동화 등록·같은 계정 발화 미실측, 승인 A·B 전).
 const WARREN_WAKE = Object.freeze({ supported: false, reason: 'no-sustainable-warren-wake-path' })
 const fillT = (t, m) => Object.keys(m).reduce((s, k) => s.split('{' + k + '}').join(m[k]), t)

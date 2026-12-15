@@ -6,7 +6,9 @@ const path = require('path')
 const R = require('./route-profile.cjs')
 
 test('경로 고정표: 모르는 경로·플랫폼 불일치 = 예외(서버 미기동) · 기본 = MC_DESKTOP posix', () => {
-  assert.throws(() => R.make('BC_DESKTOP', 'linux'), /route-unknown/)
+  assert.throws(() => R.make('XX_DESKTOP', 'linux'), /route-unknown/)
+  assert.throws(() => R.make('BC_DESKTOP', 'linux'), /route-platform-mismatch/) // MAIA-ALLROUTES-2310: BC·SF 는 이제 등록된 Windows 경로
+  assert.throws(() => R.make('SF_DESKTOP', 'linux'), /route-platform-mismatch/)
   assert.throws(() => R.make('AIV_DESKTOP', 'linux'), /route-platform-mismatch/)
   assert.throws(() => R.make('MC_DESKTOP', 'win32'), /route-platform-mismatch/)
   assert.throws(() => R.make('__proto__', 'linux'), /route-unknown/)
