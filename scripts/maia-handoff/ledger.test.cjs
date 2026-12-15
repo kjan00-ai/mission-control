@@ -295,3 +295,11 @@ test('/proc 조회 오류(ENOENT 아님)는 생존으로 본다', { skip: proces
   fs.readFileSync = function (f, ...a) { if (String(f).startsWith('/proc/')) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e } return orig.call(this, f, ...a) }
   try { assert.strictEqual(LG.procStart(process.pid), null); assert.strictEqual(LG.defaultAlive(process.pid, 'whatever'), true) } finally { fs.readFileSync = orig }
 })
+test('검증 안 된 큰 철회 항목이 들어와도 읽을 수 없는 줄을 쓰지 않는다(쓰기 전 줄 길이 거부, 원장은 계속 읽힘)', () => {
+  // 정상 경로(delegation.verifyRevocations)는 대상 길이를 묶지만, 원장은 호출자를 믿지 않는다 — 방어 계층 고정
+  const d = tmp(); const { L } = mk(d); const x = q(); assert.strictEqual(L.reserve(x).ok, true)
+  const heads = [LG.GENESIS, H64('1')]; const big = 'D' + 'x'.repeat(LG.LIMITS.MAX_LINE)
+  const r = L.importRevocations(rev(1, [big], [], heads)); assert.strictEqual(r.ok, false); assert.strictEqual(r.reason, 'line-too-long')
+  assert.strictEqual(L.snapshot().ok, true); assert.strictEqual(state(L, x.task_id), 'reserved') // 원장이 계속 읽히고 상태 불변
+  assert.ok(lines(d).every((l) => Buffer.byteLength(JSON.stringify(l)) <= LG.LIMITS.MAX_LINE))
+})
