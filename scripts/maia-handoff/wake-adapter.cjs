@@ -27,11 +27,12 @@ function pilotConfig(o) {
 const parseAt = (s) => { const t = Date.parse(s); return isNaN(t) || new Date(t).toISOString().slice(0, 19) + 'Z' !== s ? null : t }
 
 // ---------------- 송신 측 ----------------
-function buildWake(ev, cfg, nowMs) {
+// atMs(선택): 줄에 실을 시각. 생략 = nowMs(기존 거동). MC 송신부는 원본 완료 시각(ev.at)을 넘긴다.
+function buildWake(ev, cfg, nowMs, atMs) {
   if (!ev || B.validateEvent(ev) !== null) return { ok: false, reason: 'invalid-event' }
   if (!WAKE_KINDS.includes(ev.kind)) return { ok: false, reason: 'not-wake-kind' }
   if (ev.event_id !== cfg.expectedEventId) return { ok: false, reason: 'unexpected-event-id' } // 시범: 단일 ID만
-  const at = B.utcNow(nowMs)
+  const at = B.utcNow(atMs == null ? nowMs : atMs)
   return { ok: true, event_id: ev.event_id, body: `MAIA-WAKE v1 ${ev.event_id} ${at}`, at }
 }
 
@@ -50,13 +51,13 @@ function claimLedger(dir, id, rec) {
 
 // transport: { list(cfg) → [{body}], post(cfg, body) → {comment_id} | throw }. dry-run 에선 모의 객체.
 // 결과가 불명확한 실패(타임아웃 등)는 '게시됐을 수도 있음' → 재시도 전 원격 목록 대조로 중복을 막는다.
-function sendWake(ev, cfg, transport, ledgerDir, nowMs) {
-  const w = buildWake(ev, cfg, nowMs); if (!w.ok) return { status: 'rejected', reason: w.reason }
+function sendWake(ev, cfg, transport, ledgerDir, nowMs, opts) {
+  const w = buildWake(ev, cfg, nowMs, opts && opts.atMs); if (!w.ok) return { status: 'rejected', reason: w.reason }
   const prev = readLedger(ledgerDir, w.event_id)
   if (prev && prev.status === 'published') return { status: 'duplicate', event_id: w.event_id }
   if (prev && prev.attempts >= 2) return { status: 'blocked', reason: 'retry-exhausted' } // 1회만 재시도, 그다음은 사람
   if (prev && nowMs - Date.parse(prev.first_at) > cfg.ttlMs) return { status: 'blocked', reason: 'expired' }
-  if (!prev && !claimLedger(ledgerDir, w.event_id, { status: 'sending', attempts: 0, first_at: w.at })) return { status: 'duplicate', reason: 'in-flight' }
+  if (!prev && !claimLedger(ledgerDir, w.event_id, { status: 'sending', attempts: 0, first_at: B.utcNow(nowMs) })) return { status: 'duplicate', reason: 'in-flight' }
   const rec = readLedger(ledgerDir, w.event_id)
   // 재시도 전 원격 대조: 같은 ID 줄이 이미 있으면 보내지 않고 published 로 확정
   if (rec.attempts > 0) {

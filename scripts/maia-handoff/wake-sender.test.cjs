@@ -60,7 +60,7 @@ test('기본 OFF: 환경변수 없으면 dry-run, gh 호출 0, 원장·원격 �
   assert.deepEqual(S.scan(o, NOW).enqueued, [ev.event_id])
   for (const env of [{}, { [S.ENABLE_ENV]: 'true' }, { [S.ENABLE_ENV]: '1 ' }]) {
     const d = S.drain(o, NOW, { env, run: gh.run })
-    assert.equal(d.status, 'dry-run'); assert.equal(d.results[0].would_send, `MAIA-WAKE v1 ${ev.event_id} 2026-12-15T06:00:00Z`)
+    assert.equal(d.status, 'dry-run'); assert.equal(d.results[0].would_send, `MAIA-WAKE v1 ${ev.event_id} ${AT}`) // 원본 완료 시각
   }
   assert.equal(gh.calls.length, 0)
   assert.equal(fs.readdirSync(path.join(S.outboxDir(o), 'ledger')).length, 0)
@@ -145,16 +145,37 @@ test('stale 기준 = 원본 완료 시각: 늦은 첫 전송·늦은 재시도 �
     const dr = S.drain(o, LATE, { env: {}, run: gh.run })
     assert.deepEqual(dr.results[0], { event_id: ev.event_id, status: 'dry-run', reason: 'source-expired', would_send: null }); assert.equal(S.status(o).pending.length, 1)
     const d = S.drain(o, LATE, { env: ON, run: gh.run })
-    assert.deepEqual(d.results[0], { event_id: ev.event_id, status: 'blocked', reason: 'source-expired', would_send: undefined })
-    assert.equal(gh.calls.length, 0); assert.deepEqual(S.status(o).blocked, [ev.event_id]) }
+    assert.deepEqual(d.results[0], { event_id: ev.event_id, status: 'expired', reason: 'source-expired', would_send: undefined })
+    assert.equal(gh.calls.length, 0); assert.deepEqual(S.status(o).expired, [ev.event_id]); assert.deepEqual(S.status(o).blocked, []) }
   // 늦은 재시도: 첫 시도 NOW(실패) → 원장 first_at 기준으론 TTL 안이지만 완료+24h 초과 → 재시도 0
   { const { o, ev } = world(); S.scan(o, NOW); const gh = fakeGh({ postMode: 'fail-before' })
     S.drain(o, NOW, { env: ON, run: gh.run }); const n = gh.calls.length
     assert.equal(S.drain(o, LATE, { env: ON, run: gh.run }).results[0].reason, 'source-expired')
-    assert.equal(gh.calls.length, n); assert.equal(gh.posts, 1); assert.deepEqual(S.status(o).blocked, [ev.event_id]) }
+    assert.equal(gh.calls.length, n); assert.equal(gh.posts, 1); assert.deepEqual(S.status(o).expired, [ev.event_id]) }
   // 경계: 완료 +24h 정각은 허용
   { const { o } = world(); S.scan(o, NOW); const gh = fakeGh()
     assert.equal(S.drain(o, Date.parse(AT) + 24 * 3600e3, { env: ON, run: gh.run }).results[0].status, 'published') }
+})
+
+test('기존 발행 재게시 금지: 원장·outbox 소실 후 재등록돼도 첫 전송 전 원격 대조로 done, 목록 실패면 전송 0', () => {
+  const { o, ev } = world(); S.scan(o, NOW); const gh = fakeGh()
+  assert.equal(S.drain(o, NOW, { env: ON, run: gh.run }).results[0].status, 'published')
+  assert.equal(gh.remote[0].body, `MAIA-WAKE v1 ${ev.event_id} ${AT}`) // 원격 줄 = ID + 원본 완료 시각
+  fs.rmSync(S.outboxDir(o), { recursive: true }) // 로컬 상태 전부 소실
+  assert.deepEqual(S.scan(o, NOW).enqueued, [ev.event_id])
+  assert.deepEqual(S.drain(o, NOW, { env: ON, run: gh.run }).results[0], { event_id: ev.event_id, status: 'duplicate', reason: 'already-on-remote' })
+  assert.equal(gh.posts, 1); assert.deepEqual(S.status(o).done, [ev.event_id])
+  const { o: o2 } = world(); S.scan(o2, NOW); const g2 = fakeGh({ listFail: true })
+  assert.equal(S.drain(o2, NOW, { env: ON, run: g2.run }).results[0].reason, 'list-failed'); assert.equal(g2.posts, 0); assert.equal(S.status(o2).pending.length, 1)
+})
+
+test('잠금: pid 가 재사용돼 시작 시각이 다르면 인수, 같으면 busy', () => {
+  const { o } = world(); S.scan(o, NOW); const gh = fakeGh(); S.ensureDirs(o)
+  const lock = path.join(S.outboxDir(o), 'drain.lock')
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, start: S.procStart(process.pid) }))
+  assert.equal(S.drain(o, NOW, { env: ON, run: gh.run }).status, 'busy')
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, start: '1' })) // 같은 pid, 다른 프로세스(재사용)
+  assert.equal(S.drain(o, NOW, { env: ON, run: gh.run }).status, 'sent'); assert.equal(gh.posts, 1)
 })
 
 test('원천 기록이 사라지면 전송하지 않고 blocked', () => {
@@ -201,7 +222,7 @@ test('동시 실행: 두 프로세스가 동시에 drain → 원격 게시 정�
 
 test('정적: 셸 미사용·gh 만 호출·대상 상수 고정·환경으로 대상 변경 불가', () => {
   const src = fs.readFileSync(path.join(__dirname, 'wake-sender.cjs'), 'utf8')
-  assert.ok(!/shell\s*:\s*true/.test(src)); assert.ok(!/\bexec(Sync)?\(/.test(src)); assert.ok(!/\bfetch\(/.test(src))
+  assert.ok(!/shell\s*:\s*true/.test(src)); assert.ok(!/\b(execSync|execFile|execFileSync)\(/.test(src)); assert.ok(!/(^|[^.\w])exec\(/m.test(src)); // 정규식 .exec( 는 허용 assert.ok(!/\bfetch\(/.test(src))
   assert.equal((src.match(/spawnSync\(/g) || []).length, 1); assert.ok(/spawnSync\('gh', args/.test(src))
   assert.ok(!/process\.env\[[^\]]*(REPO|PR|TARGET|AUTHOR)/i.test(src))
   assert.deepEqual({ ...S.TARGET }, { host: 'github.com', repo: 'kjan00-ai/maia-wake', pr: 1, author: 'kjan00-ai' })
