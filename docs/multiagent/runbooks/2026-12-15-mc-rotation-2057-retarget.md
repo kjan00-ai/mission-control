@@ -85,7 +85,7 @@ node $REL/scripts/maia-handoff/lifecycle-install.cjs discover        # 기대 un
 
 ## 3a. 시험 시작 문장 — 검사된 문장만 (MC-PREFLIGHT-WIRE-2152)
 - 원인(MC-READ-2140-PRE 실측): 시작 문장에 완성된 완료 표지 `MAIA-TASK-END <ID> <커밋40>` 가 들어가 조정기가 `predecessor-marker-in-user-input` 으로 정지했다. 판정은 옳았다 — 고칠 곳은 입력 쪽이다.
-- 생성(읽기 전용, 표준출력만): 
+- 생성(읽기 전용, 표준출력만):
 ```bash
 TEXT=$(node $REL/scripts/maia-handoff/trial-seed.cjs --task <선행ID> --head <검증한 커밋40> --session <현재 세션 UUID> \
   --base $B/base --approval-dir $B/approvals --trust-key <신뢰 공개키 절대경로> --trust-fpr <지문64> --repo /home/bestconsulting/mission-control) || exit 1
@@ -96,6 +96,9 @@ TEXT=$(node $REL/scripts/maia-handoff/trial-seed.cjs --task <선행ID> --head <�
   - `session-mismatch`: `handoff-target.json` 세션 ≠ `--session`
   - `scope-no-valid-link` / `scope-link-ambiguous` / `scope-not-turn-end` / `scope-session-mismatch`: 이 선행 ID 의 유효 서명 연결(turn-end)이 정확히 1건이 아니거나 다른 세션 범위
   - `input-not-generated`: `--check <파일>` 로 준 문장이 생성 문장과 바이트 다름
+  - `successor-stopped` / `-completed` / `-held` / `-dispatched` / `-expired` / `-invalid`, `successor-already-touched`, `permanent-stop:*`, `successor-state-unknown`: 후속 요청이 대기(pending)가 아님 — 조정기 원장(`batchReport`·`stopMarker`·`linkedSelect` 착수 흔적) 재사용, 판정 불가는 거부 (MC-PREFLIGHT-CLOSED-2200; 2140 실배치 = `successor-stopped`, stdout 0)
+  - `live-session-mismatch` / `live-session-unknown`: 살아 있는 MC_DESKTOP 이 정확히 하나가 아니거나 그 세션 ≠ `--session` (발송 전 판정과 같은 `liveNamed`, 등록 `~/.claude/sessions` + `/proc`, 시험은 `--sessions-dir`·`--proc-dir`)
+- 입력 직전 강제(별도): 생성 시점과 입력 시점 사이에 세션·원장이 바뀔 수 있다. 그래서 **입력 바로 직전에 `--check <파일>` 로 한 번 더 돌려 `SEED-OK` 일 때만 입력**한다. 채널 서버 부모 프로세스 대조(`parent-*`)는 이 도구가 할 수 없고, 기존 발송 probe 가 발송 순간 그대로 강제한다.
 - 이미 만든 문장을 대조하려면 `--check <파일>` → `SEED-OK <후속 요청ID>`.
 - 생성 문장은 표지를 세 줄 토막(`MAIA-TASK-END` / `<ID>` / `<커밋>`)으로 두고 모델이 공백 하나로 잇게 한다. 종료 판정(`endEvidence`·`predecessorEnd`)·서명·재발송 방지·대표님 직접 입력 규칙은 바꾸지 않았다.
 

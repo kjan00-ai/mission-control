@@ -75,7 +75,7 @@ function world() {
     inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n'); inp.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
     LIVE.add(inp); return sv
   }
-  const w = { base, appr, kp, fpr, trustKey, sent, entries, add, request, approve, link, server, setTarget, tick: (ms) => { now += ms }, nowMs: () => now }
+  const w = { base, appr, kp, fpr, trustKey, sessions, proc, sent, entries, add, request, approve, link, server, setTarget, tick: (ms) => { now += ms }, nowMs: () => now }
   // /clear 재현: 같은 프로세스(pid·procStart 동일), 등록 sessionId 만 새 값 + 새 트랜스크립트
   w.clear = (sid) => { cur = sid; entries.length = 0; fs.writeFileSync(path.join(sessions, PPID + '.json'), JSON.stringify({ pid: PPID, sessionId: sid, cwd: MC, procStart: '444215', kind: 'interactive', name: 'MC_DESKTOP', status: 'idle' })); add({ type: 'custom-title', customTitle: 'MC_DESKTOP' }) }
   w.sid = () => cur
@@ -286,7 +286,7 @@ test('2057 재지정 뒤: 예전 연결은 link-session-mismatch 로 멈추고(�
 })
 
 // MC-PREFLIGHT-WIRE-2152: 시험 시작 문장은 trial-seed 가 기계 생성·검사한 것만. 종료 판정·서명·재발송 규칙은 그대로(같은 serve·localAutoTick).
-const seedOpts = (w, o) => ({ task: PRE, head: COMMIT, session: SID, base: w.base, approvalDir: w.appr, trust: C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust, repos: [REPO], nowMs: w.nowMs(), ...(o || {}) })
+const seedOpts = (w, o) => ({ task: PRE, head: COMMIT, session: SID, base: w.base, approvalDir: w.appr, trust: C.loadTrust(w.trustKey, w.fpr, w.base, w.appr).trust, repos: [REPO], sessionsDir: w.sessions, procDir: w.proc, nowMs: w.nowMs(), ...(o || {}) })
 const refused = (fn) => { try { fn() } catch (e) { return e.reason } return 'accepted' }
 test('2152 실패 입력: 완성 표지·세션·범위·커밋·비생성 문장은 입력 전에 거부', () => {
   const w = world(); w.full(ID1)
@@ -300,6 +300,11 @@ test('2152 실패 입력: 완성 표지·세션·범위·커밋·비생성 문�
   assert.strictEqual(refused(() => TS.prepare(seedOpts(w, { head: 'f'.repeat(40) }))), 'head-not-verified')
   w.setTarget(SID2); assert.strictEqual(refused(() => TS.prepare(seedOpts(w, { session: SID2 }))), 'scope-session-mismatch') // 연결은 예전 세션 범위
   w.setTarget(SID); const r2 = w.request(ID2); w.link(r2); assert.strictEqual(refused(() => TS.prepare(seedOpts(w))), 'scope-link-ambiguous')
+  fs.unlinkSync(path.join(w.appr, 'links', ID2 + '.json'))
+  // 2200: 원장 상태 — 정지·이미 착수(fired)·실제 세션 불일치는 서명이 유효해도 거부
+  const sp = path.join(LA.apaths(w.base).stops, ID1 + '.json'); fs.mkdirSync(path.dirname(sp), { recursive: true }); fs.writeFileSync(sp, JSON.stringify({ reason: 'x' }))
+  assert.strictEqual(refused(() => TS.prepare(seedOpts(w))), 'successor-stopped'); fs.unlinkSync(sp)
+  w.clear(SID2); assert.strictEqual(refused(() => TS.prepare(seedOpts(w))), 'live-session-mismatch')
   const w3 = world(); w3.full(ID1); assert.strictEqual(refused(() => TS.prepare(seedOpts(w3, { trust: { key: w.kp.publicKey, fpr: w.fpr } }))), 'scope-no-valid-link') // 다른 키 서명 연결 = 범위 아님
   // CLI: 거부 시 표준출력 0 · exit 1
   const out = []; const err = []
@@ -311,9 +316,10 @@ test('2152 정상 입력: 생성 문장만 통과 → 같은 조정기에서 선
   const p = TS.prepare(seedOpts(w)); assert.strictEqual(p.ok, true); assert.strictEqual(p.scope.successor_request_id, ID1)
   assert.strictEqual(TS.MARKER_RE.test(p.text), false); assert.strictEqual(TS.prepare(seedOpts(w, { candidate: p.text })).ok, true)
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mcseed-')), 'seed.txt'); fs.writeFileSync(f, p.text)
-  const out = []; assert.strictEqual(TS.main(['--task', PRE, '--head', COMMIT, '--session', SID, '--base', w.base, '--approval-dir', w.appr, '--trust-key', w.trustKey, '--trust-fpr', w.fpr, '--repo', REPO, '--check', f], { out: (x) => out.push(x), err: (x) => out.push(x), now: w.nowMs }), 0)
+  const out = []; assert.strictEqual(TS.main(['--task', PRE, '--head', COMMIT, '--session', SID, '--base', w.base, '--approval-dir', w.appr, '--trust-key', w.trustKey, '--trust-fpr', w.fpr, '--repo', REPO, '--sessions-dir', w.sessions, '--proc-dir', w.proc, '--check', f], { out: (x) => out.push(x), err: (x) => out.push(x), now: w.nowMs }), 0)
   assert.deepStrictEqual(out, ['SEED-OK ' + ID1])
   w.owner(p.text); w.tool('Bash'); w.end(`MAIA-TASK-END ${PRE} ${COMMIT}`); w.tick(C.LIMITS.QUIET_MS + 1000)
   await s.tick(); assert.strictEqual(w.sent.length, 1); assert.deepStrictEqual(w.stops(), {})
   await s.tick(); assert.strictEqual(w.sent.length, 1)
+  assert.strictEqual(refused(() => TS.prepare(seedOpts(w))), 'successor-dispatched') // 2200: 이미 발송된 범위로 시작 문장 재생성 0
 })

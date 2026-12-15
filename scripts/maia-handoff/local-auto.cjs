@@ -253,4 +253,4 @@ function reposFromEnv(v) {
   return out
 }
 
-module.exports = { LINK2_SCHEMA, LINK2_FIELDS, PRED_KINDS, predecessorPass, batchReport, ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, firstToolStart, recordToolStarts, localAutoTick, reposFromEnv }
+module.exports = { touchedPaths, LINK2_SCHEMA, LINK2_FIELDS, PRED_KINDS, predecessorPass, batchReport, ENABLE_ENV, REPOS_ENV, LINK_SCHEMA, LINK_FIELDS, TOOL_START_SCHEMA, LIMITS, linkPayload, linkSha, linksDir, apaths, readLink, predecessorEnd, linkedSelect, firstToolStart, recordToolStarts, localAutoTick, reposFromEnv }

@@ -7,6 +7,9 @@
 // 실패(입력 전, exit 1): 입력 형식 무효 · 커밋이 허용 저장소에 없음 · 문장에 완성된 완료 표지 · 발송 대상 세션 ≠ 지정 세션
 //   · 이 작업 ID 를 선행으로 하는 유효 서명 연결(turn-end)이 정확히 1건이 아님 · 그 연결의 세션 ≠ 지정 세션 · 검사할 문장 ≠ 생성 문장.
 const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const L = require('./live-runner.cjs')
 const H = require('./visible-handoff.cjs')
 const C = require('./channel-delivery.cjs')
 const B = require('./handoff-bus.cjs')
@@ -57,7 +60,32 @@ function checkScope(o) {
   const k = mine[0]
   if (k.schema === LA.LINK2_SCHEMA && k.predecessor_kind !== 'turn-end') fail('scope-not-turn-end')
   if (k.session_id !== o.session) fail('scope-session-mismatch')
+  checkState(o, k.successor_request_id)
+  checkLive(o)
   return { successor_request_id: k.successor_request_id, link_sha: LA.linkSha(k) }
+}
+
+// MC-PREFLIGHT-CLOSED-2200: 후속 요청이 아직 손대지 않은 대기(pending)일 때만. 판정은 조정기 원장 그대로 재사용(쓰기 0):
+//   영구 정지 표지(L.stopMarker: kill·HALT·fail-hold) · batchReport 상태(stopped·completed·held·dispatched·expired·invalid)
+//   · linkedSelect 와 같은 착수 흔적(fired + touchedPaths: reserved·claims·sent·starts·holds). 판정 불가(probe null) = 불명 → 거부.
+function checkState(o, id) {
+  const ap = LA.apaths(o.base)
+  const probes = [path.join(ap.stops, id + '.json'), path.join(ap.fired, id + '.json'), ...LA.touchedPaths(o.base, id)].map(L.probe)
+  if (probes.includes(null)) fail('successor-state-unknown')
+  const rep = LA.batchReport({ base: o.base, approvalDir: o.approvalDir, trust: o.trust, now: () => o.nowMs })
+  if (rep.permanent_stop) fail('permanent-stop:' + rep.permanent_stop)
+  if (rep.error) fail('successor-state-unknown')
+  const row = rep.links.find((x) => x.request_id === id)
+  if (!row) fail('successor-state-unknown')
+  if (row.state !== 'pending') fail('successor-' + row.state)
+  if (probes.includes(true)) fail('successor-already-touched')
+}
+// 실제 세션(읽기 전용): 조정기 발송 전 판정과 같은 liveNamed — 살아 있는 MC_DESKTOP 이 정확히 하나이고 그 세션 = 지정 세션.
+//   채널 서버의 부모 프로세스 대조(parent-*)는 발송 순간 채널 서버만 할 수 있다 → 여기서 하지 않고 기존 발송 probe 가 그대로 강제한다.
+function checkLive(o) {
+  const live = C.liveNamed(o.sessionsDir, o.procDir, 'MC_DESKTOP')
+  if (!live) fail('live-session-unknown')
+  if (live.length !== 1 || live[0].session_id !== o.session) fail('live-session-mismatch')
 }
 
 // 시작 문장 준비: 범위 대조 → 생성 → (주어진 경우) 검사할 문장이 생성 문장과 바이트 동일한지.
@@ -85,7 +113,7 @@ function main(argv, io) {
     for (const k of ['task', 'head', 'session', 'base', 'approval-dir', 'trust-key', 'trust-fpr']) if (!a[k]) fail('usage')
     const tr = C.loadTrust(a['trust-key'], a['trust-fpr'], a.base, a['approval-dir'])
     if (tr.err) fail(tr.err)
-    const o = { task: a.task, head: a.head, session: a.session, base: a.base, approvalDir: a['approval-dir'], trust: tr.trust, repos: a.repos, nowMs: (io.now || Date.now)() } // io.now = 시험 주입(CLI 는 실제 시계)
+    const o = { task: a.task, head: a.head, session: a.session, base: a.base, approvalDir: a['approval-dir'], trust: tr.trust, repos: a.repos, sessionsDir: a['sessions-dir'] || path.join(os.homedir(), '.claude', 'sessions'), procDir: a['proc-dir'] || RP.procDir, nowMs: (io.now || Date.now)() } // io.now = 시험 주입(CLI 는 실제 시계)
     if (a.check) { try { o.candidate = fs.readFileSync(a.check, 'utf8') } catch (e) { fail('check-unreadable') } }
     const r = prepare(o)
     io.out(a.check ? 'SEED-OK ' + r.scope.successor_request_id : r.text)
