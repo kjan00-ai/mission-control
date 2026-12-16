@@ -37,7 +37,7 @@ function replaceAtomic(file, raw) {
 function createIssuer(o) {
   const now = o.now || Date.now; const P = exPaths(o.ex)
   const ep = o.ledger.pubEpoch(); if (!ep.ok) return { reason: 'pub-epoch-failed:' + ep.reason }
-  let pubN = 0; let lastAt = -Infinity
+  let pubN = 0; let lastAt = -Infinity; let lastSeq = -1
 
   function publishState() {
     const t = now(); if (t < lastAt) return { ok: false, reason: 'clock-rollback' } // 시계 후퇴 = 게시 중단(§2.5A-B3)
@@ -45,8 +45,10 @@ function createIssuer(o) {
     pubN++
     const s = PM.signState({ project: o.project, ledger_seq: v.ledger_seq, pub_n: pubN, ledger_head: v.ledger_head, rev_seq: v.rev_seq, rev_head: v.rev_head, halted: v.halted ? 'yes' : 'no', active: v.active, at: iso(t), next_by: iso(t + LIMITS.STATE_MS) }, o.subPriv)
     try { replaceAtomic(path.join(P.state, o.project + '.json'), X.toJson(PM.S_FIELDS, s)) } catch (e) { return { ok: false, reason: 'state-unwritable' } }
-    lastAt = t; return { ok: true, ledger_seq: v.ledger_seq, pub_n: pubN }
+    lastAt = t; lastSeq = v.ledger_seq; return { ok: true, ledger_seq: v.ledger_seq, pub_n: pubN }
   }
+  // 게시되지 않은 원장 변경이 있는가(해제 기록 후 게시 실패 → 다음 주기 재시도, 코드 L2). 재시작 직후는 lastSeq=-1 이라 늘 참.
+  function pending() { const v = o.ledger.stateView(); return !v.ok || v.ledger_seq > lastSeq }
 
   // 요청 1건: approval = 관리기가 서명해 둔 승인(raw 아님, 객체) — approved_at·expires_at·signal_id 의 출처.
   //   반환 { ok, permit_id } | { reason }(거부는 원장에 아무것도 쓰지 않거나 ledger 가 정한 기록만).
@@ -80,7 +82,7 @@ function createIssuer(o) {
     return fs.existsSync(path.join(P.permits, taskId + '.json')) ? { published: true } : { published: false }
   }
 
-  return { publishState, handleRequest, permitUnpublished, paths: P }
+  return { publishState, pending, handleRequest, permitUnpublished, paths: P }
 }
 
 module.exports = { createIssuer, exPaths, publishExclusive, replaceAtomic, REQ_FIELDS, LIMITS }

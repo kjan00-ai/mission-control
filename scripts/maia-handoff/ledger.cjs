@@ -139,7 +139,7 @@ function replay(lines, now) {
           t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason
           if (f.approval_sha) t.approval_sha = f.approval_sha
           if (f.end_uuid) t.end_uuid = f.end_uuid
-          if (f.to === 'fired') { t.postFire = true; t.session_id = f.session_id; t.permit_id = f.permit_id; t.notAfter = Date.parse(f.not_after) }
+          if (f.to === 'fired') { t.postFire = true; t.firedAt = Date.parse(x.at); t.session_id = f.session_id; t.permit_id = f.permit_id; t.notAfter = Date.parse(f.not_after) }
         }
         if (f.halt) halted = String(f.halt) || 'halt'; break
       // §2.5A-G: 해제는 작업 상태 전이가 아닌 별도 이벤트(종결 뒤 전이 금지와 무관). 중복 줄은 플래그라 무해.

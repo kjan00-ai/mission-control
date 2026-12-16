@@ -67,3 +67,8 @@ test('미게시 판정(§2.5A-G(d)①)은 ACL 확인 전 사용 불가, 이후 �
   assert.strictEqual(is.permitUnpublished(s.ID).reason, 'acl-unverified'); assert.strictEqual(is.permitUnpublished(s.ID, true).published, false)
   assert.ok(is.handleRequest(s.req(), s.ap, 'D').ok); assert.strictEqual(is.permitUnpublished(s.ID, true).published, true)
 })
+test('pending: 게시 뒤 원장이 바뀌면 참, 다시 게시하면 거짓(해제 게시 재시도용)', () => {
+  const s = setup(); const is = s.mk(); assert.strictEqual(is.pending(), true) // 시작 직후(아직 게시 없음)
+  assert.ok(is.publishState().ok); assert.strictEqual(is.pending(), false)
+  assert.ok(s.ledger.pubEpoch().ok); assert.strictEqual(is.pending(), true); assert.ok(is.publishState().ok); assert.strictEqual(is.pending(), false)
+})
