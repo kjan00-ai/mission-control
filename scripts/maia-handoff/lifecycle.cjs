@@ -15,6 +15,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
+const LF = require('./lockfile.cjs')
 
 const SCHEMA = 'maia.lifecycle.v1'
 const RECEIPT_SCHEMA = 'maia.lifecycle.receipt.v1'
@@ -319,17 +320,8 @@ const sdir = (o, n) => path.join(o.stateDir, n)
 function ensure(o) { for (const n of ['items', 'sessions']) fs.mkdirSync(sdir(o, n), { recursive: true, mode: 0o700 }) }
 const itemKey = (it) => `${it.project}|${it.session_id}|${it.prompt_uuid}`
 const itemFile = (o, key) => path.join(sdir(o, 'items'), sha(key).slice(0, 32) + '.json')
-function acquireLock(o) {
-  const f = sdir(o, 'lifecycle.lock')
-  for (let i = 0; i < 2; i++) {
-    try { const fd = fs.openSync(f, 'wx', 0o600); fs.writeSync(fd, JSON.stringify({ pid: process.pid, start: procStart(process.pid) })); fs.closeSync(fd); return () => { try { fs.unlinkSync(f) } catch (e) {} } } catch (e) { if (e.code !== 'EEXIST') throw e }
-    let h = null; try { h = JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) {}
-    if (h && Number.isInteger(h.pid) && pidAlive(h.pid) && (h.start == null || procStart(h.pid) === String(h.start))) return null
-    try { fs.renameSync(f, `${f}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`) } catch (e) {}
-  }
-  return null
-}
-function pidAlive(pid) { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+// 잠금: 공용 lockfile.cjs(내용 완전한 잠금만 보임 + 회수 직렬화 + 내 잠금만 해제). 2026-12-17 경합 2종 재현·수정.
+function acquireLock(o) { return LF.acquire(sdir(o, 'lifecycle.lock')) }
 function procStart(pid) { try { const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return s.slice(s.lastIndexOf(')') + 2).split(' ')[19] || null } catch (e) { return null } }
 
 // 파일 정체성: 장치·inode·크기·머리 해시·체크포인트 크기까지의 꼬리 해시(잘림·교체·재작성 판별)
@@ -560,7 +552,7 @@ function makeReceipt(f, text, nowMs) {
   return { schema: RECEIPT_SCHEMA, task_id: f.task, session_id: f.session, mode: f.mode, transport: f.transport, prompt_sha: sha(text), sent_at: iso(nowMs) }
 }
 
-module.exports = { makeLinkVerifier, winLivenessOf, winHostPorts, SCHEMA, RECEIPT_SCHEMA, ENABLE_ENV, LIMITS, classifyPrompt, judgeTurn, deriveSession, completionOf, provenanceOf, readReceipts, queuePaths, l2Of, nextOf, phaseOf, fileIdentity, fileChange, livenessOf, tick, status, makeReceipt, itemKey }
+module.exports = { acquireLock, makeLinkVerifier, winLivenessOf, winHostPorts, SCHEMA, RECEIPT_SCHEMA, ENABLE_ENV, LIMITS, classifyPrompt, judgeTurn, deriveSession, completionOf, provenanceOf, readReceipts, queuePaths, l2Of, nextOf, phaseOf, fileIdentity, fileChange, livenessOf, tick, status, makeReceipt, itemKey }
 
 // ---------------- CLI ----------------
 // tick   : MAIA_LIFECYCLE_ENABLE=1 node lifecycle.cjs tick --state-dir D --tx-dir D --session SID [--session SID2] [--project MC] [--cwd C] [--win-stop-bridge]

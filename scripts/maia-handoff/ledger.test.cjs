@@ -257,11 +257,18 @@ test('L2 회귀: 생존 판정 — 죽음이 확인될 때만 false', () => {
   if (process.platform === 'linux') { assert.strictEqual(LG.defaultAlive(process.pid, LG.procStart(process.pid)), true); assert.strictEqual(LG.defaultAlive(process.pid, 'other-start'), false) }
   else assert.strictEqual(LG.defaultAlive(process.pid, 'x'), true)
 })
-test('L2 회귀: 회수 도중 죽은 회수자의 회수 파일은 치우고 다음 시도에 회수', () => {
+test('L2 회귀(2026-12-17 r2 로 바뀜): 회수 도중 죽은 회수자의 회수 파일은 자동으로 지우지 않고 recover-stuck, 대표님 명령으로 확인한 내용만 치운다', () => {
   const d = tmp(); fs.mkdirSync(d, { recursive: true })
   fs.writeFileSync(path.join(d, 'ledger.lock'), JSON.stringify({ pid: 999998, start: 'a' })); fs.writeFileSync(path.join(d, 'ledger.lock.recover'), JSON.stringify({ pid: 999997, start: 'b' }))
   const L = LG.openLedger(d, { now: () => T0, alive: () => false })
-  assert.strictEqual(L.reserve(q()).reason, 'locked'); assert.ok(!fs.existsSync(path.join(d, 'ledger.lock.recover')))
+  assert.strictEqual(L.reserve(q()).reason, 'recover-stuck'); assert.ok(fs.existsSync(path.join(d, 'ledger.lock.recover')))
+  assert.strictEqual(L.reserve(q()).reason, 'recover-stuck') // 반복해도 스스로 풀리지 않는다
+  assert.strictEqual(LG.clearStuckRecover(d, { pid: 999997, start: 'x' }, () => false).reason, 'recover-not-as-confirmed') // 확인한 내용과 다르면 안 지움
+  assert.strictEqual(LG.clearStuckRecover(d, { pid: 999997, start: 'b' }, () => true).reason, 'recover-not-as-confirmed') // 살아있으면 안 지움
+  fs.writeFileSync(path.join(d, 'ledger.lock.recover.clear'), '{}'); assert.strictEqual(LG.clearStuckRecover(d, { pid: 999997, start: 'b' }, () => false).reason, 'clear-busy') // 해제 명령끼리 직렬화
+  fs.unlinkSync(path.join(d, 'ledger.lock.recover.clear'))
+  assert.strictEqual(LG.clearStuckRecover(d, { pid: 999997, start: 'b' }, () => false).ok, true)
+  assert.ok(!fs.existsSync(path.join(d, 'ledger.lock')) && !fs.existsSync(path.join(d, 'ledger.lock.recover'))) // 죽은 본 잠금까지 치워 회수 경로 자체가 없다
   assert.strictEqual(L.reserve(q()).ok, true)
 })
 test('L2 회귀: 잠금 해제 실패는 보고되고 같은 관리기는 계속 진행', () => {

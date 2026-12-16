@@ -419,3 +419,16 @@ test('Windows 생존을 tick 에 연결: off = interrupted-session-off, unknown 
   assert.strictEqual(item(LC.tick(opts(d, [sid], w(() => [])), late), 'T-WIN').phase, 'interrupted-session-off')
   assert.strictEqual(item(LC.tick(opts(d, [sid], w(() => null)), late), 'T-WIN').phase, 'stale')
 })
+
+// 잠금 경합 회귀(2026-12-17, wake-sender 와 같은 결함): 잠금은 내용이 완전한 상태로만 보인다.
+test('잠금: 빈 잠금이 보이는 순간이 없다(link 로만 생성), 살아있는 보유자는 막는다', () => {
+  const sd = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-lk-')); fs.mkdirSync(path.join(sd, 'items'), { recursive: true })
+  const realOpen = fs.openSync
+  fs.openSync = (f, fl, m) => { if (String(f).endsWith('lifecycle.lock') && fl === 'wx') throw new Error('lock-created-empty'); return realOpen(f, fl, m) }
+  try {
+    const rel = LC.acquireLock({ stateDir: sd }); assert.ok(rel)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(sd, 'lifecycle.lock'), 'utf8')).pid, process.pid)
+    assert.equal(LC.acquireLock({ stateDir: sd }), null)
+    rel(); assert.deepEqual(fs.readdirSync(sd).filter((n) => n.includes('lock')), [])
+  } finally { fs.openSync = realOpen }
+})

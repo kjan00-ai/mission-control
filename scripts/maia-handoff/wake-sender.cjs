@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MAIA-WAKE 실제 송신부 [MC-WAKE-1511] — 기본 OFF.
+// MAIA-WAKE 실제 송신부 [MC-WAKE-1511] — 기본 OFF. (U26) 프로젝트 MC·BC·SF — o.project / --project.
 // 흐름: handoff-bus 의 실제(live·synthetic=false) MC TASK_COMPLETED + 저장소 커밋 독립 검증
 //       → 내구성 로컬 outbox(ID·시각만) → 단일 잠금 아래 drain → wake-adapter.sendWake(멱등·원격 대조·1회 재시도·TTL)
 //       → 기존 gh 인증으로 고정 PR 에 `MAIA-WAKE v1 <MC-TASK_COMPLETED-16hex> <UTC>` 한 줄.
@@ -11,6 +11,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
+const LF = require('./lockfile.cjs')
 const { spawnSync } = require('child_process')
 const B = require('./handoff-bus.cjs')
 const W = require('./wake-adapter.cjs')
@@ -18,21 +19,26 @@ const W = require('./wake-adapter.cjs')
 const TARGET = Object.freeze({ host: 'github.com', repo: 'kjan00-ai/maia-wake', pr: 1, author: 'kjan00-ai' })
 const ENABLE_ENV = 'MAIA_WAKE_ENABLE'
 const OUTBOX_ENV = 'MAIA_WAKE_OUTBOX'
-const PROJECT = 'MC'
+// U26(사양 §4): 프로젝트별 송신 일반화 — MC·BC·SF. 기본 MC(현행 그대로). 프로젝트마다 outbox·원장·발행량이 따로다(같은 PR 공유).
+const PROJECTS = Object.freeze(['MC', 'BC', 'SF'])
+const projectOf = (o) => { const p = (o && o.project) || 'MC'; if (!PROJECTS.includes(p)) throw new Error('project-unknown'); return p }
 const RATE_PER_HOUR = 6
 const GH_TIMEOUT_MS = 30000
 const OUTBOX_SCHEMA = 'maia.wake.outbox.v1'
-const ID_RE = /^MC-TASK_COMPLETED-[0-9a-f]{16}$/
+const idRe = (p) => new RegExp('^' + p + '-TASK_COMPLETED-[0-9a-f]{16}$')
+const fileRe = (p) => new RegExp('^' + p + '-TASK_COMPLETED-[0-9a-f]{16}\\.json$')
 
 const enabled = (env) => (env || process.env)[ENABLE_ENV] === '1'
-function outboxDir(o) { return path.resolve(o.outbox || process.env[OUTBOX_ENV] || path.join(os.homedir(), '.maia', 'wake-outbox')) }
+// 기본 outbox: MC = ~/.maia/wake-outbox(현행 경로 유지), 그 밖 = ~/.maia/wake-outbox-<p>. 환경변수는 MC 에만(다른 프로젝트가 MC 큐로 조용히 붙지 않게).
+function outboxDir(o) { const p = projectOf(o); return path.resolve(o.outbox || (p === 'MC' ? process.env[OUTBOX_ENV] : null) || path.join(os.homedir(), '.maia', p === 'MC' ? 'wake-outbox' : 'wake-outbox-' + p.toLowerCase())) }
 const sub = (o, n) => path.join(outboxDir(o), n)
 function ensureDirs(o) { for (const n of ['pending', 'ledger', 'done', 'blocked', 'expired']) fs.mkdirSync(sub(o, n), { recursive: true, mode: 0o700 }); fs.chmodSync(outboxDir(o), 0o700) }
 const cfgFor = (id) => W.pilotConfig({ repo: TARGET.repo, pr: TARGET.pr, author: TARGET.author, expectedEventId: id })
 
 // ---------------- 원천: 검증된 실제 완료 기록 ----------------
 function verifiedCompletions(o) {
-  const { events, rejected } = B.loadEvents(o.handoffRoot, 'live', PROJECT)
+  const P = projectOf(o); const ID_RE = idRe(P)
+  const { events, rejected } = B.loadEvents(o.handoffRoot, 'live', P)
   const out = []; const skipped = []
   for (const e of events) {
     if (e.kind !== 'TASK_COMPLETED') continue
@@ -57,25 +63,10 @@ function scan(o, nowMs) {
 }
 
 // ---------------- 단일 잠금(동시 실행 차단) ----------------
-function pidAlive(pid) { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
 // 프로세스 시작 시각(/proc/<pid>/stat 22번째 칸): pid 재사용을 '살아있는 보유자'로 오인하지 않게 함께 기록한다.
-function procStart(pid) { try { const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return s.slice(s.lastIndexOf(')') + 2).split(' ')[19] || null } catch (e) { return null } }
-function holderAlive(raw) {
-  let h = null; try { h = JSON.parse(raw) } catch (e) {}
-  if (h && Number.isInteger(h.pid) && h.pid > 0) return pidAlive(h.pid) && (h.start == null || procStart(h.pid) === String(h.start))
-  const pid = parseInt(raw, 10); return Number.isInteger(pid) && pid > 0 && pidAlive(pid) // 예전 형식(pid 만)
-}
-// 잠금: 독점 생성(O_EXCL) + {pid, start} + fsync. 보유자가 살아있으면 busy, 죽었거나 pid 가 재사용됐으면 rename 으로 한 명만 인수.
-function acquireLock(o, name) {
-  const f = sub(o, name || 'drain.lock')
-  for (let i = 0; i < 2; i++) {
-    try { const fd = fs.openSync(f, 'wx', 0o600); fs.writeSync(fd, JSON.stringify({ pid: process.pid, start: procStart(process.pid) })); fs.fsyncSync(fd); fs.closeSync(fd); return () => { try { fs.unlinkSync(f) } catch (e) {} } } catch (e) { if (e.code !== 'EEXIST') throw e }
-    let raw = ''; try { raw = fs.readFileSync(f, 'utf8') } catch (e) { continue }
-    if (holderAlive(raw)) return null
-    try { fs.renameSync(f, `${f}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`) } catch (e) {}
-  }
-  return null
-}
+const procStart = LF.procStart
+// 잠금: 공용 lockfile.cjs(내용 완전한 잠금만 보임 + 회수 직렬화 + 내 잠금만 해제). 2026-12-17 경합 2종 재현·수정.
+function acquireLock(o, name) { return LF.acquire(sub(o, name || 'drain.lock')) }
 
 // ---------------- gh 전송(기존 인증 재사용, 셸 없음) ----------------
 const SAFE_ENV_DROP = ['GH_HOST', 'GH_REPO', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_DEBUG', 'DEBUG']
@@ -124,7 +115,7 @@ function writeLedgerRec(o, id, rec) {
 }
 function publishedLastHour(o, nowMs) {
   let n = 0
-  for (const f of fs.readdirSync(sub(o, 'ledger')).filter(x => /^MC-TASK_COMPLETED-[0-9a-f]{16}\.json$/.test(x))) {
+  for (const f of fs.readdirSync(sub(o, 'ledger')).filter(x => fileRe(projectOf(o)).test(x))) {
     try { const r = JSON.parse(fs.readFileSync(path.join(sub(o, 'ledger'), f), 'utf8')); if (r.status === 'published' && r.published_at && nowMs - Date.parse(r.published_at) < 3600e3) n++ } catch (e) {}
   }
   return n
@@ -137,7 +128,7 @@ function drain(o, nowMs, deps) {
   const release = acquireLock(o)
   if (!release) return { status: 'busy', results: [] }
   try {
-    const pending = fs.readdirSync(sub(o, 'pending')).filter(n => /^MC-TASK_COMPLETED-[0-9a-f]{16}\.json$/.test(n)).sort()
+    const pending = fs.readdirSync(sub(o, 'pending')).filter(n => fileRe(projectOf(o)).test(n)).sort()
     if (!pending.length) return { status: 'idle', results: [] }
     const byId = new Map(verifiedCompletions(o).events.map(e => [e.event_id, e]))
     const live = enabled(env)
@@ -182,21 +173,21 @@ function status(o) {
   const ls = (n) => fs.readdirSync(sub(o, n)).filter(x => x.endsWith('.json')).map(x => x.slice(0, -5)).sort()
   const ledger = {}
   for (const id of ls('ledger')) { const r = W.readLedger(sub(o, 'ledger'), id); ledger[id] = r && { status: r.status, attempts: r.attempts, comment_id: r.comment_id || null, published_at: r.published_at || null } }
-  return { enabled: enabled(), halted: fs.existsSync(sub(o, 'HALT')), outbox: outboxDir(o), target: TARGET, pending: ls('pending'), done: ls('done'), blocked: ls('blocked'), expired: ls('expired'), ledger }
+  return { project: projectOf(o), enabled: enabled(), halted: fs.existsSync(sub(o, 'HALT')), outbox: outboxDir(o), target: TARGET, pending: ls('pending'), done: ls('done'), blocked: ls('blocked'), expired: ls('expired'), ledger }
 }
 
-module.exports = { procStart, sub, ensureDirs, TARGET, ENABLE_ENV, OUTBOX_ENV, RATE_PER_HOUR, enabled, outboxDir, verifiedCompletions, scan, drain, status, acquireLock, verifyTarget, makeTransport }
+module.exports = { PROJECTS, procStart, sub, ensureDirs, TARGET, ENABLE_ENV, OUTBOX_ENV, RATE_PER_HOUR, enabled, outboxDir, verifiedCompletions, scan, drain, status, acquireLock, verifyTarget, makeTransport }
 
 if (require.main === module) {
   const a = process.argv.slice(2); const cmd = a[0]
   const opt = (k) => { const i = a.indexOf(k); return i > 0 ? a[i + 1] : undefined }
-  const o = { repoDir: path.resolve(opt('--repo-dir') || path.join(__dirname, '..', '..')), handoffRoot: opt('--handoff-root'), outbox: opt('--outbox') }
+  const o = { project: opt('--project') || 'MC', repoDir: path.resolve(opt('--repo-dir') || path.join(__dirname, '..', '..')), handoffRoot: opt('--handoff-root'), outbox: opt('--outbox') }
   const now = Date.now()
   let out
   if (cmd === 'scan') out = scan(o, now)
   else if (cmd === 'drain') out = drain(o, now)
   else if (cmd === 'run') out = { scan: scan(o, now), drain: drain(o, now) }
   else if (cmd === 'status') out = status(o)
-  else { process.stderr.write('usage: wake-sender.cjs scan|drain|run|status [--repo-dir D] [--handoff-root R] [--outbox O]\n'); process.exit(2) }
+  else { process.stderr.write('usage: wake-sender.cjs scan|drain|run|status [--project MC|BC|SF] [--repo-dir D] [--handoff-root R] [--outbox O]\n'); process.exit(2) }
   process.stdout.write(JSON.stringify(out, null, 1) + '\n')
 }

@@ -103,8 +103,9 @@ function acquire(dir, me, alive) {
   if (!cur || cur.bad) return no('locked') // 내용 없는 잠금 = 쓰는 중일 수 있음 → 다음 시도
   // 회수: 회수용 배타 파일 아래에서만, 다시 읽어 같은 죽은 소유자일 때만
   try { writeExcl(p.recover, me) } catch (e) {
-    // 회수 도중 죽은 회수자가 남긴 회수 파일: 그 소유자가 죽은 것이 확인되면 치우고 다음 시도에 맡긴다
-    const rc = readLock(p.recover); if (rc && !rc.bad && !alive(rc.pid, rc.start)) try { fs.unlinkSync(p.recover) } catch (e2) { /* 경합 */ }
+    // 회수 도중 죽은 회수자가 남긴 회수 파일은 자동으로 지우지 않는다(lockfile.cjs 5 와 같은 이유 — 2026-12-17 코드 L2 r2 재현: 자동 삭제는 회수를 둘로 갈라 이중 기록자를 만든다).
+    // 막힘은 'recover-stuck' 으로 보고하고, 대표님이 확인 후 clearStuckRecover 로만 치운다. 이중 기록자(해시 체인 분기)는 되돌릴 수 없지만 막힘은 되돌릴 수 있다.
+    const rc = readLock(p.recover); if (rc && !rc.bad && !alive(rc.pid, rc.start)) return no('recover-stuck')
     return no('locked')
   }
   try {
@@ -113,6 +114,20 @@ function acquire(dir, me, alive) {
     fs.unlinkSync(p.lock); writeExcl(p.lock, me)
     return { ok: true, recovered: cur }
   } catch (e) { return no('locked') } finally { try { fs.unlinkSync(p.recover) } catch (e) { /* 이미 없음 */ } }
+}
+// 대표님 명령 전용 막힘 해제(lockfile.cjs clearStuckRecover 와 같은 순서 — 해제 명령 직렬화 → 회수 파일 재확인 → 죽은 본 잠금 먼저 → 회수 파일).
+function clearStuckRecover(dir, expect, alive) {
+  alive = alive || defaultAlive
+  const p = P(dir); const cf = p.recover + '.clear'
+  try { writeExcl(cf, { pid: process.pid, start: procStart(process.pid) }) } catch (e) { return { ok: false, reason: e.code === 'EEXIST' ? 'clear-busy' : 'clear-io' } }
+  try {
+    const rc = readLock(p.recover)
+    if (!rc || rc.bad || rc.pid !== expect.pid || String(rc.start) !== String(expect.start) || alive(rc.pid, rc.start)) return { ok: false, reason: 'recover-not-as-confirmed' }
+    const cur = readLock(p.lock)
+    if (cur && cur.bad) return { ok: false, reason: 'main-lock-unreadable' }
+    if (cur && !alive(cur.pid, cur.start)) fs.unlinkSync(p.lock)
+    fs.unlinkSync(p.recover); return { ok: true }
+  } catch (e) { return { ok: false, reason: 'clear-io' } } finally { try { fs.unlinkSync(cf) } catch (e) { /* 이미 없음 */ } }
 }
 function release(dir, me) {
   const p = P(dir); const cur = readLock(p.lock)
@@ -353,4 +368,4 @@ function openLedger(dir, opts) {
   }
 }
 
-module.exports = { openLedger, load, replay, lineSha, LIMITS, NEXT, TERMINAL, GENESIS, procStart, defaultAlive, P }
+module.exports = { clearStuckRecover, openLedger, load, replay, lineSha, LIMITS, NEXT, TERMINAL, GENESIS, procStart, defaultAlive, P }

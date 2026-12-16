@@ -1,6 +1,6 @@
 'use strict'
 // MAIA-A4 WSL→Windows 인계(inbox.cjs, 사양 §3.1·U12) 표적 변이. 실행: node scripts/maia-handoff/mutation/mutate-inbox.cjs scripts/maia-handoff
-// 방식: 사본 → 한 곳 치환 → release.test.cjs → 실패면 검출. 대조군 실패면 중단.
+// 방식: 사본 → 한 곳 치환 → inbox.test.cjs → 실패면 검출. 대조군 실패면 중단.
 // 기대값(2026-12-17): 검출 30/30(코드 L2 r1 반영 8종 포함, 생존 "거부 사유 해시 생략"을 시험으로 고정).
 const fs = require('fs'), path = require('path'), os = require('os'), { spawnSync } = require('child_process')
 const SRC = path.resolve(process.argv[2]); const F = 'inbox.cjs'

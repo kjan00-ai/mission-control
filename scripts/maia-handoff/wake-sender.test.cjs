@@ -227,3 +227,35 @@ test('정적: 셸 미사용·gh 만 호출·대상 상수 고정·환경으로 �
   assert.ok(!/process\.env\[[^\]]*(REPO|PR|TARGET|AUTHOR)/i.test(src))
   assert.deepEqual({ ...S.TARGET }, { host: 'github.com', repo: 'kjan00-ai/maia-wake', pr: 1, author: 'kjan00-ai' })
 })
+
+// U26(사양 §4): 프로젝트별 일반화 — BC·SF 는 자기 기록만, 자기 outbox, MC 큐와 섞이지 않는다.
+test('U26 프로젝트 일반화: BC 는 BC 완료만 큐에 넣고 MC 기록·큐와 분리, 모르는 프로젝트 거부', () => {
+  const { o, ev, r, root } = world()
+  const bc = B.promoteCompletion({ project: 'BC', session_id: 's-bc', task_id: 'BC-T1', synthetic: false, commit: r.sha, evidence: ['ok'], at: AT }, r.dir).event
+  assert.equal(B.writeEvent(root, 'live', bc).status, 'written')
+  const ob = path.join(tmp('wsend-bc-'), 'ob'); const oBC = { ...o, project: 'BC', outbox: ob }
+  assert.deepEqual(S.scan(oBC, NOW).enqueued, [bc.event_id]) // MC 완료는 BC 큐로 오지 않는다
+  assert.deepEqual(S.scan(o, NOW).enqueued, [ev.event_id]) // MC 는 기존 그대로
+  const d = S.drain(oBC, NOW, { env: {} }); assert.equal(d.status, 'dry-run'); assert.deepEqual(d.results.map(x => x.event_id), [bc.event_id])
+  assert.match(d.results[0].would_send, /^MAIA-WAKE v1 BC-TASK_COMPLETED-[0-9a-f]{16} /)
+  fs.writeFileSync(path.join(ob, 'pending', ev.event_id + '.json'), '{}') // MC 파일이 BC 큐에 끼어도 처리 대상이 아니다
+  assert.deepEqual(S.drain(oBC, NOW, { env: {} }).results.map(x => x.event_id), [bc.event_id])
+  assert.equal(S.status(oBC).project, 'BC')
+  assert.throws(() => S.scan({ ...o, project: 'XX' }, NOW), /project-unknown/)
+  const saved = process.env[S.OUTBOX_ENV]; process.env[S.OUTBOX_ENV] = '/tmp/should-not-be-used'
+  try { assert.match(S.outboxDir({ project: 'SF' }), /[\\/]\.maia[\\/]wake-outbox-sf$/); assert.equal(S.outboxDir({}), '/tmp/should-not-be-used') } finally { if (saved === undefined) delete process.env[S.OUTBOX_ENV]; else process.env[S.OUTBOX_ENV] = saved }
+})
+
+// 잠금 경합 회귀(2026-12-17 재현: 배타 생성 후 내용 쓰기 사이에 다른 프로세스가 빈 잠금을 치우고 둘 다 전송).
+test('잠금: 보이는 순간 이미 내용이 완전하다(link 로만 생성), 임시 파일 남지 않음', () => {
+  const o = { outbox: path.join(tmp('wsend-lk-'), 'ob') }; S.ensureDirs(o)
+  const seen = []; const realLink = fs.linkSync; const realOpen = fs.openSync
+  fs.linkSync = (a, b) => { seen.push(JSON.parse(fs.readFileSync(a, 'utf8'))); return realLink(a, b) }
+  fs.openSync = (f, fl, m) => { if (String(f).endsWith('drain.lock') && fl === 'wx') throw new Error('lock-created-empty'); return realOpen(f, fl, m) }
+  try {
+    const rel = S.acquireLock(o); assert.ok(rel); assert.equal(seen.length, 1); assert.equal(seen[0].pid, process.pid)
+    assert.equal(S.acquireLock(o), null) // 살아있는 보유자 = 다른 시도 불가
+    assert.deepEqual(fs.readdirSync(S.outboxDir(o)).filter(n => n.includes('.tmp-')), [])
+    rel(); assert.ok(!fs.existsSync(path.join(S.outboxDir(o), 'drain.lock')))
+  } finally { fs.linkSync = realLink; fs.openSync = realOpen }
+})
