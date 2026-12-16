@@ -17,7 +17,7 @@ const iso = (ms) => new Date(ms).toISOString()
 function setup(over) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'iss-')); const clock = { t: Date.now() }
   const ledger = LG.openLedger(path.join(d, 'ledger'), { now: () => clock.t })
-  const ex = path.join(d, 'ex'); const ID = 'MC-DOC-20261216T050000-abcdef'
+  const ex = path.join(d, IS.EX_NAME); const ID = 'MC-DOC-20261216T050000-abcdef'
   const ap = { request_id: ID, session_id: 'sess-1', signal_id: 'SIG-1', approved_at: iso(clock.t - 1000), expires_at: iso(clock.t + 3600e3), ...(over || {}) }
   const asha = 'a'.repeat(64)
   assert.ok(ledger.reserve({ task_id: ID, delegation_id: 'D-MC-TEST-01', sub_key_fpr: c.subFpr, signal_id: 'SIG-1', return_comment_id: 'C1', subject_kind: 'mc-doc-one-v1', subject_id: 'S1', max_tasks: 20, max_tasks_per_day: 10 }).ok)
@@ -71,4 +71,7 @@ test('pending: 게시 뒤 원장이 바뀌면 참, 다시 게시하면 거짓(�
   const s = setup(); const is = s.mk(); assert.strictEqual(is.pending(), true) // 시작 직후(아직 게시 없음)
   assert.ok(is.publishState().ok); assert.strictEqual(is.pending(), false)
   assert.ok(s.ledger.pubEpoch().ok); assert.strictEqual(is.pending(), true); assert.ok(is.publishState().ok); assert.strictEqual(is.pending(), false)
+})
+test('교환 폴더 이름 고정(게이트 보호 glob): 다른 이름·상대 경로는 관리기 시작 거부', () => {
+  const s = setup(); for (const ex of [path.join(s.d, 'ex'), 'maia-a4-exchange', path.join(s.d, 'maia-a4-exchange-x')]) assert.strictEqual(IS.createIssuer({ ledger: s.ledger, ex, project: 'MC', subPriv: c.KP.privateKey }).reason, 'ex-dir-name')
 })

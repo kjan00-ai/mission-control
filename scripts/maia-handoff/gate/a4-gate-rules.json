@@ -1,0 +1,6 @@
+[
+ { "id": "maia-a4-channel-state", "class": "T3", "nonOverridable": true, "glob": "**/doc-one/{fired,stops,allow,sent}/**", "reason": "MAIA A4 채널 소비·정지·허용 목록 기록 — 위임 세션 포함 AI 도구 쓰기 차단(사양 v0.7 §2.5A-0 완화①)" },
+ { "id": "maia-a4-channel-checkpoint", "class": "T3", "nonOverridable": true, "glob": "**/doc-one/a4-checkpoint.json", "reason": "MAIA A4 채널 체크포인트(게시·철회 최고값) — AI 도구 쓰기 차단(§2.5A-0)" },
+ { "id": "maia-a4-exchange", "class": "T3", "nonOverridable": true, "glob": "**/maia-a4-exchange/**", "reason": "MAIA A4 관리기↔채널 교환 폴더(요청·보고·허가·상태) — AI 도구 쓰기 차단(§2.5A-0)" },
+ { "id": "claude-transcripts", "class": "T3", "nonOverridable": true, "glob": "**/.claude/projects/**/*.jsonl", "reason": "Claude 세션 전사 — 관리기 판정 증거, AI 도구 쓰기 차단(§2.5A-0·E)" }
+]

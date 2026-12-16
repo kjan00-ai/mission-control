@@ -431,6 +431,7 @@ function gateState(o, nowMs) {
   const cp = readCheckpoint(o.base); if (cp && cp.err) return { reason: cp.err }
   const rev = X.verifyRevocations(lv.v2.revEntries, lv.v2.rootFpr, lastSeenOf(cp)); if (!rev.ok) return { reason: rev.reason }
   const dv = X.verifyDelegation(lv.v2.delegationRaw, { rootFpr: lv.v2.rootFpr, rev, now: nowMs }); if (!dv.ok) return { reason: dv.reason }
+  if (!o.a4 || !IS.exDirOk(o.a4.exDir)) return { reason: 'a4-exchange-missing' }
   const sr = C.readTrusted(path.join(IS.exPaths(o.a4.exDir).state, SPEC.project + '.json'), PM.LIMITS.MAX_BYTES); if (sr.missing || sr.err) return { reason: 'state-unreadable' }
   const sv = PM.verifyState(sr.raw, dv, nowMs, cp ? { ledger_seq: cp.ledger_seq, pub_n: cp.pub_n } : null); if (!sv.ok) return { reason: sv.reason }
   // 게시가 본 철회 머리를 승인 폴더 체인과 대조(코드 L2): 체인보다 앞서거나 다르면 무효
@@ -599,7 +600,7 @@ function report(o, id, permitId, event, detail, nowMs) {
 }
 // 허가 관문: 내구 미결 요청 → (관리기) → 허가 검증. 반환 { permit, psha } | tick 결과(보류·정지).
 function permitGate(o, id, a, r, nowMs) {
-  if (!o.a4 || typeof o.a4.exDir !== 'string' || !path.isAbsolute(o.a4.exDir)) return { status: 'held', reason: 'a4-exchange-missing', request_id: id }
+  if (!o.a4 || !IS.exDirOk(o.a4.exDir)) return { status: 'held', reason: 'a4-exchange-missing', request_id: id } // 절대 경로 + 고정 이름(게이트 보호 glob)
   const P = IS.exPaths(o.a4.exDir); const reqF = path.join(P.requests, id + '.json')
   const cur = C.readTrusted(reqF, IS.LIMITS.MAX_REQ_BYTES)
   if (cur.err) return { status: 'held', reason: 'request-unreadable', request_id: id }
@@ -625,7 +626,7 @@ function permitGate(o, id, a, r, nowMs) {
 }
 // 상태 게시 관측(tick 마다): 유효하면 게시 순서(ledger_seq,pub_n) 최고값을 체크포인트에 올린다 — 훅의 후퇴 판정 기준(§2.5A-F 3행).
 function observeState(o, dv, rev, nowMs) {
-  if (!o.a4 || !o.a4.exDir) return { reason: 'a4-exchange-missing' }
+  if (!o.a4 || !IS.exDirOk(o.a4.exDir)) return { reason: 'a4-exchange-missing' }
   const sr = C.readTrusted(path.join(IS.exPaths(o.a4.exDir).state, SPEC.project + '.json'), PM.LIMITS.MAX_BYTES); if (sr.missing || sr.err) return { reason: 'state-unreadable' }
   const cp = readCheckpoint(o.base); if (cp && cp.err) return { reason: cp.err }
   const sv = PM.verifyState(sr.raw, dv, nowMs, cp ? { ledger_seq: cp.ledger_seq, pub_n: cp.pub_n } : null); if (!sv.ok) return { reason: sv.reason }

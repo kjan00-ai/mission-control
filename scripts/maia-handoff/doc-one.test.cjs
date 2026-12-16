@@ -289,7 +289,7 @@ function v2world(opt) {
     const raw = w.c.approve(a); fs.writeFileSync(path.join(w.appr, 'doc-one-v2', id + '.json'), raw); return JSON.parse(raw)
   }
   // U27(사양 v0.7 §2.5A): 교환 폴더 + 모의 관리기(실제 원장·issuer.cjs·시험 Kp). 채널은 허가 없이 주입하지 않는다.
-  w.ex = path.join(w.d, 'ex'); w.ledger = LG.openLedger(path.join(w.d, 'ledger'), { now: w.now })
+  w.ex = path.join(w.d, IS.EX_NAME); w.ledger = LG.openLedger(path.join(w.d, 'ledger'), { now: w.now })
   w.hookSettings2 = path.join(w.d, 'settings-v2.json') // v2 판정표 모드 명령(--a4 --appr)을 등록한 격리 설정
   fs.writeFileSync(w.hookSettings2, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: D.gateCommand(w.base, w.rr, undefined, undefined, undefined, { exDir: w.ex, approvalDir: w.appr }) }] }] } }))
   w.o2 = (x) => w.o({ trust: undefined, v2: w.v2(), a4: { exDir: w.ex }, hookSettings: w.hookSettings2, ...(x || {}) })
@@ -610,7 +610,7 @@ test('U27 변이고정: 미결 요청이 다른 세션에 묶여 있으면 reque
 })
 test('U27 변이고정: 교환 폴더 경로가 없거나 상대 경로면 허가 관문 보류(tick 경로는 경계 등록 검사가 먼저 막음 — 관문 자체의 심층 방어)', () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-'))
-  for (const a4 of [undefined, {}, { exDir: 'rel/ex' }]) assert.strictEqual(D.permitGate({ base, a4 }, ID, {}, {}, Date.now()).reason, 'a4-exchange-missing')
+  for (const a4 of [undefined, {}, { exDir: 'rel/ex' }, { exDir: path.join(base, 'ex') }, { exDir: 'rel/maia-a4-exchange' }]) assert.strictEqual(D.permitGate({ base, a4 }, ID, {}, {}, Date.now()).reason, 'a4-exchange-missing')
 })
 test('U27 변이고정: 철회 체크포인트 상향은 체인 머리와 같을 때만', () => {
   const rev = { heads: ['0'.repeat(64), 'a'.repeat(64)] }
@@ -620,8 +620,10 @@ test('U27 변이고정: 철회 체크포인트 상향은 체인 머리와 같을
 })
 test('U27 변이고정: 훅 인자가 상대 경로면 거부(다른 세션도)', async () => {
   const w = await firedWorld(); const gate = path.join(__dirname, 'doc-one-gate.cjs')
-  const r = spawnSync(process.execPath, [gate, '--base', w.base, '--repo', w.repo, '--a4', w.ex, '--appr', 'rel/appr'], { input: JSON.stringify({ session_id: 'other-session', tool_name: 'Bash', tool_input: { command: 'true' } }), encoding: 'utf8' })
-  assert.strictEqual(r.status, 2, r.stderr)
+  for (const args of [['--a4', w.ex, '--appr', 'rel/appr'], ['--a4', path.join(w.d, 'ex'), '--appr', w.appr]]) { // 상대 경로 · 교환 폴더 이름이 고정값 아님
+    const r = spawnSync(process.execPath, [gate, '--base', w.base, '--repo', w.repo, ...args], { input: JSON.stringify({ session_id: 'other-session', tool_name: 'Bash', tool_input: { command: 'true' } }), encoding: 'utf8' })
+    assert.strictEqual(r.status, 2, r.stderr)
+  }
 })
 test('U27 변이고정: 허용 목록 파일에 항목을 덧붙이면(지문 불일치) 그 파일도 거부', async () => {
   const w = await firedWorld(); fs.writeFileSync(path.join(w.repo, 'untracked.md'), 'u')

@@ -15,26 +15,32 @@ const HEX64 = /^[0-9a-f]{64}$/
 const LIMITS = Object.freeze({ PERMIT_MS: 2 * 60 * 1000, DISPATCH_MS: 20 * 60 * 1000, STATE_MS: 2 * 60 * 1000, MAX_REQ_BYTES: 1024, MAX_REQUESTS: 20 })
 const REQ_FIELDS = Object.freeze(['task_id', 'approval_sha', 'session_id', 'signal_id', 'req_nonce', 'at'])
 const iso = (ms) => new Date(ms).toISOString()
+// 교환 폴더 이름 고정(사양 §2.5A-H): MAIA 게이트의 보호 glob `**/maia-a4-exchange/**` 가 이 이름에 걸린다 — 다른 이름이면 AI 도구 쓰기 차단 밖이라 쓰지 않는다.
+const EX_NAME = 'maia-a4-exchange'
+const exDirOk = (ex) => typeof ex === 'string' && path.isAbsolute(ex) && path.basename(ex) === EX_NAME
 const exPaths = (ex) => ({ requests: path.join(ex, 'requests'), reports: path.join(ex, 'reports'), permits: path.join(ex, 'permits'), state: path.join(ex, 'state'), stale: path.join(ex, 'permits', 'stale') })
 
+// 부분 쓰기 반복(코드 L2): writeSync 는 일부만 쓰고 돌아올 수 있다
+function writeAllStr(fd, raw) { const buf = Buffer.from(raw, 'utf8'); let off = 0; while (off < buf.length) { const n = fs.writeSync(fd, buf, off, buf.length - off); if (!(n > 0)) throw new Error('short-write'); off += n } }
 function fsyncDir(d) { if (process.platform === 'win32') return; const fd = fs.openSync(d, 'r'); try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) } }
 // 원시 문자열을 임시 파일에 fsync 뒤 배타 link(이미 있으면 false). rename 은 덮어쓰므로 쓰지 않는다(U6a 실측).
 function publishExclusive(file, raw) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = path.join(path.dirname(file), '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex'))
-  const fd = fs.openSync(tmp, 'wx', 0o600); try { fs.writeSync(fd, raw); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  const fd = fs.openSync(tmp, 'wx', 0o600); try { writeAllStr(fd, raw); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   try { fs.linkSync(tmp, file); fsyncDir(path.dirname(file)); return true } catch (e) { if (e.code === 'EEXIST') return false; throw e } finally { try { fs.unlinkSync(tmp) } catch (e) { /* 정리 실패 = 임시 파일 잔존(채널은 읽지 않음) */ } }
 }
 function replaceAtomic(file, raw) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = path.join(path.dirname(file), '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex'))
-  const fd = fs.openSync(tmp, 'wx', 0o600); try { fs.writeSync(fd, raw); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  const fd = fs.openSync(tmp, 'wx', 0o600); try { writeAllStr(fd, raw); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   fs.renameSync(tmp, file); fsyncDir(path.dirname(file))
 }
 
 // 관리기 1 프로세스 = 1 게시기. 시작 때 pub-epoch 줄(§2.5A-B3) — 재시작 뒤 ledger_seq 가 반드시 커진다.
 // o: { ledger, ex, project, subPriv, now() }
 function createIssuer(o) {
+  if (!exDirOk(o.ex)) return { reason: 'ex-dir-name' }
   const now = o.now || Date.now; const P = exPaths(o.ex)
   const ep = o.ledger.pubEpoch(); if (!ep.ok) return { reason: 'pub-epoch-failed:' + ep.reason }
   let pubN = 0; let lastAt = -Infinity; let lastSeq = -1
@@ -85,4 +91,4 @@ function createIssuer(o) {
   return { publishState, pending, handleRequest, permitUnpublished, paths: P }
 }
 
-module.exports = { createIssuer, exPaths, publishExclusive, replaceAtomic, REQ_FIELDS, LIMITS }
+module.exports = { createIssuer, exPaths, EX_NAME, exDirOk, publishExclusive, replaceAtomic, REQ_FIELDS, LIMITS }

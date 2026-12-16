@@ -123,6 +123,7 @@ function release(dir, me) {
 // ---------------- 상태 재생 ----------------
 function replay(lines, now) {
   const tasks = new Map(); const signals = new Map(); const seqByDeleg = new Map(); const reservedAt = new Map()
+  const handoffs = new Map() // §3.1 WSL→Windows 인계 접수: handoff_id → sha256
   const revoked = { delegations: new Set(), keys: new Set() }; let revCk = { seq: 0, head: GENESIS }; let halted = null; let revBlocked = null
   for (const x of lines) {
     const f = x.f; const t = f.task_id ? tasks.get(f.task_id) : null
@@ -146,6 +147,7 @@ function replay(lines, now) {
       case 'session-released': if (t) t.sessionReleased = true; break
       case 'subject-released': if (t) t.subjectReleased = true; break
       case 'pub-epoch': break
+      case 'handoff-received': if (!handoffs.has(f.handoff_id)) handoffs.set(f.handoff_id, f.sha256); break
       // 철회 대상은 여러 줄로 나뉠 수 있다. 체크포인트(seq/head)는 마지막 줄에만 있고, 대상 집합은 단조 증가라 중간 중단도 안전.
       case 'revocations-imported': for (const d of f.delegations) revoked.delegations.add(d); for (const k of f.keys) revoked.keys.add(k); if (f.final === 'yes') { revCk = { seq: f.seq, head: f.head }; revBlocked = null } break
       case 'rev-blocked': revBlocked = String(f.reason) || 'rev-blocked'; break
@@ -154,7 +156,7 @@ function replay(lines, now) {
       default: break // superseded, lock-recovered, signal-expired, pub-epoch: 기록만
     }
   }
-  return { tasks, signals, seqByDeleg, reservedAt, revoked, revCk, halted, revBlocked, now }
+  return { tasks, signals, seqByDeleg, reservedAt, revoked, revCk, halted, revBlocked, handoffs, now }
 }
 
 // ---------------- 원장 객체 ----------------
@@ -289,6 +291,15 @@ function openLedger(dir, opts) {
       })
     },
     // §2.5A-B3: 관리기 시작마다 1줄 → 재시작 뒤 ledger_seq 가 반드시 커져 pub_seq=[ledger_seq, n] 이 후퇴하지 않는다.
+    // §3.1 인계 접수(U12): 같은 ID·같은 해시 = 이미 접수(멱등), 다른 해시 = 충돌(기록 없음, 양쪽 보류). 정지·철회 차단과 무관한 기록.
+    receiveHandoff(hid, sha) {
+      if (typeof hid !== 'string' || !ID_RE.test(hid) || !HEX64.test(sha || '')) return no('handoff-field')
+      return tx((st, emit) => {
+        const cur = st.handoffs.get(hid); if (cur === sha) return { ok: true, already: true }
+        if (cur) return no('handoff-conflict')
+        emit('handoff-received', { handoff_id: hid, sha256: sha }); return { ok: true }
+      })
+    },
     pubEpoch: () => tx((st, emit) => { emit('pub-epoch', { pid: String(process.pid) }); return { ok: true } }),
     delivered: (id) => tx((st, emit) => move(st, emit, id, 'delivered')),
     unconfirmed: (id) => tx((st, emit) => move(st, emit, id, 'delivery-unconfirmed')),
