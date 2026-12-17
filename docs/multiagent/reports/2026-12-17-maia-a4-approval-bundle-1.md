@@ -16,6 +16,7 @@
 - 되돌리기: 설정에서 그 항목 삭제.
 
 ### A2. 게이트 규칙 4종 적용 (채널 상태·체크포인트·교환 폴더·전사 쓰기 차단)
+- ✅ **완료 2026-12-17 22:37 KST**(대표 실행): 4건 추가, 백업 `decision-policy.json.bak-a4-2026-12-17T13-37-56-746Z`, Windows 동기(md5 일치), 봉인 변동 1건. 분류기 실측: 교환 폴더(WSL·Windows 경로)·채널 상태·체크포인트·전사 Write/Edit = T3 deny, Bash 리다이렉트 = DENY, 대조군 doc-one 산출 .md = T0·src = T1 허용.
 - 명령: `! node /home/bestconsulting/maia-allroutes-2310/wt/scripts/maia-handoff/gate/apply-a4-gate-rules.cjs --apply` → `! node ~/.ai-bootstrap/maia-deploy.js` → `! node ~/.ai-bootstrap/gate-ssot-ledger.js --seal --reason "A4 채널·교환 폴더 쓰기 차단 4종"`
 - 사전 확인: `--check` 로 추가될 4건만 보임(두 번째 적용 = 0건, 다른 키 불변 — 정책 사본으로 실측함).
 - 되돌리기: 적용 시 만든 백업 `decision-policy.json.bak-a4-<시각>` 로 복원 후 deploy·seal.
