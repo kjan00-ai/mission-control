@@ -7,6 +7,7 @@
 ## A. 바로 할 수 있는 것 (외부 영향 없음)
 
 ### A1. U3 — Windows 훅 실행 셸 실측 (8단계)
+- ✅ **완료 2026-12-17**: PASS — 종료 2=차단, 실행 환경 Git Bash, 결과는 사양 §4.2 8단계에 기록. 시험 훅 해제·BC 설정 원복 완료.
 - 무엇: 무해 기록 훅을 Windows 프로젝트 하나(예: BC)의 **프로젝트 설정**에 잠시 등록 → 도구 몇 번 → 기록 확인 → 등록 해제.
 - 훅 파일: `scripts/maia-handoff/probe/u3-hook-shell-probe.cjs` (셸·인자 개수·입력 키 이름만 기록, 값은 기록 안 함. 기본 허용, 입력에 `MAIA_U3_BLOCK_PROBE` 가 있을 때만 종료 2).
 - 등록(대표님): 해당 프로젝트 `.claude/settings.local.json` 의 `hooks.PreToolUse` 에
