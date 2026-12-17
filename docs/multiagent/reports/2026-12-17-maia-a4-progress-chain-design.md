@@ -122,7 +122,9 @@
 
 ## 5. 구현 진행
 - **1차(관리기 쪽) 완료**: §2.1 발사 기준(clean·HEAD = 브랜치 끝, 발사 줄에 결합), §2.2 완료 판정기(`progress.cjs`), §2.3 완료 영수증(`receipt.cjs`, 원장 done 줄에 필드). 코드 L2 r1 Codex BLOCKER 2·IMPORTANT 5 → r2 IMPORTANT 1(scanTurn 무결성) → r3 PASS, Gemini r1 IMPORTANT 1(예비 모드 중간 전이) 미수용(U10 전 운영 발사 없음). 시험 progress 20/20, 변이 39/39.
-- **2차(남음)**: §2.4 WSL 커밋기, §2.5 다음 신호 전 커밋 검증, §2.6 채널 선행 결합, §2.7 실제 2순환·장애 주입 시험.
+- **2차 완료**: §2.4 WSL 커밋기(`committer.cjs`: 검증된 영수증만, 결정적 커밋 `doccommit.cjs`, update-ref CAS, 재발견, 청구 body_sha256 = 영수증 내용 해시), §2.5 다음 신호 전 커밋 검증(`nextcycle.cjs`), §2.6 채널 선행 결합(`doc-one.cjs` docPredecessorEnd — 영수증 검증·기준 부모 대조), §2.7 실제 2순환·장애 주입 시험(`chain.test.cjs`). 코드 L2 r1 Codex BLOCKER 1(상속 GIT_* 환경)·IMPORTANT 5 → r2 PASS, Gemini PASS. 시험 chain 15/15, 변이 35/35.
+- **구현 중 바뀐 점**: 영수증 의도 파일(intent) 대신 결정적 커밋으로 재발견(같은 영수증 = 같은 커밋 ID). 청구 결합은 서명 제외 내용 해시(키 교체와 무관하게 원장만으로 재계산).
+- **남은 것(운영 전)**: U10(관리기 계정의 전사·저장소·영수증 읽기)·U9(교환 폴더 권한)에서 교차 계정 파일 신뢰(readTrusted 의 같은 uid 조건)·Windows 관리기의 WSL 저장소 git 접근 확인 필요. 커밋기 상주(WSL systemd user) 설치는 관리기 설치와 함께.
 
 ## (이력) 결정 전 문안
 1. **위임 전용 작업 폴더**(§2.1). 권고: 둔다. 두지 않으면 위임 작업과 대표님 개발이 같은 폴더에서 서로를 깨뜨린다.

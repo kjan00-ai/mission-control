@@ -213,6 +213,10 @@ function createManager(c, deps) {
     let cur; try { cur = fs.readFileSync(f, 'utf8') } catch (e) { return 'unreadable' }
     return cur === raw ? 'exists-same' : 'exists-different'
   }
+  function archiveReceipt(id) {
+    const src = path.join(P.receipts, id + '.json'); let raw; try { raw = fs.readFileSync(src, 'utf8') } catch (e) { return }
+    try { const dst = path.join(P.receipts, 'done', id + '.json'); if (IS.publishExclusive(dst, raw) || fs.readFileSync(dst, 'utf8') === raw) fs.unlinkSync(src) } catch (e) { /* 다음 주기 */ }
+  }
   const readTranscript = deps.readTranscript || ((sid) => (c.txDir ? PR.readTranscriptStrict(path.join(c.txDir, sid + '.jsonl')) : { err: 'txdir-missing' }))
   const subFpr = crypto.createHash('sha256').update(crypto.createPublicKey(deps.subPriv).export({ type: 'spki', format: 'der' })).digest('hex')
   function progressStep() {
@@ -237,7 +241,9 @@ function createManager(c, deps) {
     }
     results.push(step('inbox', () => ({ received: I.receiveTick({ inbox: c.inbox, ledger: L, now }) })))
     results.push(deps.release ? step('release', () => ({ released: RL.releaseTick(L, { ...deps.release, exDir: c.exDir, now, publish: () => issuer.publishState() }) })) : { step: 'release', skipped: 'evidence-readers-missing' })
-    results.push(step('nextcycle', () => NC.convertDone({ ledger: L, inbox: c.inbox, handoffRoot: c.handoffRoot, area: c.area, project: c.project, repoDir: c.repo, synthetic: !!deps.synthetic, stateDir: c.stateDir })))
+    const nc = step('nextcycle', () => NC.convertDone({ ledger: L, inbox: c.inbox, handoffRoot: c.handoffRoot, area: c.area, project: c.project, repoDir: repoRead, synthetic: !!deps.synthetic, stateDir: c.stateDir })); results.push(nc)
+    // 신호가 된(또는 이미 된) 작업의 영수증은 receipts/done/ 으로(삭제 없음) — 커밋기가 다시 보지 않게. 실패 = 다음 주기(커밋기는 청구 존재로 이미 건너뛴다).
+    for (const x of [...(nc.written || []), ...(nc.duplicate || [])]) archiveReceipt(x.task_id)
     if (dv) {
       results.push(step('candidates', () => candidatesStep(dv)))
       results.push(step('returns', () => returnsStep(dv)))

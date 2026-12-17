@@ -108,7 +108,7 @@ test('경계: 위임 폴더에 다른 변경 = boundary(정지), HEAD 이동 = b
   { const w = world(); w.work({ extra: () => fs.writeFileSync(path.join(w.repo, 'other.txt'), 'x') })
     const x = w.tick().results[0]; assert.strictEqual(x.fail, 'boundary'); assert.strictEqual(x.detail, 'repo-changed-outside-output'); assert.ok(w.L.snapshot().st.halted) }
   { const w = world(); w.work({ extra: () => { fs.writeFileSync(path.join(w.repo, 'README.md'), 'y\n'); git(w.repo, 'commit', '-qam', 'm') } })
-    const x = w.tick().results[0]; assert.strictEqual(x.fail, 'boundary'); assert.strictEqual(x.detail, 'head-moved') }
+    const x = w.tick().results[0]; assert.strictEqual(x.fail, 'boundary', JSON.stringify(x)); assert.strictEqual(x.detail, 'head-moved') }
   { const w = world(); const body = `# ${'X'}\n`.replace('X', '') + `# ${w.id}\n\nkey: AKIA${'A'.repeat(16)}\n\n${D.docEndLine(w.id, NONCE)}\n`; w.work({ body })
     const x = w.tick().results[0]; assert.strictEqual(x.fail, 'secret', JSON.stringify(x)); assert.ok(w.L.snapshot().st.halted) }
 })

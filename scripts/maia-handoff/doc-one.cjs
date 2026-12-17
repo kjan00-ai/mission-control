@@ -290,7 +290,7 @@ async function tick(o) {
     const tx = H.readTranscript(path.join(o.txDir, a.session_id + '.jsonl')); if (tx.err) return { status: 'held', reason: tx.err, request_id: id }
     const tf = C.verifyTargetFresh(tx.entries, { session_id: a.session_id, route: SPEC.route }); if (tf) return { status: 'held', reason: tf, request_id: id }
     const es = tx.entries.filter((e) => e.sessionId === a.session_id)
-    const pe = V2 ? predecessorBound(es, a, repoReal) : LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.approved_at }, a.session_id, [repoReal])
+    const pe = V2 ? predecessorBound(es, a, repoReal, { dv: r.dv, exDir: o.a4 && o.a4.exDir }) : LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.approved_at }, a.session_id, [repoReal])
     if (pe.wait) { skipped.push({ request_id: id, reason: pe.wait, wait: true }); continue }
     if (pe.stop) { skipped.push(stopRec(o, id, pe.stop, nowMs)); continue }
     if (es.slice(pe.idx + 1).some((e) => PX.isOwnerPrompt(e))) { skipped.push(stopRec(o, id, 'owner-intervened', nowMs, { completed_at: pe.at })); continue }
@@ -536,7 +536,44 @@ function readApprovalV2(o, id, nowMs) {
 }
 // 선행 완료 결합(§2.11-1): 승인이 서명한 완료(턴 끝 ID·커밋·초 단위 시각)를 같은 세션에서 다시 찾아 셋 다 같아야 한다.
 //   기산 = 서명된 완료 시각(승인 시각이 아님). 찾지 못하거나(승인이 완료를 앞지를 수 없다) 다르면 정지.
-function predecessorBound(es, a, repoReal) {
+// 선행이 doc-one 작업(설계 v0.2 §2.6): MAIA-TASK-END 대신 관리기가 서명한 승인의 predecessor_* 와 세션 전사·저장소를 독립 대조.
+//   ① predecessor_end_uuid = 같은 세션의 턴 끝(stop_hook_summary) ② 그 직전 assistant(end_turn) 마지막 줄 = MAIA-DONE <선행ID> <nonce> PASS,
+//   그 시각(초 단위) = predecessor_completed_at ③ 같은 nonce 의 인계 레코드 뒤·턴 끝 전 Write 정확히 1회, 경로 = 선행 산출 경로
+//   ④ 선행 완료 영수증(교환 폴더 receipts/ 또는 receipts/done/, D 의 sub_key_spki 로 검증)의 작업·세션·턴 끝·완료 시각 = 승인 값
+//   ⑤ predecessor_commit = 부모 = 영수증 기준 커밋·변경 = 그 산출 1개 추가·blob = 영수증 파일 해시 = 그 Write 내용(doccommit.verifyDocCommit, 코드 L2 r1 부모 대조).
+const DOC_DONE_RE = (pre) => new RegExp('^MAIA-DONE ' + pre.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' ([0-9a-f]{32}) PASS$')
+function docPredecessorEnd(es, a, repoReal, ctx) {
+  const DC = require('./doccommit.cjs'); const RC = require('./receipt.cjs')
+  ctx = ctx || {}
+  const pre = a.predecessor_task_id
+  const k = es.findIndex((e) => e.uuid === a.predecessor_end_uuid)
+  if (k < 0) return { wait: 'predecessor-not-complete' }
+  if (!TURN_END(es[k]) || es[k].isSidechain) return { stop: 'predecessor-end-not-turn-end' }
+  let j = -1; for (let q = k - 1; q >= 0; q--) { const e = es[q]; if (e.isSidechain) continue; if (e.type === 'assistant' && isObj(e.message)) { j = q; break } if (e.type === 'user') break }
+  if (j < 0) return { stop: 'predecessor-done-missing' }
+  const last = es[j]; const text = Array.isArray(last.message.content) ? last.message.content.filter((x) => x && x.type === 'text').map((x) => x.text).join('\n') : ''
+  const ll = text.split('\n').map((x) => x.trim()).filter(Boolean); const m = DOC_DONE_RE(pre).exec(ll[ll.length - 1] || '')
+  if (last.message.stop_reason !== 'end_turn' || !m) return { stop: 'predecessor-done-missing' }
+  const at = Date.parse(last.timestamp)
+  if (!Number.isFinite(at) || new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z') !== a.predecessor_completed_at) return { stop: 'predecessor-binding-mismatch' }
+  const h = C.findHandoff(es.slice(0, j), a.session_id, handoffMarker(pre, m[1]), 0)
+  if (h.reason) return { stop: 'predecessor-handoff:' + h.reason }
+  const rel = outputRelFor(pre)
+  const writes = []
+  for (let q = h.idx + 1; q < j; q++) { const e = es[q]; if (e.isSidechain || e.type !== 'assistant' || !isObj(e.message) || !Array.isArray(e.message.content)) continue; for (const x of e.message.content) if (x && x.type === 'tool_use' && x.name === 'Write') writes.push(x) }
+  if (writes.length !== 1 || !isObj(writes[0].input) || typeof writes[0].input.content !== 'string' || !RP.samePath(writes[0].input.file_path, RP.P.join(repoReal, rel))) return { stop: 'predecessor-write-mismatch' }
+  if (!ctx.dv || ctx.dv.ok !== true || !ctx.exDir) return { stop: 'predecessor-receipt-unavailable' }
+  const RD = IS.exPaths(ctx.exDir).receipts; let rv = null
+  for (const f of [path.join(RD, pre + '.json'), path.join(RD, 'done', pre + '.json')]) { const x = C.readTrusted(f, RC.LIMITS.MAX_BYTES); if (x.err) return { stop: 'predecessor-receipt-unreadable' }; if (x.raw !== undefined) { rv = RC.verify(x.raw, ctx.dv, { task_id: pre, session_id: a.session_id, end_uuid: a.predecessor_end_uuid, completed_at: a.predecessor_completed_at, output_rel: rel }); break } }
+  if (!rv) return { stop: 'predecessor-receipt-missing' }
+  if (!rv.ok) return { stop: 'predecessor-receipt:' + rv.reason }
+  if (rv.r.file_sha !== sha(writes[0].input.content)) return { stop: 'predecessor-write-mismatch' }
+  const v = DC.verifyDocCommit(repoReal, a.predecessor_commit, { parent: rv.r.baseline_head, output_rel: rel, file_sha: rv.r.file_sha })
+  if (!v.ok) return { stop: 'predecessor-commit:' + v.reason }
+  return { ok: true, at: a.predecessor_completed_at, uuid: es[k].uuid, commit: a.predecessor_commit, idx: k }
+}
+function predecessorBound(es, a, repoReal, ctx) {
+  if (ID_RE.test(a.predecessor_task_id || '')) { const d = docPredecessorEnd(es, a, repoReal, ctx); if (d.wait || d.stop) return { stop: 'predecessor-binding-missing:' + (d.wait || d.stop) }; return d }
   const pe = LA.predecessorEnd(es, { predecessor_task_id: a.predecessor_task_id, approved_at: a.predecessor_completed_at }, a.session_id, [repoReal])
   if (pe.wait || pe.stop) return { stop: 'predecessor-binding-missing:' + (pe.wait || pe.stop) }
   if (pe.uuid !== a.predecessor_end_uuid || pe.commit !== a.predecessor_commit || pe.at !== a.predecessor_completed_at) return { stop: 'predecessor-binding-mismatch' }

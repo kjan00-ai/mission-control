@@ -13,6 +13,8 @@ const path = require('path')
 const B = require('./handoff-bus.cjs')
 const I = require('./inbox.cjs')
 const LF = require('./lockfile.cjs')
+const RC = require('./receipt.cjs')
+const DC = require('./doccommit.cjs')
 
 // 접수 폴더(수신함 자체 + done/)의 청구 파일을 읽어 해석. 이름 = <handoff_id>.json
 function readClaims(inbox) {
@@ -49,6 +51,14 @@ function convertLocked(o) {
     const t = st.tasks.get(c.task_id); if (!t) { skip(c, 'task-unknown'); continue }
     if (t.state !== 'done') { skip(c, 'task-not-done:' + t.state); continue }
     if (c.session_id !== t.session_id) { skip(c, 'session-mismatch'); continue } // 발사한 세션의 완료만
+    // 영수증 작업(doc-one, 설계 v0.2 §2.5): 청구 내용은 믿지 않는다 — 원장에서 다시 계산한 영수증 내용 해시·완료 시각과 같고,
+    //   커밋이 "부모 = 발사 기준, 변경 = 산출 1개 추가, blob = 판정 때 파일 해시" 일 때만. 불일치 청구는 표지를 차지하지 않는다.
+    if (t.receipt) {
+      const f = RC.fieldsFromTask(o.project, t); if (!f || c.body_sha256 !== RC.contentSha(f)) { skip(c, 'receipt-mismatch'); continue }
+      if (c.completed_at !== t.receipt.completed_at) { skip(c, 'completed-at-mismatch'); continue }
+      const vc = DC.verifyDocCommit(o.repoDir, c.commit, { parent: t.receipt.baseline_head, output_rel: t.receipt.output_rel, file_sha: t.receipt.file_sha })
+      if (!vc.ok) { skip(c, 'commit:' + vc.reason); continue }
+    }
     if (doneTask.has(c.task_id)) { skip(c, 'task-multiple-claims'); continue }
     const p = B.promoteCompletion({ project: o.project, session_id: c.session_id, task_id: c.task_id, synthetic: !!o.synthetic, commit: c.commit, evidence: ['ledger-done', 'handoff-received'], at: c.completed_at }, o.repoDir)
     if (!p.ok) { skip(c, 'promote:' + p.reason); continue }

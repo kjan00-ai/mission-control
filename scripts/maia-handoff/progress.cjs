@@ -10,7 +10,6 @@
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
-const { spawnSync } = require('child_process')
 const D = require('./doc-one.cjs')
 const C = require('./channel-delivery.cjs')
 const H = require('./visible-handoff.cjs')
@@ -39,11 +38,18 @@ const secIso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().repl
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
 
 // 위임 폴더 상태(설계 §2.1): HEAD·브랜치 끝·HEAD 가 그 브랜치에 붙어 있는지·porcelain. 실패 = { err }.
+// git 호출은 doccommit.git(상속 GIT_* 환경 제거) — GIT_DIR 등으로 다른 저장소를 보지 않게(코드 L2 r1). 최상위 = 주어진 폴더 실경로여야 한다.
 function repoProbe(repo, branch) {
-  const g = (args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout: 20000 })
+  const DC = require('./doccommit.cjs')
+  const g = (args) => DC.git(repo, args)
+  let real; try { real = fs.realpathSync(repo) } catch (e) { return { err: 'repo-unreadable' } }
+  const top = g(['rev-parse', '--show-toplevel']); if (top.status !== 0) return { err: 'repo-unreadable' }
+  let topReal; try { topReal = fs.realpathSync(top.stdout.trim()) } catch (e) { return { err: 'repo-unreadable' } }
+  if (topReal !== real) return { err: 'repo-not-toplevel' }
   const h = g(['rev-parse', '--verify', 'HEAD^{commit}']); const b = g(['rev-parse', '--verify', 'refs/heads/' + branch + '^{commit}']); const sym = g(['symbolic-ref', '-q', 'HEAD'])
   if (h.status !== 0 || b.status !== 0) return { err: 'repo-unreadable' }
-  const st = D.repoState(repo); if (!st) return { err: 'repo-unreadable' }
+  const sr = g(['status', '--porcelain=v1', '-z', '--untracked-files=all']); if (sr.status !== 0) return { err: 'repo-unreadable' }
+  const st = sr.stdout.split('\0').filter(Boolean).sort()
   return { head: h.stdout.trim(), tip: b.stdout.trim(), attached: sym.status === 0 && sym.stdout.trim() === 'refs/heads/' + branch, status: st }
 }
 // 발사 기준(issuer.baseline 훅): clean·HEAD = 브랜치 끝·붙어 있음 일 때만 { head }.

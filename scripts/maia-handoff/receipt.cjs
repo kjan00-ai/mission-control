@@ -20,12 +20,16 @@ const SEC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
 const SIG_RE = /^[A-Za-z0-9+/]{86}==$/
 const no = (reason) => ({ ok: false, reason })
 
-// 원장 작업(t: receipt 필드가 있는 done 작업) → 서명 영수증. 필드가 모자라면 null.
-function fromTask(project, t, subPriv) {
+// 원장 작업(t: receipt 필드가 있는 done 작업) → 영수증 필드(서명 전). 필드가 모자라면 null.
+function fieldsFromTask(project, t) {
   const r = t && t.receipt
   if (!r || t.state !== 'done' || !t.approval_sha || !t.session_id || !t.delegation_id) return null
-  return sign({ project, task_id: t.id, delegation_id: t.delegation_id, approval_sha: t.approval_sha, session_id: t.session_id, baseline_head: r.baseline_head, output_rel: r.output_rel, file_sha: r.file_sha, end_uuid: r.end_uuid, completed_at: r.completed_at, done_seq: r.done_seq }, subPriv)
+  return { schema: R_SCHEMA, project, task_id: t.id, delegation_id: t.delegation_id, approval_sha: t.approval_sha, session_id: t.session_id, baseline_head: r.baseline_head, output_rel: r.output_rel, file_sha: r.file_sha, end_uuid: r.end_uuid, completed_at: r.completed_at, done_seq: r.done_seq }
 }
+function fromTask(project, t, subPriv) { const f = fieldsFromTask(project, t); return f ? sign(f, subPriv) : null }
+// 내용 해시(서명 제외): 인계 청구 body_sha256 = 이 값. 관리기는 키 없이 원장만으로 다시 계산해 대조한다(키 교체와 무관).
+const C_FIELDS = Object.freeze(R_FIELDS.filter((f) => f !== 'sig'))
+const contentSha = (r) => X.digest('maia.completion-receipt-content.v1', C_FIELDS, { ...r, schema: R_SCHEMA })
 function sign(fields, subPriv) { const r = { ...fields, schema: R_SCHEMA }; r.sig = crypto.sign(null, X.canon(DOMAIN.rSig, R_FIELDS, r), subPriv).toString('base64'); return r }
 const toJson = (r) => X.toJson(R_FIELDS, r)
 const digest = (r) => X.digest(DOMAIN.rDigest, R_FIELDS, r)
@@ -46,4 +50,4 @@ function verify(raw, dv, want) {
   } catch (e) { return no('r-error') }
 }
 
-module.exports = { R_SCHEMA, R_FIELDS, DOMAIN, LIMITS, fromTask, sign, verify, toJson, digest }
+module.exports = { R_SCHEMA, R_FIELDS, C_FIELDS, DOMAIN, LIMITS, fieldsFromTask, contentSha, fromTask, sign, verify, toJson, digest }
