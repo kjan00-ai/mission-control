@@ -26,7 +26,7 @@ function world(opt) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mgr-'))
   const repo = path.join(d, 'repo'); fs.mkdirSync(repo)
   const g = (...a) => spawnSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { encoding: 'utf8' })
-  g('init', '-q'); const commit = (n) => { fs.writeFileSync(path.join(repo, 'f'), n); g('add', 'f'); g('commit', '-q', '-m', n); return g('rev-parse', 'HEAD').stdout.trim() }
+  g('init', '-q'); g('symbolic-ref', 'HEAD', 'refs/heads/maia/doc-one'); const commit = (n) => { fs.writeFileSync(path.join(repo, 'f'), n); g('add', 'f'); g('commit', '-q', '-m', n); return g('rev-parse', 'HEAD').stdout.trim() }
   const rr = fs.realpathSync(repo)
   const clock = { t: Date.now() }
   const c = chain()
@@ -287,4 +287,12 @@ test('L2 r2: 발급 창 검사 시각 = 서명 시각(now() 가 호출마다 흘
   const r = m.tick(); const iss = stepOf(r, 'issue').issued
   if (iss.length && iss[0].status === 'issued') { const a = JSON.parse(fs.readFileSync(appFile(w, id), 'utf8')); assert.ok(Date.parse(a.approved_at) - at <= 10 * 60e3, a.approved_at) }
   else assert.deepStrictEqual(iss.map((x) => x.reason), ['issue-window-passed'])
+})
+
+test('L2 r1(완료 판정): 보관 영수증은 존재가 아니라 내용으로 — 같으면 archived, 다르면 충돌, 없으면 게시·재게시 멱등', () => {
+  const w = world({ noTransport: true }); const m = w.mk(); const P = IS.exPaths(w.cfg.exDir)
+  assert.strictEqual(m.receiptOut('T-1', 'A'), 'published'); assert.strictEqual(m.receiptOut('T-1', 'A'), 'exists-same'); assert.strictEqual(m.receiptOut('T-1', 'B'), 'exists-different')
+  fs.mkdirSync(path.join(P.receipts, 'done'), { recursive: true })
+  fs.writeFileSync(path.join(P.receipts, 'done', 'T-2.json'), 'A'); assert.strictEqual(m.receiptOut('T-2', 'A'), 'archived'); assert.strictEqual(m.receiptOut('T-2', 'B'), 'exists-different')
+  fs.mkdirSync(path.join(P.receipts, 'done', 'T-3.json')); assert.strictEqual(m.receiptOut('T-3', 'A'), 'archived-unreadable')
 })

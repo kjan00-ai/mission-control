@@ -131,7 +131,7 @@ function toolInBoundary(u, outAbs, repoReal, rp) {
   return i.path == null ? true : inRepo(i.path) // Glob·Grep: 경로 없음 = 세션 cwd(호출자가 확인한 작업 폴더)
 }
 const TURN_END = (e) => e.type === 'system' && e.subtype === 'stop_hook_summary' && e.preventedContinuation !== true
-function scanTurn(es, from, app, outAbs, repoReal) {
+function scanTurn(es, from, app, outAbs, repoReal, rp) { // rp: 위임 세션 플랫폼의 경로 규칙(관리기가 다른 플랫폼에서 판정할 때). 생략 = 현재 플랫폼
   const ids = new Map(); let first = null; const writes = []; let end = null
   for (let j = from; j < es.length; j++) {
     const e = es[j]; if (e.isSidechain) continue
@@ -142,7 +142,7 @@ function scanTurn(es, from, app, outAbs, repoReal) {
       for (const x of e.message.content) {
         if (!x || x.type !== 'tool_use') continue
         if (typeof x.id !== 'string' || !x.id || ids.has(x.id)) return { fail: 'tool-use-invalid' }
-        if (!toolInBoundary(x, outAbs, repoReal)) return { fail: 'out-of-boundary:' + String(x.name).slice(0, 30) }
+        if (!toolInBoundary(x, outAbs, repoReal, rp)) return { fail: 'out-of-boundary:' + String(x.name).slice(0, 30) }
         ids.set(x.id, { u: x, e, results: [] })
         if (!first) first = x.id
         if (x.name === 'Write') writes.push(x.id)
@@ -155,9 +155,12 @@ function scanTurn(es, from, app, outAbs, repoReal) {
       }
     }
   }
+  // 무결성(코드 L2 r2): 모든 도구 호출의 결과는 최대 1건 — 첫 도구만이 아니다
+  for (const t of ids.values()) if (t.results.length > 1) return { fail: 'tool-result-duplicate' }
   const out = { first: null, end, writes }
   if (first) { const t = ids.get(first); if (t.results.length > 1) return { fail: 'tool-result-duplicate' }; if (t.results.length === 1) out.first = C.toolResultOk(t.results[0].c).ok ? { t, ok: true } : { fail: 'first-tool-error' } }
   if (out.first && out.first.fail) return { fail: out.first.fail }
+  if (writes.length > 1) return { ...out, fail: 'write-duplicate' } // Write 1회 계약 위반은 완료 표지 여부와 무관(코드 L2 r2)
   if (end == null) return out
   // 턴 끝: 최종 end_turn 마지막 줄 = 완료 표지, Write 정확히 1회·성공
   let last = null; for (let j = end - 1; j >= from; j--) { const e = es[j]; if (e.type === 'assistant' && !e.isSidechain && isObj(e.message)) { last = e; break } }
@@ -683,4 +686,4 @@ async function serveFire(x, cfg) {
     deliver: async (text, id) => { if (!x.ctx.initialized()) return { ok: false }; x.ctx.notify({ content: text, meta: { request: id } }); return { ok: true } } })
 }
 
-module.exports = { toolGateV2, gateState, permitGate, observeState, readCheckpoint, writeCheckpoint, raiseRev, markerSeen, gateRegistered, HOOK_SETTINGS_FOR, V2_LIMITS, ROOT_FPR_FILE, appDirV2, a4Dir, readApprovalV2, predecessorBound, approvalAfterFireV2, loadV2, serveFireV2, RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }
+module.exports = { scanTurn, TURN_END, repoState, toolGateV2, gateState, permitGate, observeState, readCheckpoint, writeCheckpoint, raiseRev, markerSeen, gateRegistered, HOOK_SETTINGS_FOR, V2_LIMITS, ROOT_FPR_FILE, appDirV2, a4Dir, readApprovalV2, predecessorBound, approvalAfterFireV2, loadV2, serveFireV2, RP, DOC_TABLE, specFor, specSha, idReFor, inRepoFor, SPEC, SPEC_SHA, APP_SCHEMA, APP_FIELDS, ID_RE, LIMITS, DELIVER_TIMEOUT_MS, GATE_SCRIPT, renderText, outputRelFor, handoffMarker, doneLine, docEndLine, signApproval, readApproval, tick, revoke, toolGate, openTask, visibleBusy, gateCommand, boundaryEvidence, liveTarget, serveFire, dpaths, appDir, toolInBoundary }

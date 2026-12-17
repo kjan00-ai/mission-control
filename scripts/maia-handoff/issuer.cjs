@@ -18,7 +18,7 @@ const iso = (ms) => new Date(ms).toISOString()
 // 교환 폴더 이름 고정(사양 §2.5A-H): MAIA 게이트의 보호 glob `**/maia-a4-exchange/**` 가 이 이름에 걸린다 — 다른 이름이면 AI 도구 쓰기 차단 밖이라 쓰지 않는다.
 const EX_NAME = 'maia-a4-exchange'
 const exDirOk = (ex) => typeof ex === 'string' && path.isAbsolute(ex) && path.basename(ex) === EX_NAME
-const exPaths = (ex) => ({ requests: path.join(ex, 'requests'), reports: path.join(ex, 'reports'), permits: path.join(ex, 'permits'), state: path.join(ex, 'state'), stale: path.join(ex, 'permits', 'stale') })
+const exPaths = (ex) => ({ requests: path.join(ex, 'requests'), reports: path.join(ex, 'reports'), permits: path.join(ex, 'permits'), state: path.join(ex, 'state'), stale: path.join(ex, 'permits', 'stale'), receipts: path.join(ex, 'receipts') })
 
 // 부분 쓰기 반복(코드 L2): writeSync 는 일부만 쓰고 돌아올 수 있다
 function writeAllStr(fd, raw) { const buf = Buffer.from(raw, 'utf8'); let off = 0; while (off < buf.length) { const n = fs.writeSync(fd, buf, off, buf.length - off); if (!(n > 0)) throw new Error('short-write'); off += n } }
@@ -71,7 +71,10 @@ function createIssuer(o) {
     const notAfter = Math.min(t + LIMITS.PERMIT_MS, Date.parse(approval.approved_at) + LIMITS.DISPATCH_MS, Date.parse(approval.expires_at))
     if (!(notAfter > t)) return { reason: 'dispatch-window-expired' }
     const permitId = 'PERMIT-' + q.task_id.slice(-40) + '-' + crypto.randomBytes(4).toString('hex')
-    const f = o.ledger.fire(q.task_id, q.signal_id, { approval_sha: q.approval_sha, session_id: q.session_id, req_nonce: q.req_nonce, permit_id: permitId, not_after: iso(notAfter) })
+    // 설계 v0.2 §2.1·§2.2: 발사 기준 상태(위임 폴더 clean·HEAD = 브랜치 끝)를 허가 전에 확인해 발사 줄에 결합. 실패 = 일시적 보류(원장 기록 없음).
+    let baseline = null
+    if (typeof o.baseline === 'function') { let b; try { b = o.baseline(q.task_id, approval) } catch (e) { b = { reason: 'error' } } if (!b || !b.head) return { reason: 'baseline-' + String((b && b.reason) || 'unknown').slice(0, 40) }; baseline = b.head }
+    const f = o.ledger.fire(q.task_id, q.signal_id, { approval_sha: q.approval_sha, session_id: q.session_id, req_nonce: q.req_nonce, permit_id: permitId, not_after: iso(notAfter), ...(baseline ? { baseline_head: baseline } : {}) })
     if (!f.ok) return { reason: f.reason }
     const ps = publishState(); if (!ps.ok) return { reason: 'state-' + ps.reason, fired: true } // 줄은 이미 있음 — 허가는 내지 않는다(미주입 → 시간 초과)
     const v = o.ledger.checkpoint()

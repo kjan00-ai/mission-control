@@ -32,6 +32,9 @@ const HALT_FAILS = Object.freeze(['boundary', 'post-check', 'secret'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 const HEX64 = /^[0-9a-f]{64}$/
 const HEX32 = /^[0-9a-f]{32}$/
+const COMMIT_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/ // git sha1·sha256
+const SEC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/ // §2.11 T_c 초 단위
+const REL_RE = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/
 const no = (reason, extra) => ({ ok: false, reason, ...(extra || {}) })
 const iso = (ms) => new Date(ms).toISOString()
 const sortObj = (o) => Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]]))
@@ -156,6 +159,8 @@ function replay(lines, now) {
           t.state = f.to; t.stateAt = Date.parse(x.at); if (f.expires_at) t.expires = Date.parse(f.expires_at); if (f.reason) t.reason = f.reason
           if (f.approval_sha) t.approval_sha = f.approval_sha
           if (f.end_uuid) t.end_uuid = f.end_uuid
+          if (f.baseline_head) t.baseline_head = f.baseline_head
+          if (f.to === 'done' && f.file_sha) { t.receipt = { baseline_head: f.baseline_head, output_rel: f.output_rel, file_sha: f.file_sha, completed_at: f.completed_at, end_uuid: f.end_uuid, done_seq: x.seq } }
           if (f.to === 'fired') { t.postFire = true; t.firedAt = Date.parse(x.at); t.session_id = f.session_id; t.permit_id = f.permit_id; t.notAfter = Date.parse(f.not_after) }
         }
         if (f.halt) halted = String(f.halt) || 'halt'; break
@@ -276,6 +281,7 @@ function openLedger(dir, opts) {
     //   허가는 작업당 1개(fired 는 전이표상 1회). 줄 fsync 뒤에 호출자가 상태 게시 → 허가 게시 순으로 외부에 낸다.
     fire(id, signalId, req) {
       req = req || {}
+      if (req.baseline_head !== undefined && !COMMIT_RE.test(req.baseline_head || '')) return no('fire-field')
       if (!HEX64.test(req.approval_sha || '') || typeof req.session_id !== 'string' || !ID_RE.test(req.session_id) || !HEX32.test(req.req_nonce || '') || typeof req.permit_id !== 'string' || !ID_RE.test(req.permit_id) || !Number.isFinite(Date.parse(req.not_after))) return no('fire-field')
       return tx((st, emit) => {
         const b = blocked(st); if (b) return b
@@ -287,7 +293,7 @@ function openLedger(dir, opts) {
         if (req.approval_sha !== t.approval_sha) return no('approval-mismatch')
         const na = Date.parse(req.not_after); if (!(st.now < na) || !(na <= t.expires)) return no('not-after-invalid')
         if (unreleased(st).length >= LIMITS.MAX_UNRELEASED) return no('release-backlog')
-        return move(st, emit, id, 'fired', { session_id: req.session_id, req_nonce: req.req_nonce, permit_id: req.permit_id, not_after: new Date(na).toISOString() })
+        return move(st, emit, id, 'fired', { session_id: req.session_id, req_nonce: req.req_nonce, permit_id: req.permit_id, not_after: new Date(na).toISOString(), ...(req.baseline_head ? { baseline_head: req.baseline_head } : {}) })
       })
     },
     // §2.5A-G 세션 해제: 증거 판정은 호출자(관리기)가 전사로 한다. 원장은 상태만 막는다 —
@@ -328,7 +334,16 @@ function openLedger(dir, opts) {
     unconfirmed: (id) => tx((st, emit) => move(st, emit, id, 'delivery-unconfirmed')),
     started: (id) => tx((st, emit) => { const t = getTask(st, id); if (t && t.state === 'delivery-unconfirmed' && timedOut(st, t)) return expireNow(emit, t); return move(st, emit, id, 'started') }),
     // §2.5A-G: 완료 판정에 쓴 턴 끝(end_uuid)을 결합해 두면 해제 시 '그 턴 끝이 여전히 마지막 항목'으로 곧바로 유휴 판정할 수 있다.
-    done: (id, endUuid) => { if (endUuid !== undefined && (typeof endUuid !== 'string' || !ID_RE.test(endUuid))) return no('done-field'); return tx((st, emit) => move(st, emit, id, 'done', endUuid ? { end_uuid: endUuid } : undefined)) },
+    // 완료 영수증 필드(설계 v0.2 §2.3): rc = { baseline_head, output_rel, file_sha, completed_at(초 단위) } — 원장 줄에 함께 남겨 영수증을 잃어도 재구성한다.
+    //   rc 가 있으면 end_uuid 필수, baseline_head 는 발사 줄 값과 같아야 한다.
+    done: (id, endUuid, rc) => {
+      if (endUuid !== undefined && (typeof endUuid !== 'string' || !ID_RE.test(endUuid))) return no('done-field')
+      if (rc !== undefined && (!endUuid || !rc || !COMMIT_RE.test(rc.baseline_head || '') || !REL_RE.test(rc.output_rel || '') || rc.output_rel.split('/').includes('..') || !HEX64.test(rc.file_sha || '') || !SEC_ISO_RE.test(rc.completed_at || '') || !Number.isFinite(Date.parse(rc.completed_at)))) return no('done-field')
+      return tx((st, emit) => {
+        if (rc) { const t = getTask(st, id); if (t && t.baseline_head !== rc.baseline_head) return no('baseline-mismatch') }
+        return move(st, emit, id, 'done', endUuid ? { end_uuid: endUuid, ...(rc ? { baseline_head: rc.baseline_head, output_rel: rc.output_rel, file_sha: rc.file_sha, completed_at: rc.completed_at } : {}) } : undefined)
+      })
+    },
     fail(id, reason) {
       if (typeof reason !== 'string' || !ID_RE.test(reason)) return no('fail-reason')
       return tx((st, emit) => {

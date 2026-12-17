@@ -26,6 +26,7 @@ const I = require('./inbox.cjs')
 const B = require('./handoff-bus.cjs')
 const RL = require('./release.cjs')
 const LF = require('./lockfile.cjs')
+const PR = require('./progress.cjs')
 
 const LIMITS = Object.freeze({ TICK_MS: 30e3, APPROVAL_MS: 3600e3, ISSUE_WINDOW_MS: 10 * 60e3, ALERT_REPEAT_MS: 6 * 3600e3, D_EXPIRY_WARN_MS: 24 * 3600e3, MAX_REQ_SCAN: 50, LOG_MAX_BYTES: 5 * 1024 * 1024 })
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -86,7 +87,10 @@ function createManager(c, deps) {
   const L = deps.ledger
   const store = CD.createStore(c.candDir)
   const appDir = path.join(c.approvalDir, 'doc-one-v2')
-  const issuer = IS.createIssuer({ ledger: L, ex: c.exDir, project: c.project, subPriv: deps.subPriv, now })
+  // 설계 v0.2 §2.1: 위임 전용 작업 폴더. repoRead = 관리기가 읽는 경로, repoSession = 위임 세션이 보는 경로(같은 폴더), branch = 위임 브랜치.
+  const repoRead = c.repoRead || c.repo; const repoSession = c.repoSession || c.repo; const branch = c.branch || 'maia/doc-one'
+  const probe = deps.probe || PR.repoProbe
+  const issuer = IS.createIssuer({ ledger: L, ex: c.exDir, project: c.project, subPriv: deps.subPriv, now, baseline: () => PR.baselineOf(repoRead, branch, probe) })
   if (issuer.reason) throw new Error('issuer:' + issuer.reason)
   const handledReq = new Set()
   const sp = D.specFor(c.rp)
@@ -198,6 +202,24 @@ function createManager(c, deps) {
     return { requests: out }
   }
 
+  // 완료 판정(설계 v0.2 §2.2) + 영수증 게시(§2.3). evidenceVerified(U10 최종 PASS) 전에는 shadow 만.
+  const P = IS.exPaths(c.exDir)
+  function receiptOut(id, raw) {
+    // 보관본(청구 접수 뒤 이동)은 존재가 아니라 내용으로 판정(코드 L2 r1): 같은 바이트 = archived, 다르거나 못 읽음 = 경보·재게시 안 함
+    const af = path.join(P.receipts, 'done', id + '.json')
+    if (fs.existsSync(af)) { let cur; try { cur = fs.readFileSync(af, 'utf8') } catch (e) { return 'archived-unreadable' } return cur === raw ? 'archived' : 'exists-different' }
+    const f = path.join(P.receipts, id + '.json')
+    try { if (IS.publishExclusive(f, raw)) return 'published' } catch (e) { return 'unwritable' }
+    let cur; try { cur = fs.readFileSync(f, 'utf8') } catch (e) { return 'unreadable' }
+    return cur === raw ? 'exists-same' : 'exists-different'
+  }
+  const readTranscript = deps.readTranscript || ((sid) => (c.txDir ? PR.readTranscriptStrict(path.join(c.txDir, sid + '.jsonl')) : { err: 'txdir-missing' }))
+  const subFpr = crypto.createHash('sha256').update(crypto.createPublicKey(deps.subPriv).export({ type: 'spki', format: 'der' })).digest('hex')
+  function progressStep() {
+    return PR.tick({ ledger: L, c: { project: c.project, repoRead, repoSession, branch, stateDir: c.stateDir, evidenceVerified: c.evidenceVerified === true }, rp: deps.sessionRp || c.sessionRp, now, readTranscript, probe,
+      readApproval: (id) => JSON.parse(fs.readFileSync(path.join(appDir, id + '.json'), 'utf8')), digest: (a) => X.digest(X.DOMAIN.aDigest, X.A_FIELDS, a), receiptOut, subPriv: deps.subPriv, subFpr })
+  }
+
   function tick() {
     const results = []; const al = alerter(c.stateDir, deps.notify || (() => false), now)
     const dvR = step('delegation', () => loadDelegation()); const dv = dvR.ok === true ? dvR : null
@@ -205,6 +227,14 @@ function createManager(c, deps) {
     if (!dv) al.raise('delegation-invalid:' + (dvR.reason || dvR.error), `MAIA 관리기(${c.project}): 위임서를 쓸 수 없습니다(${dvR.reason || dvR.error}). 새 작업 발급을 멈췄습니다.`)
     else if (Date.parse(dv.d.expires_at) - now() < LIMITS.D_EXPIRY_WARN_MS) al.raise('delegation-expiring:' + dv.d.delegation_id, `MAIA 관리기(${c.project}): 위임서가 ${dv.d.expires_at} 에 만료됩니다. 만료되면 조용히 멈춥니다 — 갱신 서명이 필요합니다.`)
     results.push(step('sweep', () => L.sweep()))
+    const pg = step('progress', () => progressStep()); results.push(pg)
+    for (const a of pg.alerts || []) al.raise(a.key, a.msg)
+    for (const r of pg.results || []) {
+      if (r.receipt === 'key-rotated' || r.receipt === 'archived-unreadable') al.raise('receipt-' + r.receipt + ':' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 영수증을 다시 낼 수 없습니다(${r.receipt}). 확인 필요.`)
+      if (r.receipt === 'exists-different') al.raise('receipt-conflict:' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 영수증 파일이 원장과 다릅니다. 교환 폴더 변조 가능성 — 확인 필요.`)
+      if (r.hold === 'baseline-missing') al.raise('baseline-missing:' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 에 발사 기준이 없어 완료를 판정할 수 없습니다.`)
+      if (r.reason && /^(done|fail|delivered|started):/.test(r.reason)) al.raise('progress-apply:' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 진행 기록 실패(${r.reason}).`)
+    }
     results.push(step('inbox', () => ({ received: I.receiveTick({ inbox: c.inbox, ledger: L, now }) })))
     results.push(deps.release ? step('release', () => ({ released: RL.releaseTick(L, { ...deps.release, exDir: c.exDir, now, publish: () => issuer.publishState() }) })) : { step: 'release', skipped: 'evidence-readers-missing' })
     results.push(step('nextcycle', () => NC.convertDone({ ledger: L, inbox: c.inbox, handoffRoot: c.handoffRoot, area: c.area, project: c.project, repoDir: c.repo, synthetic: !!deps.synthetic, stateDir: c.stateDir })))
@@ -225,7 +255,7 @@ function createManager(c, deps) {
     return { at: iso(now()), results, alerts: al.flush() }
   }
 
-  return { tick, loadDelegation, buildApproval: (t, ev, pre, dv, ms, nonce) => buildApproval(c, t, ev, pre, dv, ms, nonce) }
+  return { tick, loadDelegation, receiptOut, buildApproval: (t, ev, pre, dv, ms, nonce) => buildApproval(c, t, ev, pre, dv, ms, nonce) }
 }
 
 // 텔레그램 알림(기존 MAIA 알림 설정 형식 {telegram_token, chat_id}). 설정이 없거나 읽기 실패 = 보내지 않음(false → 다음 주기 재시도).
