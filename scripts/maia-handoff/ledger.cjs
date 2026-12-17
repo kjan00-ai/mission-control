@@ -27,6 +27,7 @@ const NEXT = Object.freeze({
   started: ['done', 'failed'],
   'delivery-unconfirmed': ['started', 'failed', 'expired'],
 })
+const PERIODIC_RE = /^\d{8}-[1-9]$/ // D1 주기 대상 ID(subjects.cjs 가 만드는 형식)
 const HALT_FAILS = Object.freeze(['boundary', 'post-check', 'secret'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 const HEX64 = /^[0-9a-f]{64}$/
@@ -246,6 +247,9 @@ function openLedger(dir, opts) {
         if (st.signals.has(q.signal_id)) { emit('superseded', { signal_id: q.signal_id, return_comment_id: q.return_comment_id }); return no('signal-consumed') }
         const subj = q.subject_kind + '\u0000' + q.subject_id
         for (const t of st.tasks.values()) if (t.subject === subj && occupies(t)) return no('subject-occupied')
+        // D1(2026-12-17): 주기 대상(날짜-순번)은 종류당 진행 중 1개 — 공급원 조회와 예약 사이 경합(자정 전후 두 목록)을 예약 거래 안에서 막는다.
+        // 주기 대상이 아닌 종류는 기존대로 동시 진행 허용(수량 상한만).
+        if (PERIODIC_RE.test(q.subject_id)) for (const t of st.tasks.values()) if (t.subject.split('\u0000')[0] === q.subject_kind && !TERMINAL.includes(t.state)) return no('kind-active')
         const ats = st.reservedAt.get(q.delegation_id) || []
         if (ats.length + 1 > q.max_tasks) return no('quota-total')
         if (ats.filter((x) => st.now - x < LIMITS.DAY_MS).length + 1 > q.max_tasks_per_day) return no('quota-day')
@@ -365,7 +369,10 @@ function openLedger(dir, opts) {
     // §2.5A-B3 상태 게시의 원천(서명·게시는 호출자). active = 세션 미해제 발사 작업, 사전순, 생략 없음(상한은 fire 가 강제).
     stateView: () => tx((st) => ({ ok: true, ledger_seq: st.seq, ledger_head: st.head, rev_seq: st.revCk.seq, rev_head: st.revCk.head, halted: !!(st.halted || st.revBlocked),
       active: unreleased(st).map((t) => [t.id, t.session_id, t.approval_sha, t.state].join(':')).sort() })),
+    // D1(2026-12-17 대표 확정): 대상 공급원용 읽기 전용 조회 — 종류 하나의 대상별 상태·점유 여부
+    subjectRows: (kind) => tx((st) => ({ ok: true, rows: [...st.tasks.values()].filter((t) => t.subject.split('\u0000')[0] === kind)
+      .map((t) => ({ subject_id: t.subject.split('\u0000')[1], state: t.state, occupies: occupies(t), active: !TERMINAL.includes(t.state) })) })),
   }
 }
 
-module.exports = { clearStuckRecover, openLedger, load, replay, lineSha, LIMITS, NEXT, TERMINAL, GENESIS, procStart, defaultAlive, P }
+module.exports = { PERIODIC_RE, clearStuckRecover, openLedger, load, replay, lineSha, LIMITS, NEXT, TERMINAL, GENESIS, procStart, defaultAlive, P }

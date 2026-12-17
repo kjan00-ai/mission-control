@@ -14,6 +14,7 @@ const CD = require('./candidates.cjs')
 const I = require('./inbox.cjs')
 const B = require('./handoff-bus.cjs')
 const NC = require('./nextcycle.cjs')
+const SU = require('./subjects.cjs')
 const { chain } = require('./fixtures/a4-test-signer.cjs')
 
 const c = chain()
@@ -36,7 +37,10 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 // 한 순환: 신호 sig → 후보 → 반환 → 예약·발급·발사·완료 → 인계 청구 → 다음 신호
 function cycle(w, sig, subject, k) {
   const head = spawnSync('git', ['-C', w.repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
-  const m = CD.makeList({ signal_id: sig, dv, head, subjects: [{ kind: 'mc-doc-one-v1', subject_id: subject }], occupied: () => false, now: w.clock.t })
+  let subjects = [{ kind: 'mc-doc-one-v1', subject_id: subject }]
+  if (subject === null) { const su = SU.fromLedger(w.ledger, { kind: 'mc-doc-one-v1', now: w.clock.t, perDay: dv.d.max_tasks_per_day }); assert.ok(su.ok, su.reason); subjects = su.subjects; assert.strictEqual(subjects.length, 1, JSON.stringify(su)) }
+  const occ = new Set(w.ledger.subjectRows('mc-doc-one-v1').rows.filter((r) => r.occupies).map((r) => r.subject_id))
+  const m = CD.makeList({ signal_id: sig, dv, head, subjects, occupied: (k, sid) => occ.has(sid), now: w.clock.t })
   assert.ok(m.list, m.reason); assert.ok(w.store.save(m.list, m.list_sha).ok)
   w.clock.t += 60e3
   const cm = { id: 1000 + k, user: { login: 'kjan00-ai', type: 'User' }, body: `MAIA-NEXT v1 ${sig} ${m.list_sha} C1 ${H64('e')}`, created_at: iso(w.clock.t), updated_at: iso(w.clock.t) }
@@ -51,7 +55,7 @@ function cycle(w, sig, subject, k) {
   // WSL 쪽: 완료 증거 청구 게시 → 관리기 접수(원장) → ack → 송신 정리. 사람 손 없음.
   const claim = { schema: I.SCHEMA, handoff_id: 'H-' + id.toUpperCase(), task_id: id, commit: out, session_id: sess, completed_at: iso(w.clock.t), body_sha256: H64('b') }
   assert.ok(w.sender.claim(claim).ok); w.sender.tick(); I.receiveTick({ inbox: w.inbox, ledger: L, now: () => w.clock.t }); w.sender.tick()
-  return { id, out, claim }
+  return { id, out, claim, subject_id: subjects[0].subject_id }
 }
 
 test('U24 연속 2순환: 수동 청구·표지 보충 없이 신호→작업→완료→다음 신호, 재실행해도 중복 신호 0', () => {
@@ -131,4 +135,16 @@ test('L2 r2: 표지 주인 청구(B)가 앞선 불일치 청구(A)에 막히지 
   const b = cycle(w2, s1.event_id, 'MC_DESKTOP_B', 1)
   const legacy = B.promoteCompletion({ project: 'MC', session_id: b.claim.session_id, task_id: b.id, synthetic: true, commit: w2.commit('legacy'), evidence: ['old'], at: b.claim.completed_at }, w2.repo).event; B.writeEvent(w2.root, 'test', legacy)
   const r2 = w2.convert(); assert.strictEqual(r2.written.length, 0); assert.ok(r2.skipped.some((x) => x.reason === 'task-already-signaled')); assert.strictEqual(w2.signals().length, 2)
+})
+
+test('D1 대상 공급원(대표 확정 2026-12-17): 실제 공급원으로 같은 프로젝트 2순환 — 날짜-순번 대상이 이어지고 완료 대상은 다시 나오지 않음', () => {
+  const w = world(); const c0 = w.commit('seed')
+  const s0 = B.promoteCompletion({ project: 'MC', session_id: 'SESS-0', task_id: 'MC-SEED', synthetic: true, commit: c0, evidence: ['seed'], at: iso(w.clock.t) }, w.repo).event
+  assert.strictEqual(B.writeEvent(w.root, 'test', s0).status, 'written')
+  const a = cycle(w, s0.event_id, null, 1); assert.strictEqual(a.subject_id, SU.kstDay(w.clock.t) + '-1')
+  const r1 = w.convert(); assert.strictEqual(r1.written.length, 1, JSON.stringify(r1))
+  const b = cycle(w, r1.written[0].signal_id, null, 2); assert.strictEqual(b.subject_id, SU.kstDay(w.clock.t) + '-2')
+  assert.strictEqual(w.convert().written.length, 1)
+  const rows = w.ledger.subjectRows('mc-doc-one-v1').rows
+  assert.deepStrictEqual(rows.map((r) => [r.subject_id, r.state, r.occupies]).sort(), [[a.subject_id, 'done', true], [b.subject_id, 'done', true]])
 })
