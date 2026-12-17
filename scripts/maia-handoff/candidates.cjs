@@ -124,7 +124,7 @@ function acceptReturns(returns, o) {
   for (const r of returns) {
     const v = checkReturn(r, o); if (!v.ok) { out.push({ comment_id: r.comment_id, signal_id: r.signal_id, status: 'rejected', reason: v.reason }); continue }
     const task_id = o.taskIdFor(r, v.cand)
-    const q = { task_id, delegation_id: o.dv.d.delegation_id, sub_key_fpr: o.dv.d.sub_key_fpr, signal_id: r.signal_id, return_comment_id: r.comment_id, subject_kind: v.cand.kind, subject_id: v.cand.subject_id, max_tasks: o.dv.d.max_tasks, max_tasks_per_day: o.dv.d.max_tasks_per_day }
+    const q = { task_id, delegation_id: o.dv.d.delegation_id, sub_key_fpr: o.dv.d.sub_key_fpr, signal_id: r.signal_id, return_comment_id: r.comment_id, subject_kind: v.cand.kind, subject_id: v.cand.subject_id, list_sha: r.list_sha, candidate_id: r.candidate_id, max_tasks: o.dv.d.max_tasks, max_tasks_per_day: o.dv.d.max_tasks_per_day }
     const res = o.ledger.reserve(q)
     if (res.ok) out.push({ comment_id: r.comment_id, signal_id: r.signal_id, status: 'reserved', task_id, candidate_id: r.candidate_id, list_sha: r.list_sha, issuer_seq: res.issuer_seq })
     else out.push({ comment_id: r.comment_id, signal_id: r.signal_id, status: res.reason === 'signal-consumed' ? 'superseded' : res.reason === 'task-exists' ? 'already' : 'refused', reason: res.reason })

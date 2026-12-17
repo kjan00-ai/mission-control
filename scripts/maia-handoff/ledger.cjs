@@ -145,7 +145,7 @@ function replay(lines, now) {
     const f = x.f; const t = f.task_id ? tasks.get(f.task_id) : null
     switch (x.kind) {
       case 'reserved':
-        tasks.set(f.task_id, { id: f.task_id, state: 'reserved', at: Date.parse(x.at), delegation_id: f.delegation_id, sub_key_fpr: f.sub_key_fpr, signal_id: f.signal_id, subject: f.subject_kind + '\u0000' + f.subject_id, expires: null, stateAt: Date.parse(x.at) })
+        tasks.set(f.task_id, { id: f.task_id, state: 'reserved', at: Date.parse(x.at), issuer_seq: f.issuer_seq, list_sha: f.list_sha || null, candidate_id: f.candidate_id || null, delegation_id: f.delegation_id, sub_key_fpr: f.sub_key_fpr, signal_id: f.signal_id, subject: f.subject_kind + '\u0000' + f.subject_id, expires: null, stateAt: Date.parse(x.at) })
         signals.set(f.signal_id, f.task_id)
         seqByDeleg.set(f.delegation_id, Math.max(seqByDeleg.get(f.delegation_id) || 0, f.issuer_seq))
         if (!reservedAt.has(f.delegation_id)) reservedAt.set(f.delegation_id, [])
@@ -240,6 +240,10 @@ function openLedger(dir, opts) {
       for (const k of ['task_id', 'delegation_id', 'signal_id', 'return_comment_id', 'subject_kind', 'subject_id']) if (typeof q[k] !== 'string' || !ID_RE.test(q[k])) return no('reserve-field:' + k)
       if (!HEX64.test(q.sub_key_fpr || '')) return no('reserve-field:sub_key_fpr')
       if (!Number.isSafeInteger(q.max_tasks) || !Number.isSafeInteger(q.max_tasks_per_day)) return no('reserve-field:quota')
+      // 2단계 관리기: 승인 재구성에 필요한 선택 결합(목록 해시·후보 ID). 있으면 형식 검사, 없으면 예전 줄(호환).
+      if ((q.list_sha === undefined) !== (q.candidate_id === undefined)) return no('reserve-field:list-binding')
+      if (q.list_sha !== undefined && !HEX64.test(q.list_sha)) return no('reserve-field:list_sha')
+      if (q.candidate_id !== undefined && !/^C[1-5]$/.test(q.candidate_id)) return no('reserve-field:candidate_id')
       return tx((st, emit) => {
         const b = blocked(st); if (b) return b
         if (st.tasks.has(q.task_id)) return no('task-exists')
@@ -254,7 +258,7 @@ function openLedger(dir, opts) {
         if (ats.length + 1 > q.max_tasks) return no('quota-total')
         if (ats.filter((x) => st.now - x < LIMITS.DAY_MS).length + 1 > q.max_tasks_per_day) return no('quota-day')
         const issuer_seq = (st.seqByDeleg.get(q.delegation_id) || 0) + 1
-        emit('reserved', { task_id: q.task_id, delegation_id: q.delegation_id, sub_key_fpr: q.sub_key_fpr, issuer_seq, signal_id: q.signal_id, return_comment_id: q.return_comment_id, subject_kind: q.subject_kind, subject_id: q.subject_id })
+        emit('reserved', { task_id: q.task_id, delegation_id: q.delegation_id, sub_key_fpr: q.sub_key_fpr, issuer_seq, signal_id: q.signal_id, return_comment_id: q.return_comment_id, subject_kind: q.subject_kind, subject_id: q.subject_id, ...(q.list_sha ? { list_sha: q.list_sha, candidate_id: q.candidate_id } : {}) })
         return { ok: true, issuer_seq }
       })
     },
