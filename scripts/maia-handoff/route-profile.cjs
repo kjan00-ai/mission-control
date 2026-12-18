@@ -25,6 +25,8 @@ const PROFILES = Object.freeze({
   // MAIA-ALLROUTES-2310: BC·SF (Windows 작업 폴더, 같은 호스트). 값은 이 표에서만 정한다.
   BC_DESKTOP: Object.freeze({ route: 'BC_DESKTOP', project: 'BC', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\best-consulting-hp', host: 'tenbillion' }),
   SF_DESKTOP: Object.freeze({ route: 'SF_DESKTOP', project: 'SF', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\StarFollow', host: 'tenbillion' }),
+  // A4 Windows 이전(설계 2026-12-19 v0.3): MC 위임 작업 전용 Windows clone. 대표님 개발 경로 MC_DESKTOP(WSL)은 그대로.
+  MC_WIN: Object.freeze({ route: 'MC_WIN', project: 'MC', platform: 'win32', cwd: 'D:\\Projects\\Ai-Insight\\mission-control-maia', host: 'tenbillion' }),
 })
 const PIPE_DIR = '\\\\.\\pipe\\'
 const PIPE_RE = /^\\\\\.\\pipe\\(LOCAL\\cc-msg-[0-9a-f]{32})$/

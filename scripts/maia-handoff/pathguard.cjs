@@ -11,6 +11,7 @@
 // - 내용: UTF-8(엄격) 또는 BOM 있는 UTF-16 만 해석, 그 밖(NUL 포함 바이너리·잘못된 인코딩)은 검사 불가 = 허용하지 않음.
 'use strict'
 const fs = require('fs')
+const SR = require('./saferead.cjs')
 const path = require('path')
 const { spawnSync } = require('child_process')
 const X = require('./delegation.cjs')
@@ -160,7 +161,9 @@ function safeFile(repoReal, rel, o) {
     }
     const real = fs.realpathSync.native(cur)
     if (real !== cur || !underRoot(real, repoReal, isWin(o))) return no('alias')
-    const buf = fs.readFileSync(cur)
+    const rb = SR.readBounded(cur, LIMITS.MAX_SCAN_BYTES) // 크기 확인과 읽기 사이에 커져도 상한 밖은 읽지 않는다(v0.3 코드 L2 r2)
+    if (rb.raw === undefined) return no(rb.err === 'too-large' ? 'too-large' : rb.missing ? 'missing' : 'io-error')
+    const buf = rb.buf
     return { ok: true, abs: cur, buf }
   } catch (e) { return no(e && e.code === 'ENOENT' ? 'missing' : 'io-error') }
 }

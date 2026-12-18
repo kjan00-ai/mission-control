@@ -8,6 +8,7 @@
 //   - 실패 사유는 원장 형식으로 표준화: 경계 위반 = boundary, 산출 검사 실패 = post-check, 비밀 = secret(셋은 원장 정지와 한 줄).
 //   - U10(관리기 계정의 전사·저장소·산출 읽기) 최종 PASS 전에는 예비 모드: 판정을 shadow/<id>.json 에만 쓰고 원장·영수증은 건드리지 않는다.
 const fs = require('fs')
+const SR = require('./saferead.cjs')
 const path = require('path')
 const crypto = require('crypto')
 const D = require('./doc-one.cjs')
@@ -25,8 +26,15 @@ const mapFail = (f) => (/^out-of-boundary/.test(f) ? 'boundary' : FAIL_MAP[f] ||
 const MAX_TX_BYTES = 64 * 1024 * 1024
 // 완료 판정용 전사 읽기(코드 L2 r1 BLOCKER): 해석 불가 줄이 하나라도 있으면 오류 — 깨진 줄에 경계 위반·개입이 숨을 수 있다.
 //   마지막 줄이 아직 쓰이는 중(개행 없음)이어도 오류 = 다음 주기.
-function readTranscriptStrict(file) {
-  let raw; try { const st = fs.statSync(file); if (st.size > MAX_TX_BYTES) return { err: 'too-large' }; raw = fs.readFileSync(file, 'utf8') } catch (e) { return { err: e.code === 'ENOENT' ? 'missing' : 'unreadable' } }
+// openNoFollow(선택, 설계 v0.3 §5-8): AI 계정 영역 읽기 — 심링크·재분석 지점 거부, 연 fd 로만 읽는다. EBUSY·EPERM 등 = unreadable(모름).
+function readTranscriptStrict(file, openNoFollow) {
+  let raw
+  if (openNoFollow) {
+    let fd; try { fd = openNoFollow(file) } catch (e) { return { err: e.code === 'ENOENT' ? 'missing' : 'unreadable' } }
+    try { const st = fs.fstatSync(fd); if (!st.isFile()) return { err: 'unreadable' }; if (st.size > MAX_TX_BYTES) return { err: 'too-large' }
+      const b = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const k = fs.readSync(fd, b, off, st.size - off, off); if (k <= 0) break; off += k } raw = b.subarray(0, off).toString('utf8')
+    } catch (e) { return { err: 'unreadable' } } finally { try { fs.closeSync(fd) } catch (e) { /* 닫힘 */ } }
+  } else { try { const st = fs.statSync(file); if (st.size > MAX_TX_BYTES) return { err: 'too-large' }; raw = fs.readFileSync(file, 'utf8') } catch (e) { return { err: e.code === 'ENOENT' ? 'missing' : 'unreadable' } } }
   if (raw.length && !raw.endsWith('\n')) return { err: 'partial-line' }
   const out = []
   for (const line of raw.split('\n')) { if (!line) continue; let j; try { j = JSON.parse(line) } catch (e) { return { err: 'corrupt-line' } } if (!isObj(j)) return { err: 'corrupt-line' }; out.push(j) }
@@ -53,6 +61,43 @@ function repoProbe(repo, branch) {
   return { head: h.stdout.trim(), tip: b.stdout.trim(), attached: sym.status === 0 && sym.stdout.trim() === 'refs/heads/' + branch, status: st }
 }
 // 발사 기준(issuer.baseline 훅): clean·HEAD = 브랜치 끝·붙어 있음 일 때만 { head }.
+// Windows 이전 설계 v0.3 §4-4: 관리기는 위임 폴더(AI 계정 소유)에서 git 을 실행하지 않는다. .git 의 ref 파일을 일반 파일로만 읽는다.
+//   읽는 파일 = .git/HEAD, .git/refs/heads/<branch>, .git/packed-refs(크기 상한). 심링크·재분석 지점 거부(openNoFollow), .git 이 폴더가 아니면(worktree 링크 등) 거부.
+//   작업 트리 상태(status)는 모른다 → noStatus 표시(judge 가 상태 비교를 건너뛴다, 잔여 위험 R4). 읽은 내용은 사유에 싣지 않는다.
+const REF_MAX = 1024 * 1024
+function readSmall(file, openNoFollow) {
+  let fd; try { fd = openNoFollow ? openNoFollow(file) : fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)) } catch (e) { return { err: e.code === 'ENOENT' ? 'missing' : 'unsafe' } }
+  try { const st = fs.fstatSync(fd); if (!st.isFile() || st.size > REF_MAX) return { err: 'unsafe' }; const b = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = fs.readSync(fd, b, off, st.size - off, off); if (n <= 0) return { err: 'short' }; off += n } return { text: b.toString('latin1') } } catch (e) { return { err: 'io' } } finally { try { fs.closeSync(fd) } catch (e) { /* 닫힘 */ } }
+}
+function refProbe(repo, branch, openNoFollow) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(branch || '') || branch.split('/').includes('..')) return { err: 'branch' }
+  const gd = path.join(repo, '.git'); let gst; try { gst = fs.lstatSync(gd) } catch (e) { return { err: 'repo-unreadable' } }
+  if (!gst.isDirectory() || gst.isSymbolicLink()) return { err: 'repo-not-clone' }
+  const h = readSmall(path.join(gd, 'HEAD'), openNoFollow); if (h.err) return { err: 'repo-unreadable' }
+  const want = 'ref: refs/heads/' + branch
+  const attached = h.text.replace(/\r?\n$/, '') === want
+  let tip = null
+  const lr = readSmall(path.join(gd, 'refs', 'heads', ...branch.split('/')), openNoFollow)
+  if (lr.text !== undefined) { const v = lr.text.trim(); if (/^[0-9a-f]{40}$/.test(v)) tip = v; else return { err: 'repo-unreadable' } }
+  else if (lr.err === 'missing') {
+    const pk = readSmall(path.join(gd, 'packed-refs'), openNoFollow)
+    if (pk.text !== undefined) for (const line of pk.text.split('\n')) { const m = /^([0-9a-f]{40}) (\S+)\r?$/.exec(line); if (m && m[2] === 'refs/heads/' + branch) tip = m[1] }
+    else if (pk.err !== 'missing') return { err: 'repo-unreadable' }
+  } else return { err: 'repo-unreadable' }
+  if (!tip) return { err: 'repo-unreadable' }
+  const head = attached ? tip : (/^[0-9a-f]{40}$/.test(h.text.trim()) ? h.text.trim() : null)
+  if (!head) return { err: 'repo-unreadable' }
+  return { head, tip, attached, status: [], noStatus: true }
+}
+// 미러 기준과 묶은 관리기용 probe: 위임 폴더 ref 가 미러 baseline 과 다르면(아직 번들 미수입·기준 갱신 미반영) 발사 보류.
+function mirrorProbe(mirrorTip, openNoFollow) {
+  return (repo, branch) => {
+    const p = refProbe(repo, branch, openNoFollow); if (p.err) return p
+    const m = mirrorTip(); if (!m || !m.head) return { err: 'mirror-' + ((m && m.reason) || 'unreadable') }
+    if (p.tip !== m.head) return { err: 'repo-not-at-baseline' }
+    return p
+  }
+}
 function baselineOf(repo, branch, probe) {
   const p = (probe || repoProbe)(repo, branch)
   if (p.err) return { reason: p.err }
@@ -93,7 +138,7 @@ function judge(t, a, ctx) {
   const r = ctx.repo
   if (!r || r.err) return { to: [], hold: (r && r.err) || 'repo-unreadable' }
   if (!r.attached || r.head !== t.baseline_head || r.tip !== t.baseline_head) return { to: started, fail: 'boundary', detail: 'head-moved' }
-  if (r.status.join('\0') !== '?? ' + a.output_rel) return { to: started, fail: 'boundary', detail: 'repo-changed-outside-output' }
+  if (!r.noStatus && r.status.join('\0') !== '?? ' + a.output_rel) return { to: started, fail: 'boundary', detail: 'repo-changed-outside-output' }
   const fc = fileCheck(t, a, ctx.repoRead, s.write)
   if (fc.hold) return { to: [], hold: fc.hold }
   if (fc.fail) return { to: started, fail: fc.fail, detail: fc.detail }
@@ -106,7 +151,10 @@ function judge(t, a, ctx) {
 function fileCheck(t, a, repoRead, write) {
   const g = PG.checkOutputFile(repoRead, a.output_rel)
   if (!g.ok) return g.reason === 'output-secret' ? { fail: 'secret', detail: 'output-secret' } : OUT_HOLD.has(g.reason) ? { hold: 'output-unreadable' } : { fail: 'post-check', detail: g.reason }
-  let buf; try { buf = fs.readFileSync(path.join(repoRead, ...a.output_rel.split('/'))) } catch (e) { return { hold: 'output-unreadable' } }
+  const rb = SR.readBounded(path.join(repoRead, ...a.output_rel.split('/')), D.SPEC.max_bytes) // 상한(v0.3 코드 L2 r2). 경로는 바로 앞 checkOutputFile 이 링크·별칭·하드링크를 확인했다
+  if (rb.err === 'too-large') return { fail: 'post-check', detail: 'file-size' }
+  if (rb.raw === undefined) return { hold: 'output-unreadable' }
+  const buf = rb.buf
   if (sha(buf) !== g.sha256) return { hold: 'output-changing' } // 두 읽기 사이 변경 = 다음 주기
   if (buf.length === 0 || buf.length > D.SPEC.max_bytes) return { fail: 'post-check', detail: 'file-size' }
   const text = buf.toString('utf8'); const ls = text.split('\n').map((x) => x.replace(/\r$/, '')).filter((x) => x.trim() !== '')
@@ -146,7 +194,7 @@ function tick(o) {
       if (repo === null) repo = probeSafe(o)
       j = judge(t, a, { entries: tx.entries, txErr: tx.err, repo, repoRead: o.c.repoRead, repoSession: o.c.repoSession, rp: o.rp, now })
       // 완료 직전 재확인(코드 L2 r1): 저장소(HEAD·브랜치·상태)와 산출 파일 해시가 판정 때와 같아야 기록. 다르면 다음 주기.
-      if (j.done) { const r2 = probeSafe(o); let f2 = null; try { f2 = sha(fs.readFileSync(path.join(o.c.repoRead, ...j.done.output_rel.split('/')))) } catch (e) { f2 = null }
+      if (j.done) { const r2 = probeSafe(o); const rb2 = SR.readBounded(path.join(o.c.repoRead, ...j.done.output_rel.split('/')), D.SPEC.max_bytes, o.openNoFollow); const f2 = rb2.buf ? sha(rb2.buf) : null // 재확인도 상한·무추종(코드 L2 r3)
         if (r2.err || r2.head !== repo.head || r2.tip !== repo.tip || r2.attached !== repo.attached || r2.status.join('\0') !== repo.status.join('\0') || f2 !== j.done.file_sha) { j = { hold: 'repo-changing' }; repo = null } }
     }
     const rec = { task_id: t.id, state: t.state, ...j }
@@ -182,4 +230,4 @@ function publishReceipts(o) {
   return out
 }
 
-module.exports = { readTranscriptStrict, mapFail, LIMITS, repoProbe, baselineOf, judge, fileCheck, apply, tick, publishReceipts, secIso }
+module.exports = { readTranscriptStrict, mapFail, LIMITS, repoProbe, refProbe, mirrorProbe, baselineOf, judge, fileCheck, apply, tick, publishReceipts, secIso }

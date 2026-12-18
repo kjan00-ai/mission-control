@@ -19,7 +19,8 @@ const LF = require('./lockfile.cjs')
 const hidFor = (taskId) => 'RC-' + taskId.toUpperCase() // 인계 ID(대문자·파일명 안전). 작업당 1개
 const sha256 = (b) => require('crypto').createHash('sha256').update(b).digest('hex')
 
-// o = { repo(위임 폴더), branch, ex(교환 폴더), project, loadDv() → verifyDelegation 결과, sender(inbox.createSender), stateDir, probe? }
+// o = { repo(위임 폴더), branch, ex(교환 폴더), project, loadDv() → verifyDelegation 결과, sender(inbox.createSender), stateDir, probe?,
+//       bundle?(Windows 이전 설계 v0.3 §4-3: 커밋을 번들 파일로도 낸다), allowDirty?(§4-5: 산출 외 작업 트리 변경이 있어도 커밋 — 경고만) }
 function createCommitter(o) {
   const probe = o.probe || PR.repoProbe
   const P = IS.exPaths(o.ex)
@@ -33,27 +34,47 @@ function createCommitter(o) {
     if (!p.attached || p.head !== p.tip) return { hold: 'head-not-branch' }
     const rel = r.output_rel; const fpath = path.join(repo, ...rel.split('/'))
     let buf; try { buf = fs.readFileSync(fpath) } catch (e) { buf = null }
+    const dirty = (st) => st.filter((x) => x !== '?? ' + rel && x !== 'D  ' + rel).length > 0
     if (p.head === r.baseline_head) {
-      if (p.status.join('\0') !== '?? ' + rel) return { hold: 'worktree-unexpected' }
+      if (!p.status.includes('?? ' + rel) || (!o.allowDirty && p.status.join('\0') !== '?? ' + rel)) return { hold: 'worktree-unexpected' }
       if (!buf || sha256(buf) !== r.file_sha) return { hold: 'output-differs' }
       const mk = DC.makeCommit(repo, { task_id: r.task_id, baseline_head: r.baseline_head, output_rel: rel, completed_at: r.completed_at, receipt_sha: rsha }, buf)
       if (mk.reason) return { hold: 'commit-' + mk.reason }
       const v = DC.verifyDocCommit(repo, mk.commit, { parent: r.baseline_head, output_rel: rel, file_sha: r.file_sha }); if (!v.ok) return { hold: 'commit-verify-' + v.reason }
       if (DC.git(repo, ['update-ref', 'refs/heads/' + o.branch, mk.commit, r.baseline_head]).status !== 0) return { hold: 'ref-race' }
       if (!syncIndex(repo)) return { hold: 'index-sync' } // 청구 전에 작업 폴더가 clean 이어야 한다 — 다음 주기 재발견 경로가 맞춘다(코드 L2 r1)
-      return { commit: mk.commit, created: true }
+      return { commit: mk.commit, created: true, warn: dirty(p.status) ? 'worktree-dirty' : undefined }
     }
     // 재발견: HEAD 가 이 영수증의 결정적 커밋인가(내용은 HEAD 의 blob 으로 다시 계산)
     const v = DC.verifyDocCommit(repo, p.head, { parent: r.baseline_head, output_rel: rel, file_sha: r.file_sha }); if (!v.ok) return { hold: 'head-unexpected' }
     const blob = DC.git(repo, ['cat-file', 'blob', v.blob], { buffer: true }); if (blob.status !== 0) return { hold: 'blob-unreadable' }
     const mk = DC.makeCommit(repo, { task_id: r.task_id, baseline_head: r.baseline_head, output_rel: rel, completed_at: r.completed_at, receipt_sha: rsha }, blob.stdout)
     if (mk.reason || mk.commit !== p.head) return { hold: 'head-not-canonical' }
+    if (o.allowDirty) { // 커밋은 작업 트리와 무관 — 산출 파일 인덱스 상태만 맞춘다(다른 변경은 그대로, 경고)
+      if (p.status.includes('D  ' + rel) || p.status.includes('?? ' + rel)) { if (!buf || sha256(buf) !== r.file_sha || !syncIndex(repo)) return { hold: 'worktree-unexpected' } }
+      return { commit: p.head, reused: true, warn: dirty(p.status) ? 'worktree-dirty' : undefined }
+    }
     if (p.status.length) { // 참조 갱신 뒤·인덱스 맞춤 전 종료 = 정확히 "D  rel" + "?? rel" 일 때만 맞춘다 — 다른 변경이 있으면 인덱스를 건드리지 않는다(코드 L2 r1)
       if (p.status.join('\0') !== ['?? ' + rel, 'D  ' + rel].sort().join('\0')) return { hold: 'worktree-unexpected' }
       if (!buf || sha256(buf) !== r.file_sha || !syncIndex(repo)) return { hold: 'worktree-unexpected' }
       const p2 = probe(repo, o.branch); if (p2.err || p2.status.length) return { hold: 'worktree-unexpected' }
     }
     return { commit: p.head, reused: true }
+  }
+
+  // 번들(설계 v0.3 §4-3): 전용 ref refs/maia/claim/<hid> → 커밋, <영수증 baseline>..그 ref 번들을 청구 폴더에 배타 게시(청구 .json 보다 먼저).
+  //   이미 게시돼 있으면 그대로(관리기는 처음 본 사본만 쓴다). ref 가 다른 커밋을 가리키면 보류.
+  function publishBundle(repo, hid, base, commit) {
+    const ref = 'refs/maia/claim/' + hid
+    const cur = DC.git(repo, ['rev-parse', '--verify', '-q', ref])
+    if (cur.status === 0) { if (String(cur.stdout).trim() !== commit) return { hold: 'claim-ref-differs' } } else if (DC.git(repo, ['update-ref', ref, commit, '0'.repeat(40)]).status !== 0) return { hold: 'claim-ref' }
+    const dst = path.join(o.sender.paths.IN.root, hid + '.bundle')
+    if (fs.existsSync(dst)) return { ok: true, existing: true }
+    const tmp = path.join(o.stateDir, hid + '.bundle.tmp-' + process.pid)
+    try {
+      if (DC.git(repo, ['bundle', 'create', '-q', tmp, base + '..' + ref]).status !== 0) return { hold: 'bundle-create' }
+      IS.publishExclusive(dst, fs.readFileSync(tmp)); return { ok: true }
+    } catch (e) { return { hold: 'bundle-publish' } } finally { try { fs.unlinkSync(tmp) } catch (e) { /* 없음 */ } }
   }
 
   function tick() {
@@ -75,6 +96,7 @@ function createCommitter(o) {
         const csha = RC.contentSha(r)
         const c = ensureCommit(repo, r, csha)
         if (c.hold) { results.push({ task_id: r.task_id, status: 'hold', reason: c.hold }); continue }
+        if (o.bundle) { const b = publishBundle(repo, hid, r.baseline_head, c.commit); if (b.hold) { results.push({ task_id: r.task_id, status: 'hold', reason: b.hold }); continue } }
         const cl = o.sender.claim({ schema: I.SCHEMA, handoff_id: hid, task_id: r.task_id, commit: c.commit, session_id: r.session_id, completed_at: r.completed_at, body_sha256: csha })
         results.push({ task_id: r.task_id, status: cl.ok ? 'claimed-now' : 'claim-failed', reason: cl.reason, commit: c.commit, created: !!c.created, reused: !!c.reused, warn: c.warn })
       }

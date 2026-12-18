@@ -25,7 +25,7 @@ function cleanEnv(extra) {
 function git(repo, args, o) {
   o = o || {}
   const env = cleanEnv(o.env)
-  return spawnSync('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=' + os.devNull, '-c', 'i18n.commitEncoding=UTF-8', ...args], { encoding: o.buffer ? 'buffer' : 'utf8', input: o.input, env, timeout: 30000, maxBuffer: 8 * 1024 * 1024, windowsHide: true })
+  return spawnSync('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=' + os.devNull, '-c', 'i18n.commitEncoding=UTF-8', ...args], { encoding: o.buffer ? 'buffer' : 'utf8', input: o.input, env, timeout: 30000, maxBuffer: 8 * 1024 * 1024, windowsHide: true })
 }
 const out = (r) => (r.status === 0 ? String(r.stdout).trim() : null)
 

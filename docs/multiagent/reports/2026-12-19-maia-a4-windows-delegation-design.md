@@ -131,6 +131,7 @@ v0.1 의 "`-c safe.directory=<경로>` 로 관리기가 위임 폴더에서 git 
 ## 7. 대표님 결정 사항
 
 - **D1 kjan0 관리자 권한**: (a) 현 상태 유지 + R1 을 잔여 위험으로 기록(시범 운영, 문서 작업 위임만), (b) kjan0 를 일반 사용자로 내리고 별도 관리자 계정 사용. 권고: 시범 단계는 (a), 코드 작업 위임으로 넓히기 전에 (b) 재검토.
+  - **확정(2026-12-19 대표님): (a).** 코드 작업 위임으로 넓히기 전에 (b) 재검토.
 
 ## 8. 잔여 위험
 
@@ -139,3 +140,30 @@ v0.1 의 "`-c safe.directory=<경로>` 로 관리기가 위임 폴더에서 git 
 - **R3** 위임 세션이 Windows 라 MC 의 WSL 전용 도구는 못 쓴다. doc-one 은 문서만 쓰므로 영향 없음.
 - **R4** 관리기의 작업 트리 깨끗함 판정 제거(§4-5).
 - **R5** 미러 기준 갱신은 GitHub 를 신뢰한다(대표님이 push 한 `main`). push 권한은 대표님만(T3).
+
+## 9. 구현 기록 (2026-12-19, 코드 L2 r1 반영)
+
+구현 파일: `scripts/maia-handoff/{mirror,gitguard,saferead,manager-main}.cjs`(새), `progress.cjs`(refProbe·mirrorProbe), `manager.cjs`(Windows 배치·DPAPI 하위 키·청구 알림), `inbox.cjs`(분리 ack·accept 훅·안전 읽기), `committer.cjs`(번들·더러운 트리 허용), `doccommit.cjs`(fsmonitor 끔), `handoff-bus.cjs`(GIT_* 제거), `install/{a4-win-setup.ps1,a4-app-manifest.cjs,app-manifest.json}`. 시험 `winchain.test.cjs`.
+
+코드 L2 r1(Codex CHANGES — BLOCKER 2·IMPORTANT 5, Gemini CHANGES — BLOCKER 2·IMPORTANT 2·MINOR 1)으로 설계에서 바뀐 점:
+
+- **git 감시가 환경까지 본다.** `-C` 만 보면 상속된 `GIT_DIR` 가 다른 저장소를 가리켜도 통과했다(Codex 실제 재현). 이제 git 호출의 실효 환경에 허용 목록 밖 `GIT_*` 가 있으면 거부한다. 허용 = 설정 차단 고정값 3개(`GIT_CONFIG_NOSYSTEM=1`·`GIT_CONFIG_GLOBAL=<null>`·`GIT_TERMINAL_PROMPT=0`)와 작성자 신원 6개. 셸 실행(`exec`·`shell:true`)은 내용과 무관하게 전부 거부한다(cmd 이스케이프로 문자열 검사 우회 — Gemini). 진입점은 시작 때 상속 `GIT_*` 를 지우고, `handoff-bus` 커밋 확인도 `GIT_*` 를 버린다.
+- **배포 원천 = 대표님이 push 한 GitHub 커밋.** 처음 안은 AI 계정이 고칠 수 있는 로컬 클론과 그 클론에서 만든 목록을 믿었다(Codex BLOCKER). 이제 `deploy -Commit <40자>` 가 `raw.githubusercontent.com/<repo>/<커밋>/` 에서 배포 목록(`install/app-manifest.json`, 저장소에 커밋됨)과 각 파일을 직접 받아 해시를 대조한다. 목록이 코드와 같은지는 시험이 지킨다. 이전 판은 지우지 않고 `app.old-<시각>` 으로 남긴다(스크립트는 아무것도 지우지 않는다).
+- **번들 수입은 시도 단위.** 한 시도는 관리기 사본만 검증·수입하고, 실패하면 사본·격리 ref 를 버린다 → 다음 주기에 새 바이트로 다시. "처음 본 바이트 영구 고정"은 안전에 필요 없었고, 잘못된 첫 번들이 사람 손을 요구했다(Gemini). 미러 끝과 같은 커밋을 청구해도 영수증과 대조한다(Codex 재현: 검증 없이 접수되던 지름길).
+- **AI 영역 파일 읽기 통일.** 요청·청구(접수·다음 신호 재읽기)는 `saferead.readBounded`(무추종 열기, 연 fd 로 크기 상한 먼저, 사유 코드만)로 읽는다. 옛 WSL 모드의 청구 읽기는 기존 동작 유지.
+- **청구 보류 알림.** 접수 보류·충돌·거부·과대·읽기 불가는 텔레그램 알림(인계 ID·사유 코드만, 6시간 억제). `.conflict` 표지는 송신(AI) 쪽 신호라 AI 가 순환을 멈출 수 있지만, AI 는 원래 보내지 않는 것으로도 멈출 수 있으므로 무결성 문제가 아니라 알림 대상으로 둔다.
+- **`verify` 강화.** 위험 권한에 하위 삭제(DELETE_CHILD) 추가, AI 쓰기 폴더는 폴더 자체 ACE 와 파일 상속 ACE 를 나눠 판정, 설치 직후 SDDL(`C:\ProgramData\maia\acl-baseline.json`)과 대조, 관리기 폴더 아래 재분석 지점·AI 소유 항목 탐지.
+- **경로 이름.** 진입점이 모듈 적재 전에 `MC_QUEUE_ROUTE=<설정 route>` 를 둔다(없으면 Windows 에서 `MC_DESKTOP` 로 실패 — Codex 재현).
+
+남은 실측(Windows 에서만 가능): ACL 실제 거동·DPAPI 왕복·`deploy` 내려받기·관리기 예약 작업(M1·M3·M7).
+
+코드 L2 r2(Codex CHANGES — IMPORTANT 4·MINOR 1, BLOCKER 없음 / Gemini PASS)·r3(Codex CHANGES — IMPORTANT 2 / Gemini CHANGES — 감시 계약 1건) 반영:
+
+- **git 감시 전역 옵션 = 허용 목록.** r2 에서 두 번째 `-C`·`--git-dir` 가 첫 `-C` 검사를 덮어쓰는 것이 재현됐고, r3 에서 붙여 쓴 `-C/x`·`-ckey=v`·임의 `-c` 값(`core.worktree` 등)이 지적됐다. 이제 하위 명령 앞 구간에는 `-c <허용 설정>` 쌍(관리기가 실제로 쓰는 7개, 정확한 값)만 허용하고 그 밖의 전역 옵션은 모두 거부한다. 하위 명령 뒤(`rev-parse --git-dir` 등)는 보지 않는다.
+- **산출 파일 읽기는 끝까지 상한.** `pathguard.checkOutputFile`·`progress.fileCheck`·완료 직전 재확인 모두 `readBounded`(fstat 상한 먼저, 원본 바이트 반환). 재확인은 Windows 무추종 열기도 쓴다.
+- **`verify` 가 관리기 폴더 아래 모든 항목의 권한을 본다**(app 의 코드 파일 포함 — AI 쓰기 권한·예상 밖 계정·AI 소유·재분석 지점). 열거·권한 읽기 실패도 어긋남으로 센다.
+- **`claims\done`·`claims\stale` 를 설치 때 미리 만든다.** AI 는 하위 폴더를 만들 수 없으므로 송신 쪽 정리가 조용히 실패했다(r2).
+- **배포 목록을 관리자 준비 폴더 안에 받는다.** kjan0 가 쓸 수 있는 `TEMP` 에서 목록을 바꿔치기해 빈 배포를 만들 수 있었다(r3). 필수 파일·진입점·중복 경로를 확인한 뒤에만 교체한다.
+- **알림 상태 보강**(not-file·inbox-unreadable·reject-record-failed). 수신 폴더가 아직 없으면 청구 없음으로 본다.
+
+L2 는 3라운드 상한으로 종료. 마지막 라운드 지적은 모두 반영했고 재검토는 하지 않았다(미검증 범위: 위 r3 수정분). Windows 실제 거동(ACL·DPAPI·내려받기·예약 작업)은 M1~M8 실측으로 확인한다.

@@ -11,18 +11,19 @@
 const fs = require('fs')
 const path = require('path')
 const B = require('./handoff-bus.cjs')
+const SR = require('./saferead.cjs')
 const I = require('./inbox.cjs')
 const LF = require('./lockfile.cjs')
 const RC = require('./receipt.cjs')
 const DC = require('./doccommit.cjs')
 
 // 접수 폴더(수신함 자체 + done/)의 청구 파일을 읽어 해석. 이름 = <handoff_id>.json
-function readClaims(inbox) {
+function readClaims(inbox, openNoFollow) {
   const out = []; const bad = []
   for (const dir of [inbox, I.inboxPaths(inbox).done]) {
     let ns = []; try { ns = fs.readdirSync(dir) } catch (e) { continue }
     for (const n of ns.filter((x) => x.endsWith('.json')).sort()) {
-      let raw; try { raw = fs.readFileSync(path.join(dir, n), 'utf8') } catch (e) { bad.push({ file: n, reason: 'read' }); continue }
+      const rb = SR.readBounded(path.join(dir, n), I.LIMITS.MAX_BYTES, openNoFollow); if (rb.raw === undefined) { bad.push({ file: n, reason: 'read' }); continue } const raw = rb.raw // AI 영역: 심링크 거부·크기 상한(v0.3 코드 L2 r1)
       const d = I.decodeClaim(raw, n.slice(0, -5)); if (!d.claim) { bad.push({ file: n, reason: d.reason }); continue }
       out.push(d.claim)
     }
@@ -40,7 +41,7 @@ const markFile = (o, id) => path.join(o.stateDir, 'marks', id + '.json')
 function readMark(o, id) { try { const j = JSON.parse(fs.readFileSync(markFile(o, id), 'utf8')); return j && typeof j.event_id === 'string' ? j.event_id : { bad: true } } catch (e) { return e.code === 'ENOENT' ? null : { bad: true } } }
 function convertLocked(o) {
   const st = o.ledger.snapshot().st
-  const { claims, bad } = readClaims(o.inbox)
+  const { claims, bad } = readClaims(o.inbox, o.openNoFollow)
   const res = { written: [], duplicate: [], skipped: bad.map((b) => ({ ...b, reason: 'claim:' + b.reason })) }
   const skip = (c, reason) => res.skipped.push({ handoff_id: c.handoff_id, task_id: c.task_id, reason })
   const signaled = new Map() // task_id → 이미 있는 완료 이벤트 ID(표지 없이 만들어진 옛 이벤트 대비)

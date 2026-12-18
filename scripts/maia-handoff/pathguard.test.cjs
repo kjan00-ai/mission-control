@@ -211,6 +211,6 @@ test('회귀: BOM 있는 잘못된 UTF-16(홀수 길이·짝 없는 대리쌍)�
 })
 test('L2 회귀: 완료 검사 중 읽기 오류는 예외가 아니라 거부', () => {
   const { r } = repo(); const rr = fs.realpathSync.native(r); const rel = 'docs/multiagent/doc-one/E.md'; fs.writeFileSync(path.join(rr, ...rel.split('/')), 'ok\n')
-  const orig = fs.readFileSync; fs.readFileSync = function (f, ...a) { if (String(f).endsWith('E.md')) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e } return orig.call(this, f, ...a) }
-  try { assert.strictEqual(G.checkOutputFile(rr, rel).reason, 'output-io-error') } finally { fs.readFileSync = orig }
+  const orig = fs.openSync; fs.openSync = function (f, ...a) { if (String(f).endsWith('E.md')) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e } return orig.call(this, f, ...a) }
+  try { assert.strictEqual(G.checkOutputFile(rr, rel).reason, 'output-io-error') } finally { fs.openSync = orig }
 })

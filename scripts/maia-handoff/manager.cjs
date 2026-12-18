@@ -27,6 +27,9 @@ const B = require('./handoff-bus.cjs')
 const RL = require('./release.cjs')
 const LF = require('./lockfile.cjs')
 const PR = require('./progress.cjs')
+const SR = require('./saferead.cjs')
+const MI = require('./mirror.cjs')
+const ROUTE = require('./route-profile.cjs')
 
 const LIMITS = Object.freeze({ TICK_MS: 30e3, APPROVAL_MS: 3600e3, ISSUE_WINDOW_MS: 10 * 60e3, ALERT_REPEAT_MS: 6 * 3600e3, D_EXPIRY_WARN_MS: 24 * 3600e3, MAX_REQ_SCAN: 50, LOG_MAX_BYTES: 5 * 1024 * 1024 })
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -81,6 +84,8 @@ function alerter(stateDir, notify, now) {
 }
 
 // c(설정): { project, rp:{project,route}, repo(realpath), approvalDir, exDir, inbox, handoffRoot, area, stateDir, candDir, postDir, sendApprovalFile, target, author, rootFprFile }
+//   Windows 배치(설계 2026-12-19 v0.3) = c.mirror(관리기 소유 bare 저장소) + c.claimsAck(관리기 ack 폴더)가 있을 때:
+//   위임 폴더에서 git 을 실행하지 않는다 — 기준 = 미러 브랜치, 위임 폴더는 ref 파일만 읽음, 청구는 번들 수입·미러 전진 뒤에만 접수, 다음 신호 커밋 검증은 미러에서.
 // deps: { ledger, subPriv, now(), head()→HEX40, transport?:{list,post,comments}, release?:release.cjs deps(증거 읽기), notify(msg)→bool, synthetic? }
 function createManager(c, deps) {
   const now = deps.now || Date.now
@@ -89,7 +94,11 @@ function createManager(c, deps) {
   const appDir = path.join(c.approvalDir, 'doc-one-v2')
   // 설계 v0.2 §2.1: 위임 전용 작업 폴더. repoRead = 관리기가 읽는 경로, repoSession = 위임 세션이 보는 경로(같은 폴더), branch = 위임 브랜치.
   const repoRead = c.repoRead || c.repo; const repoSession = c.repoSession || c.repo; const branch = c.branch || 'maia/doc-one'
-  const probe = deps.probe || PR.repoProbe
+  const winMode = typeof c.mirror === 'string' && !!c.mirror
+  if (winMode && (typeof c.claimsAck !== 'string' || !c.claimsAck)) throw new Error('config-missing:claimsAck')
+  const openNF = winMode ? (deps.openNoFollow || ROUTE.make(c.route, process.platform).openNoFollow) : null
+  const mirrorTip = () => MI.tip(c.mirror, branch)
+  const probe = deps.probe || (winMode ? PR.mirrorProbe(mirrorTip, openNF) : PR.repoProbe)
   const issuer = IS.createIssuer({ ledger: L, ex: c.exDir, project: c.project, subPriv: deps.subPriv, now, baseline: () => PR.baselineOf(repoRead, branch, probe) })
   if (issuer.reason) throw new Error('issuer:' + issuer.reason)
   const handledReq = new Set()
@@ -188,7 +197,7 @@ function createManager(c, deps) {
     for (const n of names) {
       if (worked >= LIMITS.MAX_REQ_SCAN) break // 상한은 '실제로 처리한 요청' 수(코드 L2 r1: 처리한 파일이 앞을 막지 않게)
       const id = n.slice(0, -5); if (!ID_RE.test(id)) continue
-      let raw; try { raw = fs.readFileSync(path.join(P.requests, n), 'utf8') } catch (e) { continue }
+      const rb = SR.readBounded(path.join(P.requests, n), IS.LIMITS.MAX_REQ_BYTES, openNF || undefined); if (rb.raw === undefined) continue; const raw = rb.raw // AI 영역(v0.3 코드 L2 r1)
       const key = id + ':' + sha(raw); if (handledReq.has(key)) continue
       if (fs.existsSync(path.join(P.permits, id + '.json'))) { handledReq.add(key); continue }
       // 승인 파일: 없음 = approval-unknown(영구), 읽기·해석 오류 = 일시적(처리 표시 없이 다음 주기 재시도 — 코드 L2 r2)
@@ -217,10 +226,12 @@ function createManager(c, deps) {
     const src = path.join(P.receipts, id + '.json'); let raw; try { raw = fs.readFileSync(src, 'utf8') } catch (e) { return }
     try { const dst = path.join(P.receipts, 'done', id + '.json'); if (IS.publishExclusive(dst, raw) || fs.readFileSync(dst, 'utf8') === raw) fs.unlinkSync(src) } catch (e) { /* 다음 주기 */ }
   }
-  const readTranscript = deps.readTranscript || ((sid) => (c.txDir ? PR.readTranscriptStrict(path.join(c.txDir, sid + '.jsonl')) : { err: 'txdir-missing' }))
+  const readTranscript = deps.readTranscript || ((sid) => (c.txDir ? PR.readTranscriptStrict(path.join(c.txDir, sid + '.jsonl'), openNF) : { err: 'txdir-missing' }))
+  // 청구 접수 전 확인(Windows 배치): 원장 완료 작업의 영수증과 청구가 맞고, 번들을 미러로 수입·검증·CAS 전진했을 때만 접수
+  const acceptClaim = winMode ? MI.acceptFor({ ledger: L, project: c.project, mirror: c.mirror, branch, inbox: c.inbox, stateDir: c.stateDir, openNoFollow: openNF }) : null
   const subFpr = crypto.createHash('sha256').update(crypto.createPublicKey(deps.subPriv).export({ type: 'spki', format: 'der' })).digest('hex')
   function progressStep() {
-    return PR.tick({ ledger: L, c: { project: c.project, repoRead, repoSession, branch, stateDir: c.stateDir, evidenceVerified: c.evidenceVerified === true }, rp: deps.sessionRp || c.sessionRp, now, readTranscript, probe,
+    return PR.tick({ ledger: L, c: { project: c.project, repoRead, repoSession, branch, stateDir: c.stateDir, evidenceVerified: c.evidenceVerified === true }, rp: deps.sessionRp || c.sessionRp, now, readTranscript, probe, openNoFollow: openNF || undefined,
       readApproval: (id) => JSON.parse(fs.readFileSync(path.join(appDir, id + '.json'), 'utf8')), digest: (a) => X.digest(X.DOMAIN.aDigest, X.A_FIELDS, a), receiptOut, subPriv: deps.subPriv, subFpr })
   }
 
@@ -239,9 +250,11 @@ function createManager(c, deps) {
       if (r.hold === 'baseline-missing') al.raise('baseline-missing:' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 에 발사 기준이 없어 완료를 판정할 수 없습니다.`)
       if (r.reason && /^(done|fail|delivered|started):/.test(r.reason)) al.raise('progress-apply:' + r.task_id, `MAIA 관리기(${c.project}): 작업 ${r.task_id} 진행 기록 실패(${r.reason}).`)
     }
-    results.push(step('inbox', () => ({ received: I.receiveTick({ inbox: c.inbox, ledger: L, now }) })))
+    const ib = step('inbox', () => ({ received: winMode ? I.receiveTick({ inbox: c.inbox, ackDir: c.claimsAck, accept: acceptClaim, openNoFollow: openNF, ledger: L, now }) : I.receiveTick({ inbox: c.inbox, ledger: L, now }) })); results.push(ib)
+    // 접수 보류·충돌·거부는 사람 확인 대상(v0.3 코드 L2 r1): 사유 코드와 인계 ID 만 알린다(내용 반사 없음). 같은 키는 알림기가 6시간 억제.
+    for (const a of claimAlerts(c.project, ib.received)) al.raise(a.key, a.msg)
     results.push(deps.release ? step('release', () => ({ released: RL.releaseTick(L, { ...deps.release, exDir: c.exDir, now, publish: () => issuer.publishState() }) })) : { step: 'release', skipped: 'evidence-readers-missing' })
-    const nc = step('nextcycle', () => NC.convertDone({ ledger: L, inbox: c.inbox, handoffRoot: c.handoffRoot, area: c.area, project: c.project, repoDir: repoRead, synthetic: !!deps.synthetic, stateDir: c.stateDir })); results.push(nc)
+    const nc = step('nextcycle', () => NC.convertDone({ ledger: L, inbox: c.inbox, handoffRoot: c.handoffRoot, area: c.area, project: c.project, repoDir: winMode ? c.mirror : repoRead, openNoFollow: openNF || undefined, synthetic: !!deps.synthetic, stateDir: c.stateDir })); results.push(nc)
     // 신호가 된(또는 이미 된) 작업의 영수증은 receipts/done/ 으로(삭제 없음) — 커밋기가 다시 보지 않게. 실패 = 다음 주기(커밋기는 청구 존재로 이미 건너뛴다).
     for (const x of [...(nc.written || []), ...(nc.duplicate || [])]) archiveReceipt(x.task_id)
     if (dv) {
@@ -261,7 +274,13 @@ function createManager(c, deps) {
     return { at: iso(now()), results, alerts: al.flush() }
   }
 
-  return { tick, loadDelegation, receiptOut, buildApproval: (t, ev, pre, dv, ms, nonce) => buildApproval(c, t, ev, pre, dv, ms, nonce) }
+  return { tick, loadDelegation, receiptOut, acceptClaim, mirrorTip, winMode, buildApproval: (t, ev, pre, dv, ms, nonce) => buildApproval(c, t, ev, pre, dv, ms, nonce) }
+}
+
+// 접수 결과 중 사람 확인 대상 → 알림(키·문구). 사유 코드와 인계 ID 만(내용 반사 없음).
+const CLAIM_ALERT = new Set(['hold', 'conflict-marked', 'conflict', 'rejected', 'too-large', 'unreadable', 'not-file', 'inbox-unreadable', 'reject-record-failed', 'ledger-failed'])
+function claimAlerts(project, received) {
+  return (received || []).filter((x) => CLAIM_ALERT.has(x.status)).map((x) => ({ key: 'claim-' + x.status + ':' + (x.id || x.name || 'inbox') + ':' + (x.reason || ''), msg: `MAIA 관리기(${project}): 인계 청구 ${x.id || x.name || '(폴더)'} 접수 보류(${x.status}${x.reason ? ' ' + x.reason : ''}). 다음 신호가 멈춰 있습니다.` }))
 }
 
 // 텔레그램 알림(기존 MAIA 알림 설정 형식 {telegram_token, chat_id}). 설정이 없거나 읽기 실패 = 보내지 않음(false → 다음 주기 재시도).
@@ -285,6 +304,7 @@ function telegramNotifier(cfgFile, opts) {
 function readConfig(file) {
   const c = JSON.parse(fs.readFileSync(file, 'utf8'))
   for (const k of ['project', 'route', 'repo', 'ledgerDir', 'approvalDir', 'exDir', 'inbox', 'handoffRoot', 'area', 'stateDir', 'candDir', 'postDir', 'sendApprovalFile', 'author', 'subKeyFile', 'alertCfg']) if (typeof c[k] !== 'string' || !c[k]) throw new Error('config-missing:' + k)
+  for (const k of ['mirror', 'claimsAck', 'txDir']) if (k in c && (typeof c[k] !== 'string' || !c[k])) throw new Error('config-invalid:' + k)
   c.rp = { project: c.project, route: c.route }; c.repo = fs.realpathSync(c.repo); c.target = CP.TARGET
   return c
 }
@@ -297,17 +317,41 @@ function gitHead(repo) {
   const r = require('child_process').spawnSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true })
   const h = (r.stdout || '').trim(); if (!/^[0-9a-f]{40}$/.test(h)) throw new Error('head-unreadable'); return h
 }
-// 하위 키: 지금은 PEM 파일(U21 에서 maia-issuer DPAPI 복호화로 교체). 키 파일은 maia-issuer 계정 폴더에만 둔다(U9 ACL).
+// 하위 키(U21): *.dpapi = maia-issuer 계정 DPAPI(CurrentUser) 로 보호한 PKCS#8 PEM. powershell 이 파일을 직접 읽어 평문을 stdout 파이프로만 넘긴다
+//   (명령줄 인자에 암호문·평문 없음, 설계 v0.3 §5-7). 그 밖의 확장자 = PEM 파일(시험·이전 호환).
+const PS_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+const PS_UNPROTECT = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $b=[IO.File]::ReadAllBytes($env:MAIA_SUBKEY_FILE); $p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'); $o=[Console]::OpenStandardOutput(); $o.Write($p,0,$p.Length); $o.Flush()"
+const PS_PROTECT = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $i=[Console]::OpenStandardInput(); $m=New-Object IO.MemoryStream; $i.CopyTo($m); $p=[Security.Cryptography.ProtectedData]::Protect($m.ToArray(),$null,'CurrentUser'); [IO.File]::WriteAllBytes($env:MAIA_SUBKEY_FILE,$p)"
+function loadSubKey(file) {
+  if (!/\.dpapi$/i.test(file)) return crypto.createPrivateKey(fs.readFileSync(file))
+  const r = require('child_process').spawnSync(PS_EXE, ['-NoProfile', '-NonInteractive', '-Command', PS_UNPROTECT], { env: { ...process.env, MAIA_SUBKEY_FILE: file }, windowsHide: true, maxBuffer: 1 << 16, timeout: 30000 })
+  if (r.status !== 0 || !r.stdout || !r.stdout.length) throw new Error('subkey-unprotect')
+  try { return crypto.createPrivateKey(r.stdout) } finally { r.stdout.fill(0) }
+}
+// maia-issuer 계정으로 1회: 새 Ed25519 하위 키를 만들어 DPAPI 로 보호해 저장(배타 — 이미 있으면 거부), 위임서에 넣을 sub_key_spki·sub_key_fpr 만 출력.
+function provisionSubKey(file) {
+  if (fs.existsSync(file)) throw new Error('subkey-exists')
+  const kp = crypto.generateKeyPairSync('ed25519'); const pem = Buffer.from(kp.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const r = require('child_process').spawnSync(PS_EXE, ['-NoProfile', '-NonInteractive', '-Command', PS_PROTECT], { env: { ...process.env, MAIA_SUBKEY_FILE: file }, input: pem, windowsHide: true, timeout: 30000 })
+  pem.fill(0)
+  if (r.status !== 0 || !fs.existsSync(file)) throw new Error('subkey-protect')
+  const spki = kp.publicKey.export({ type: 'spki', format: 'der' })
+  const back = loadSubKey(file) // 되읽기 확인
+  if (!crypto.createPublicKey(back).export({ type: 'spki', format: 'der' }).equals(spki)) throw new Error('subkey-roundtrip')
+  return { sub_key_spki: spki.toString('base64'), sub_key_fpr: crypto.createHash('sha256').update(spki).digest('hex') }
+}
 function run(cfgFile, opts) {
   opts = opts || {}
   const c = readConfig(cfgFile)
   fs.mkdirSync(c.stateDir, { recursive: true, mode: 0o700 })
   const release = LF.acquire(path.join(c.stateDir, 'manager.lock'))
   if (!release) { console.error('already-running'); process.exitCode = 3; return null }
-  const subPriv = crypto.createPrivateKey(fs.readFileSync(c.subKeyFile))
+  const subPriv = loadSubKey(c.subKeyFile)
   const ledger = LG.openLedger(c.ledgerDir)
   const notify = telegramNotifier(c.alertCfg, { dry: !!process.env.MAIA_MANAGER_DRY })
-  const m = createManager(c, { ledger, subPriv, head: () => gitHead(c.repo), notify })
+  const head = c.mirror ? () => { const t = MI.tip(c.mirror, c.branch || 'maia/doc-one'); if (!t.head) throw new Error('head-unreadable'); return t.head } : () => gitHead(c.repo)
+  const m = createManager(c, { ledger, subPriv, head, notify })
   const once = () => { const r = m.tick(); appendLog(c.stateDir, r); return r }
   if (opts.once) { const r = once(); release(); return r }
   const iv = setInterval(once, LIMITS.TICK_MS); once()
@@ -331,7 +375,7 @@ function installScript(o) {
   ].join('\n')
 }
 
-module.exports = { createManager, buildApproval, telegramNotifier, installScript, readConfig, run, LIMITS }
+module.exports = { createManager, buildApproval, telegramNotifier, installScript, readConfig, run, loadSubKey, provisionSubKey, claimAlerts, LIMITS }
 
 if (require.main === module) {
   const a = process.argv.slice(2)

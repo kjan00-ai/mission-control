@@ -1,0 +1,154 @@
+{
+ "schema": "maia.a4-app-manifest.v1",
+ "entry": "scripts/maia-handoff/manager-main.cjs",
+ "files": [
+  {
+   "path": "scripts/maia-handoff/assign-label.cjs",
+   "sha256": "e2b56d05d09b6ee92f178e65fcc05e420c19dfb75b06c023a7c8ca637ac313da"
+  },
+  {
+   "path": "scripts/maia-handoff/autopilot.cjs",
+   "sha256": "5ba04c78f63931edd309eaa6f0f3b1533877882ebc0563c1f34b6c9b550253e7"
+  },
+  {
+   "path": "scripts/maia-handoff/cand-poster.cjs",
+   "sha256": "adec6c8b46eb69893c77a9fa179d7e16f6bbcccd16634df270a1d72560ba8079"
+  },
+  {
+   "path": "scripts/maia-handoff/candidates.cjs",
+   "sha256": "c1361a26a23dced112ecac6afd74ab6135c1df74e240113f0c7c846e8cbb44c0"
+  },
+  {
+   "path": "scripts/maia-handoff/channel-delivery.cjs",
+   "sha256": "cfdcecc79c8137b10d5a63d89dd88d5aaef429664a3c090c6532ebfb800b6838"
+  },
+  {
+   "path": "scripts/maia-handoff/delegation.cjs",
+   "sha256": "6371afbb351f98112ca521ebd6df4d68bd7b6aed1e325e90afb521cdfc5f397b"
+  },
+  {
+   "path": "scripts/maia-handoff/doc-one.cjs",
+   "sha256": "7a85baa15c22685ed19dac615b4a1696f872d8672d65a8f3e843cb0f1b9455bc"
+  },
+  {
+   "path": "scripts/maia-handoff/doccommit.cjs",
+   "sha256": "b52b2bddacfd7c2e692ce2d95f8842e0a8dd3e461d3b270aab1c6a8a3b3d40a4"
+  },
+  {
+   "path": "scripts/maia-handoff/gitguard.cjs",
+   "sha256": "59009604101473082174fd14718d8ab53fe9b32aff99a39f29e0304fc3f604b9"
+  },
+  {
+   "path": "scripts/maia-handoff/handoff-bus.cjs",
+   "sha256": "b5ebe645947f9c4f3ec28804123527f74170c5a5cba4c165e4813bb54eda6d41"
+  },
+  {
+   "path": "scripts/maia-handoff/inbox.cjs",
+   "sha256": "1c975f5061a131d101e6221c8710f02d18c8a481c4ff04390da2719ed8d9d8a3"
+  },
+  {
+   "path": "scripts/maia-handoff/issuer.cjs",
+   "sha256": "04f5f57f2857da5f04d8d04ed59c832ad571d3d08e25aa837ee3fa4276481022"
+  },
+  {
+   "path": "scripts/maia-handoff/ledger.cjs",
+   "sha256": "321a78ac2ab5beeb223d6b0abdfc1c523620961e4c30bfec49f84394dd4ce649"
+  },
+  {
+   "path": "scripts/maia-handoff/live-guard.cjs",
+   "sha256": "1ac668d5cff84f663f4581f180fe40e0deddbef4f8b67816e1dd8b3009580c18"
+  },
+  {
+   "path": "scripts/maia-handoff/live-runner.cjs",
+   "sha256": "5ff341159adcfc67b91516f11ce6a5c6c5679a919d2c13c59f369270cb00cc24"
+  },
+  {
+   "path": "scripts/maia-handoff/local-auto.cjs",
+   "sha256": "5ed279960b59fad105c9d8284e5fadd7d847a1fd2c3ac8acb43d8c546edc8db5"
+  },
+  {
+   "path": "scripts/maia-handoff/lockfile.cjs",
+   "sha256": "2732a03ecef5b8415232c01fe00a73443f6c30f42c5b82d2f1b4fe8b181ee3a0"
+  },
+  {
+   "path": "scripts/maia-handoff/manager-main.cjs",
+   "sha256": "11410824831fb439178167458c46954ba5fd1b49ce8a71531420ff502dab7c53"
+  },
+  {
+   "path": "scripts/maia-handoff/manager.cjs",
+   "sha256": "08a01c87fc7b6615d9c60a254617f07debc15b7658fbcd14239c5ac99fac444b"
+  },
+  {
+   "path": "scripts/maia-handoff/mirror.cjs",
+   "sha256": "1741b1e4900c250b23b43a4656bbfefcaf723aae8f9dd6792bd29e8f57b090eb"
+  },
+  {
+   "path": "scripts/maia-handoff/next-link.cjs",
+   "sha256": "37150206a2e60b0747a64951e2dd8bdf9bcb0720fe2831afe5e626108d46b98d"
+  },
+  {
+   "path": "scripts/maia-handoff/nextcycle.cjs",
+   "sha256": "f354553ca00bd44871b170e54f2388cf9678873a3200cadf002f409d36842f02"
+  },
+  {
+   "path": "scripts/maia-handoff/pathguard.cjs",
+   "sha256": "9d031ea216194b34ff5b299021878635809010d96a0d96416be52b78890789c7"
+  },
+  {
+   "path": "scripts/maia-handoff/permit.cjs",
+   "sha256": "553ea90c8fef3b6691dea932178cbc1cf289ccf97f0556801840040ac863f51b"
+  },
+  {
+   "path": "scripts/maia-handoff/progress.cjs",
+   "sha256": "7b4868ad95ec344869f88df08fec35a4ae237af392e60bac4e43aef52f794dac"
+  },
+  {
+   "path": "scripts/maia-handoff/receipt.cjs",
+   "sha256": "7fe6fe6a71485ef143012cc9b24898a12c5effb6a77786a42c35377123d42aa4"
+  },
+  {
+   "path": "scripts/maia-handoff/release.cjs",
+   "sha256": "fc059a0ab938401619528014fca0da91a81af4e7d512bc29a96aa9d8ffdc119a"
+  },
+  {
+   "path": "scripts/maia-handoff/route-profile.cjs",
+   "sha256": "d5a953f172ce37a8937122ad9097a639b3325e656d22c0510d2f5b8d048bc82d"
+  },
+  {
+   "path": "scripts/maia-handoff/saferead.cjs",
+   "sha256": "d14844665d20cff3386180fc254abbf1a0eb2ece29e91b91724367e993dd0727"
+  },
+  {
+   "path": "scripts/maia-handoff/slot-waiter.cjs",
+   "sha256": "936b66bb49eb8b420edc8a3c2ae31fad607e154d90a587448375890df4914629"
+  },
+  {
+   "path": "scripts/maia-handoff/stop-hook-bridge.cjs",
+   "sha256": "4e6f865f4d95c000e785b2104fe6701dc10341aa4255f006c1af21fd23107620"
+  },
+  {
+   "path": "scripts/maia-handoff/subjects.cjs",
+   "sha256": "a9be3b74dcb4461a0017e4ebd68762723dc6cc4d1f6bdb7096499670049d61d2"
+  },
+  {
+   "path": "scripts/maia-handoff/visible-handoff.cjs",
+   "sha256": "5a1db37874dcfc19bc04b072b72c05f19a8e67830cce9177b44049e305ceac9a"
+  },
+  {
+   "path": "scripts/maia-handoff/wake-adapter.cjs",
+   "sha256": "8335b904c4f7583e15b1620c331d2138eec60b08e0a4b514d8ea0d2a4f33f59d"
+  },
+  {
+   "path": "scripts/maia-handoff/wake-auto.cjs",
+   "sha256": "07cb943b7b655e325a4ae58d93b9bc71bfba7c17071c8df9bdb46c9f7e683b26"
+  },
+  {
+   "path": "scripts/maia-handoff/wake-sender.cjs",
+   "sha256": "8299634a0256b6dfc18b7d4c30f8ff85358ebacc2fb85ec07a4c4989603a586d"
+  },
+  {
+   "path": "scripts/mc-channel-proof/adapter.cjs",
+   "sha256": "0af5e12883314cdb325af50638898e86d254c4fbe3a5448d669c30ac4ba5d421"
+  }
+ ]
+}

@@ -29,6 +29,7 @@ const DOC_TABLE = Object.freeze({
   AIV_DESKTOP: { subject: 'AIV 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
   MD_DESKTOP: { subject: 'MD 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
   BC_DESKTOP: { subject: 'BC 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
+  MC_WIN: { subject: 'MC 다음 작업 연결 현황 — 채널 연결 원장(approvals/links)·기존 다음 작업 기록(handoff-bus NEXT_TASK)·승인 원장의 연결 상태와 빠진 지점을 저장소 안 문서만 읽고 정리', out_dir_rel: 'docs/multiagent/reports/doc-one' },
   SF_DESKTOP: { subject: 'SF 저장소 문서 현황 — 저장소 안 문서만 읽고 docs 구성과 최신 인수인계·작업 지시 문서의 위치를 정리', out_dir_rel: 'docs/maia/doc-one' },
 })
 function specFor(rp) {

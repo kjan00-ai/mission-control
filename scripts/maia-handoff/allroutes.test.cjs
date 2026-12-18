@@ -16,9 +16,12 @@ const ROUTES = Object.keys(R.PROFILES)
 const win = (name) => R.make(name, R.PROFILES[name].platform === 'win32' ? 'win32' : 'linux')
 
 test('모든 경로: 읽기 kind·사양(경로·작업 폴더 일치)·고정 해시·L2 정책·문서 1건 사양이 빠짐없이 있다', () => {
-  assert.deepStrictEqual(ROUTES.sort(), ['AIV_DESKTOP', 'BC_DESKTOP', 'MC_DESKTOP', 'MD_DESKTOP', 'SF_DESKTOP'])
+  assert.deepStrictEqual(ROUTES.sort(), ['AIV_DESKTOP', 'BC_DESKTOP', 'MC_DESKTOP', 'MC_WIN', 'MD_DESKTOP', 'SF_DESKTOP'])
+  // MC_WIN = A4 위임 전용(Windows 이전 설계 v0.3): 옛 읽기 큐 kind 없음, 문서 1건 kind 는 MC 와 같고 사양 해시는 경로가 달라 다르다
+  const mw = D.specFor(win('MC_WIN')); const md = D.specFor(R.make('MC_DESKTOP', 'linux'))
+  assert.strictEqual(BI.READ_KIND_BY_ROUTE.MC_WIN, undefined); assert.strictEqual(mw.kind, md.kind); assert.strictEqual(mw.project, 'MC'); assert.notStrictEqual(D.specSha(mw), D.specSha(md))
   const kinds = new Set(); const docKinds = new Set()
-  for (const name of ROUTES) {
+  for (const name of ROUTES.filter((r) => r !== 'MC_WIN')) {
     const pr = R.PROFILES[name]; const k = BI.READ_KIND_BY_ROUTE[name]
     assert.ok(k, name); assert.ok(!kinds.has(k)); kinds.add(k)
     const s = C.VISIBLE_SPECS[k]; assert.ok(s, k)

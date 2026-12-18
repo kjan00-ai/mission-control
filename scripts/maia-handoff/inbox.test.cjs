@@ -133,3 +133,36 @@ test('L2: 해소 뒤 수신함의 청구·ack 는 done/ 으로(삭제 없음) �
   assert.deepStrictEqual(fs.readdirSync(path.join(w.inbox, 'done')).sort(), ['H1.ack', 'H1.json']); assert.deepStrictEqual(w.recv(), [])
   assert.strictEqual(w.hand().size, 1)
 })
+
+// ---- 분리 배치(Windows 이전 설계 v0.3 §3.2): 수신은 청구 폴더를 읽기만, ack·거부 기록은 ackDir ----
+function splitWorld() {
+  const w = world(); w.ack = path.join(w.d, 'claims-ack'); fs.mkdirSync(w.ack)
+  w.s = IB.createSender({ inbox: w.inbox, outbox: w.outbox, ackDir: w.ack, now: () => w.clock.t })
+  w.recv = () => IB.receiveTick({ inbox: w.inbox, ackDir: w.ack, ledger: w.ledger, now: () => w.clock.t })
+  w.snap = () => fs.readdirSync(w.inbox).sort().map((n) => [n, fs.statSync(path.join(w.inbox, n)).isFile() ? fs.readFileSync(path.join(w.inbox, n), 'utf8') : 'dir'])
+  return w
+}
+test('분리 배치 정상: ack 는 ackDir 에만, 수신은 청구 폴더를 바꾸지 않음, 송신 해소 후 청구는 done/', () => {
+  const w = splitWorld(); w.s.claim(claimOf('H1')); w.s.tick()
+  const before = w.snap(); const r = w.recv(); assert.deepStrictEqual([st(r, 'H1'), r[0].recorded], ['acked', true])
+  assert.deepStrictEqual(w.snap(), before); assert.ok(fs.existsSync(path.join(w.ack, 'H1.ack'))); assert.ok(!fs.existsSync(path.join(w.inbox, 'H1.ack')))
+  assert.strictEqual(st(w.s.tick(), 'H1'), 'acked'); assert.ok(fs.existsSync(path.join(w.inbox, 'done', 'H1.json'))); assert.ok(fs.existsSync(path.join(w.ack, 'H1.ack')))
+  assert.deepStrictEqual(w.recv(), [])
+})
+test('분리 배치 거부: 원본은 그대로, 거부 기록(사유·해시만, 내용 없음)은 ackDir/rejected, 같은 바이트 재검사 = 기록 1건 유지, 송신은 rejected', () => {
+  const w = splitWorld(); w.s.claim(claimOf('H1')); w.s.tick()
+  const bad = fs.readFileSync(path.join(w.inbox, 'H1.json'), 'utf8').replace('"sess-1"', '"sess-2"') // 해시 불일치
+  fs.unlinkSync(path.join(w.inbox, 'H1.json')); fs.writeFileSync(path.join(w.inbox, 'H1.json'), bad)
+  const tf = path.join(w.inbox, '.tmp-1-x'); fs.writeFileSync(tf, 'p'); fs.utimesSync(tf, new Date(0), new Date(0))
+  const before = w.snap(); assert.strictEqual(st(w.recv(), 'H1'), 'rejected'); assert.deepStrictEqual(w.snap(), before) // 임시 파일도 그대로
+  const rs = fs.readdirSync(path.join(w.ack, 'rejected')); assert.deepStrictEqual(rs, ['H1.json.reason'])
+  const rec = fs.readFileSync(path.join(w.ack, 'rejected', rs[0]), 'utf8'); assert.ok(!rec.includes('sess-2')); assert.deepStrictEqual(Object.keys(JSON.parse(rec)).sort(), ['at', 'raw_sha', 'reason'])
+  assert.strictEqual(st(w.recv(), 'H1'), 'rejected-known'); assert.strictEqual(fs.readdirSync(path.join(w.ack, 'rejected')).length, 1)
+  fs.unlinkSync(path.join(w.inbox, 'H1.json')); fs.writeFileSync(path.join(w.inbox, 'H1.json'), bad)
+  assert.ok(['rejected', 'conflict'].includes(st(w.s.tick(), 'H1')))
+})
+test('분리 배치: 이름이 규칙 밖인 파일도 기록 이름은 고정 형식(원래 이름 반사 없음)', () => {
+  const w = splitWorld(); fs.writeFileSync(path.join(w.inbox, 'bad name.json'), '{}')
+  assert.strictEqual(w.recv()[0].status, 'rejected')
+  assert.ok(fs.readdirSync(path.join(w.ack, 'rejected')).every((n) => /^INVALID-[0-9a-f]{16}\.json\.reason$/.test(n)))
+})
