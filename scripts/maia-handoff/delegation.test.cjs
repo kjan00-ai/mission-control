@@ -92,7 +92,7 @@ test('정상 경로: D 검증 → 승인 검증 → 수량', () => {
 })
 
 test('OpenSSH 상호운용: ssh-keygen -Y sign 서명을 검증한다', (t) => {
-  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error) { t.skip('ssh-keygen 없음'); return }
+  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error && has.error.code === 'ENOENT') { t.skip('ssh-keygen 없음'); return }; assert.ok(!has.error, String(has.error))
   const d = tmp(); const kf = path.join(d, 'r')
   assert.strictEqual(spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', kf]).status, 0)
   const pubLine = fs.readFileSync(kf + '.pub', 'utf8').trim(); const pb = Buffer.from(pubLine.split(' ')[1], 'base64'); const fpr = X.sshFpr(pb)
@@ -105,7 +105,7 @@ test('OpenSSH 상호운용: ssh-keygen -Y sign 서명을 검증한다', (t) => {
 })
 
 test('역방향 상호운용: JS SSHSIG 를 ssh-keygen -Y verify 가 받는다', (t) => {
-  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error) { t.skip('ssh-keygen 없음'); return }
+  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error && has.error.code === 'ENOENT') { t.skip('ssh-keygen 없음'); return }; assert.ok(!has.error, String(has.error))
   const d = tmp(); const msg = Buffer.from('maia-interop', 'utf8'); const mf = path.join(d, 'm'); fs.writeFileSync(mf, msg)
   const b64 = jsSshsig(R, msg, X.NS.delegation)
   fs.writeFileSync(mf + '.sig', '-----BEGIN SSH SIGNATURE-----\n' + b64.match(/.{1,70}/g).join('\n') + '\n-----END SSH SIGNATURE-----\n')
@@ -277,7 +277,7 @@ test('L2 회귀: 상속 프로퍼티 이름의 L2 정책 거부', () => {
   const dv = goodD(); for (const bad of ['toString', 'constructor']) assert.strictEqual(vA(aRaw(dv, { l2_policy: bad }), dv).reason, 'a-l2-policy', bad)
 })
 test('L2 회귀: 루트 지문 = SSH 공개키 blob SHA-256 (독립 계산: ssh-keygen 출력 기준)', (t) => {
-  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error) { t.skip('ssh-keygen 없음'); return }
+  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error && has.error.code === 'ENOENT') { t.skip('ssh-keygen 없음'); return }; assert.ok(!has.error, String(has.error))
   const d = tmp(); const kf = path.join(d, 'r'); assert.strictEqual(spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', kf]).status, 0)
   const lf = spawnSync('ssh-keygen', ['-l', '-E', 'sha256', '-f', kf + '.pub'], { encoding: 'utf8' }).stdout // "256 SHA256:<base64 무패딩> ..."
   const b64 = lf.split(' ')[1].replace(/^SHA256:/, ''); const expectHex = Buffer.from(b64, 'base64').toString('hex')
@@ -317,4 +317,83 @@ test('v0.6 승인 v2: 선행 완료 시각 정규형·순서·72h 수명·커밋
     assert.strictEqual(vA(aRaw(dv, { [k]: v }), dv).reason, 'a-predecessor', k + '=' + v)
   // 서명 대상: 결합 필드를 바꾸면 서명 무효
   const t = JSON.parse(aRaw(dv)); t.predecessor_end_uuid = 'other-turn'; assert.strictEqual(vA(JSON.stringify(t), dv).reason, 'a-sig-invalid')
+})
+
+// ---- P-256 루트 키(2안 Android, 2026-12-18) ----
+const mp = (b) => { let v = Buffer.from(b); while (v.length > 1 && v[0] === 0 && !(v[1] & 0x80)) v = v.subarray(1); if (v[0] & 0x80) v = Buffer.concat([Buffer.alloc(1), v]); return v }
+function ecPubBlob(priv, app) {
+  const j = crypto.createPublicKey(priv).export({ format: 'jwk' }); const q = Buffer.concat([Buffer.from([4]), Buffer.from(j.x, 'base64url'), Buffer.from(j.y, 'base64url')])
+  const t = app ? 'sk-ecdsa-sha2-nistp256@openssh.com' : 'ecdsa-sha2-nistp256'
+  return Buffer.concat([X.wstr(Buffer.from(t)), X.wstr(Buffer.from('nistp256')), X.wstr(q), ...(app ? [X.wstr(Buffer.from(app))] : [])])
+}
+function ecSshsig(priv, message, ns, opt) {
+  opt = opt || {}; const halg = 'sha512'; const pb = opt.pub || ecPubBlob(priv, opt.app)
+  const mh = crypto.createHash(halg).update(message).digest()
+  const toSign = Buffer.concat([Buffer.from('SSHSIG'), X.wstr(Buffer.from(ns)), X.wstr(Buffer.alloc(0)), X.wstr(Buffer.from(halg)), X.wstr(mh)])
+  const t = opt.app ? 'sk-ecdsa-sha2-nistp256@openssh.com' : 'ecdsa-sha2-nistp256'
+  const flags = opt.flags === undefined ? 0x01 : opt.flags; const ctr = Buffer.alloc(4); ctr.writeUInt32BE(3)
+  const signed = opt.app ? Buffer.concat([crypto.createHash('sha256').update(Buffer.from(opt.app)).digest(), Buffer.from([flags]), ctr, crypto.createHash('sha256').update(toSign).digest()]) : toSign
+  const rs = crypto.sign('sha256', signed, { key: priv, dsaEncoding: 'ieee-p1363' })
+  const r = opt.rawR || mp(rs.subarray(0, 32)); const s = mp(rs.subarray(32))
+  const inner = Buffer.concat([X.wstr(r), X.wstr(s)])
+  const sigBlob = Buffer.concat([X.wstr(Buffer.from(t)), X.wstr(inner), ...(opt.app ? [Buffer.from([flags]), ctr] : [])])
+  const ver = Buffer.alloc(4); ver.writeUInt32BE(1)
+  return Buffer.concat([Buffer.from('SSHSIG'), ver, X.wstr(pb), X.wstr(Buffer.from(ns)), X.wstr(Buffer.alloc(0)), X.wstr(Buffer.from(halg)), X.wstr(sigBlob)]).toString('base64')
+}
+const EC = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+
+test('P-256: OpenSSH ecdsa-sha2-nistp256 서명을 검증하고, JS 서명(일반·sk)을 ssh-keygen 이 받는다', (t) => {
+  const has = spawnSync('ssh-keygen', ['-?'], { encoding: 'utf8' }); if (has.error && has.error.code === 'ENOENT') { t.skip('ssh-keygen 없음'); return }; assert.ok(!has.error, String(has.error))
+  const d = tmp(); const kf = path.join(d, 'r')
+  assert.strictEqual(spawnSync('ssh-keygen', ['-q', '-t', 'ecdsa', '-b', '256', '-N', '', '-f', kf]).status, 0)
+  const pb = Buffer.from(fs.readFileSync(kf + '.pub', 'utf8').trim().split(' ')[1], 'base64')
+  const msg = Buffer.from('{"domain":"x","v":[["a","한글"]]}', 'utf8'); const mf = path.join(d, 'm'); fs.writeFileSync(mf, msg)
+  for (let k = 0; k < 8; k++) { // r·s 앞자리 0x00 패딩이 섞이도록 여러 번
+    try { fs.unlinkSync(mf + '.sig') } catch (e) { /* 없음 */ }
+    const s = spawnSync('ssh-keygen', ['-Y', 'sign', '-f', kf, '-n', X.NS.delegation, mf], { encoding: 'utf8' }); assert.strictEqual(s.status, 0, s.stderr)
+    const b64 = fs.readFileSync(mf + '.sig', 'utf8').replace(/-----[^-]+-----/g, '').replace(/\s+/g, '')
+    const v = X.verifySshsig(b64, msg, X.NS.delegation); assert.strictEqual(v.ok, true, v.reason); assert.strictEqual(v.fpr, X.sshFpr(pb))
+    assert.strictEqual(X.verifySshsig(b64, Buffer.concat([msg, Buffer.from(' ')]), X.NS.delegation).reason, 'sshsig-invalid')
+  }
+  for (const app of [undefined, 'ssh:']) {
+    const b64 = ecSshsig(EC, msg, X.NS.delegation, { app }); fs.writeFileSync(mf + '.sig', '-----BEGIN SSH SIGNATURE-----\n' + b64.match(/.{1,70}/g).join('\n') + '\n-----END SSH SIGNATURE-----\n')
+    const allowed = path.join(d, 'allowed'); fs.writeFileSync(allowed, 'owner ' + (app ? 'sk-ecdsa-sha2-nistp256@openssh.com ' : 'ecdsa-sha2-nistp256 ') + ecPubBlob(EC, app).toString('base64') + '\n')
+    const r = spawnSync('ssh-keygen', ['-Y', 'verify', '-f', allowed, '-I', 'owner', '-n', X.NS.delegation, '-s', mf + '.sig'], { input: msg, encoding: 'utf8' })
+    assert.strictEqual(r.status, 0, (app || 'plain') + ' ' + r.stdout + r.stderr)
+    assert.strictEqual(X.verifySshsig(b64, msg, X.NS.delegation).ok, true)
+  }
+})
+
+test('P-256: sk 접촉 플래그·비정규 정수·다른 곡선·곡선 밖 점·지문 결합', () => {
+  const msg = Buffer.from('m')
+  const sk = X.verifySshsig(ecSshsig(EC, msg, 'n', { app: 'ssh:' }), msg, 'n'); assert.strictEqual(sk.ok, true, sk.reason); assert.strictEqual(sk.fpr, X.sshFpr(ecPubBlob(EC, 'ssh:')))
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { app: 'ssh:', flags: 0x04 }), msg, 'n').reason, 'sshsig-no-user-presence')
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n'), Buffer.from('x'), 'n').reason, 'sshsig-invalid')
+  // 형식 다운그레이드: sk 공개키에 일반 ECDSA 서명(접촉 플래그 없음), 일반 공개키에 Ed25519 형식 이름
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { pub: ecPubBlob(EC, 'ssh:') }), msg, 'n').reason, 'sshsig-sigtype')
+  // 비정규 mpint(불필요한 0x00 접두 — 다음 바이트 최상위 비트 0)
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { rawR: Buffer.concat([Buffer.from([0x00, 0x01]), crypto.randomBytes(31)]) }), msg, 'n').reason, 'sshsig-ssh-sig-int')
+  // 음수(최상위 비트) mpint
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { rawR: Buffer.concat([Buffer.from([0x80]), crypto.randomBytes(31)]) }), msg, 'n').reason, 'sshsig-ssh-sig-int')
+  // 다른 곡선 이름
+  const j = crypto.createPublicKey(EC).export({ format: 'jwk' }); const q = Buffer.concat([Buffer.from([4]), Buffer.from(j.x, 'base64url'), Buffer.from(j.y, 'base64url')])
+  const p384 = Buffer.concat([X.wstr(Buffer.from('ecdsa-sha2-nistp256')), X.wstr(Buffer.from('nistp384')), X.wstr(q)])
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { pub: p384 }), msg, 'n').reason, 'sshsig-ssh-pub')
+  // 곡선 밖 점
+  const off = Buffer.from(q); off[64] ^= 1
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { pub: Buffer.concat([X.wstr(Buffer.from('ecdsa-sha2-nistp256')), X.wstr(Buffer.from('nistp256')), X.wstr(off)]) }), msg, 'n').ok, false)
+  // nistp384 형식 자체는 미지원
+  assert.strictEqual(X.verifySshsig(ecSshsig(EC, msg, 'n', { pub: Buffer.concat([X.wstr(Buffer.from('ecdsa-sha2-nistp384')), X.wstr(Buffer.from('nistp384')), X.wstr(q)]) }), msg, 'n').reason, 'sshsig-ssh-pub-type')
+})
+
+test('P-256 루트로 서명한 위임서·철회 원장이 고정 지문 아래에서 검증된다(sk·일반)', () => {
+  for (const app of [undefined, 'ssh:']) {
+    const fpr = X.sshFpr(ecPubBlob(EC, app))
+    const d = dFields({ root_key_fpr: fpr }); d.sig = ecSshsig(EC, X.canon(X.DOMAIN.dSig, X.D_FIELDS, d), X.NS.delegation, { app })
+    const r = { schema: X.R_SCHEMA, seq: 1, prev_sha: X.GENESIS, target_type: 'delegation', target: 'D-OTHER', reason: 'test', at: iso(NOW - H) }
+    r.sig = ecSshsig(EC, X.canon(X.DOMAIN.rSig, X.R_FIELDS, r), X.NS.revocation, { app })
+    const rev = X.verifyRevocations([X.toJson(X.R_FIELDS, r)], fpr, null); assert.strictEqual(rev.ok, true, rev.reason)
+    const v = X.verifyDelegation(X.toJson(X.D_FIELDS, d), { rootFpr: fpr, rev, now: NOW }); assert.strictEqual(v.ok, true, (app || 'plain') + ' ' + v.reason)
+    assert.strictEqual(X.verifyDelegation(X.toJson(X.D_FIELDS, d), { rootFpr: R_FPR, rev: revOf([]), now: NOW }).ok, false) // 다른 고정 지문
+  }
 })

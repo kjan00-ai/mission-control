@@ -3,7 +3,8 @@
 // 이 모듈은 순수 검증만 한다: 파일·원장 쓰기, 네트워크, 키 생성 없음. 모든 함수는 { ok:true, ... } | { ok:false, reason } (fail-closed).
 //   - 정규 직렬화(§2.2): JSON.stringify({domain, v:[[필드,값],...]}), 고정 필드 순서, sig 제외. 값 = NFC 문자열 | 0 이상 정수 | 정렬·중복 없는 문자열 배열.
 //   - 엄격 파서: 평면 객체만, 중복 키·추가/누락 필드·부동소수·중첩 객체 거부.
-//   - 루트 키 R(대표, PC 밖 장치): SSHSIG(ssh-ed25519 또는 sk-ssh-ed25519@openssh.com, 후자는 사용자 접촉 플래그 필수). 지문 = SHA-256(SSH 공개키 blob) hex(사양 §2.2 — sk 키는 SPKI 가 없다), 설치 시 고정.
+//   - 루트 키 R(대표, PC 밖 장치): SSHSIG(ssh-ed25519·sk-ssh-ed25519@openssh.com·ecdsa-sha2-nistp256·sk-ecdsa-sha2-nistp256@openssh.com, sk 는 사용자 접촉 플래그 필수).
+//     P-256 = 2안(Android 보안 영역은 Ed25519 를 못 만든다, 2026-12-18 대표 결정). 서명값은 SSH mpint r·s(정규 인코딩만). 지문 = SHA-256(SSH 공개키 blob) hex(사양 §2.2 — sk 키는 SPKI 가 없다), 설치 시 고정.
 //     Kp 지문만 SPKI DER SHA-256.
 //   - 하위 키 Kp(프로젝트별): 원시 Ed25519, 공개키는 위임서 D 의 sub_key_spki 로 운반.
 //   - 철회 원장(§2.6): seq 1부터 연속, prev_sha 해시 체인, 항목마다 R 서명. 마지막으로 본 {seq, head} 보다 짧거나 갈라지면 거부(롤백·분기 탐지).
@@ -119,13 +120,29 @@ const digest = (domain, fields, obj) => sha(canon(domain, fields, obj, true))
 function rd(buf, st) { if (st.o + 4 > buf.length) throw new Error('ssh-short'); const len = buf.readUInt32BE(st.o); st.o += 4; if (len > buf.length - st.o) throw new Error('ssh-short'); const v = buf.subarray(st.o, st.o + len); st.o += len; return v }
 const wstr = (b) => { const l = Buffer.alloc(4); l.writeUInt32BE(b.length); return Buffer.concat([l, b]) }
 const edKey = (raw32) => crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(raw32).toString('base64url') }, format: 'jwk' })
-// SSH 공개키 blob → { type, pk(32), application? }
+// P-256 비압축 점(0x04‖X‖Y) → 공개키. 곡선 위에 없는 점은 createPublicKey 가 거부한다.
+const p256Key = (q) => crypto.createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: q.subarray(1, 33).toString('base64url'), y: q.subarray(33, 65).toString('base64url') }, format: 'jwk' })
+const ED_TYPES = new Set(['ssh-ed25519', 'sk-ssh-ed25519@openssh.com']); const EC_TYPES = new Set(['ecdsa-sha2-nistp256', 'sk-ecdsa-sha2-nistp256@openssh.com'])
+const isSk = (type) => type.startsWith('sk-')
+// SSH 공개키 blob → { type, pk(ed: 32 / ec: 65 비압축 점), application? }
 function parseSshPub(blob) {
   const st = { o: 0 }; const type = rd(blob, st).toString('latin1')
-  if (type === 'ssh-ed25519') { const pk = rd(blob, st); if (pk.length !== 32 || st.o !== blob.length) throw new Error('ssh-pub'); return { type, pk } }
-  if (type === 'sk-ssh-ed25519@openssh.com') { const pk = rd(blob, st); const app = rd(blob, st); if (pk.length !== 32 || st.o !== blob.length) throw new Error('ssh-pub'); return { type, pk, application: app } }
-  throw new Error('ssh-pub-type')
+  let pk
+  if (ED_TYPES.has(type)) { pk = rd(blob, st); if (pk.length !== 32) throw new Error('ssh-pub') }
+  else if (EC_TYPES.has(type)) { const curve = rd(blob, st).toString('latin1'); pk = rd(blob, st); if (curve !== 'nistp256' || pk.length !== 65 || pk[0] !== 0x04) throw new Error('ssh-pub') }
+  else throw new Error('ssh-pub-type')
+  const app = isSk(type) ? rd(blob, st) : undefined
+  if (st.o !== blob.length) throw new Error('ssh-pub')
+  return app === undefined ? { type, pk } : { type, pk, application: app }
 }
+// SSH mpint(양수, 정규 인코딩) → 32바이트 고정 길이. ECDSA r·s 용.
+function mpint32(b) {
+  if (b.length === 0 || b.length > 33 || (b[0] & 0x80)) throw new Error('ssh-sig-int')
+  if (b[0] === 0 && (b.length === 1 || !(b[1] & 0x80))) throw new Error('ssh-sig-int')
+  const v = b[0] === 0 ? b.subarray(1) : b; if (v.length > 32) throw new Error('ssh-sig-int')
+  return Buffer.concat([Buffer.alloc(32 - v.length), v])
+}
+function ecSig(raw) { const st = { o: 0 }; const r = mpint32(rd(raw, st)); const s = mpint32(rd(raw, st)); if (st.o !== raw.length) throw new Error('ssh-sig-int'); return Buffer.concat([r, s]) }
 const sshFpr = (pubBlob) => sha(pubBlob)
 // SSHSIG(binary) 검증. 반환 { ok, fpr } — fpr 은 서명에 실린 공개키의 지문. 고정 지문 대조는 호출자.
 function verifySshsig(sigB64, message, namespace) {
@@ -144,16 +161,18 @@ function verifySshsig(sigB64, message, namespace) {
     const mh = crypto.createHash(halg).update(message).digest()
     const toSign = Buffer.concat([Buffer.from('SSHSIG', 'latin1'), wstr(Buffer.from(ns, 'utf8')), wstr(reserved), wstr(Buffer.from(halg, 'latin1')), wstr(mh)])
     const s2 = { o: 0 }; const stype = rd(sigBlob, s2).toString('latin1'); const sig = rd(sigBlob, s2)
-    if (stype !== pub.type || sig.length !== 64) return no('sshsig-sigtype')
+    const ec = EC_TYPES.has(pub.type)
+    if (stype !== pub.type || (!ec && sig.length !== 64)) return no('sshsig-sigtype')
     let signed
-    if (pub.type === 'ssh-ed25519') { if (s2.o !== sigBlob.length) return no('sshsig-sig-trailing'); signed = toSign }
+    if (!isSk(pub.type)) { if (s2.o !== sigBlob.length) return no('sshsig-sig-trailing'); signed = toSign }
     else {
       if (s2.o + 5 !== sigBlob.length) return no('sshsig-sig-trailing')
       const flags = sigBlob[s2.o]; const counter = sigBlob.subarray(s2.o + 1, s2.o + 5)
       if ((flags & 0x01) !== 0x01) return no('sshsig-no-user-presence') // 하드웨어 키 접촉 없이 만든 서명 거부
       signed = Buffer.concat([crypto.createHash('sha256').update(pub.application).digest(), Buffer.from([flags]), counter, crypto.createHash('sha256').update(toSign).digest()])
     }
-    if (!crypto.verify(null, signed, edKey(pub.pk), sig)) return no('sshsig-invalid')
+    const ok = ec ? crypto.verify('sha256', signed, { key: p256Key(pub.pk), dsaEncoding: 'ieee-p1363' }, ecSig(sig)) : crypto.verify(null, signed, edKey(pub.pk), sig)
+    if (!ok) return no('sshsig-invalid')
     return { ok: true, fpr: sshFpr(pubBlob) }
   } catch (e) { return no(String(e && e.message || '').startsWith('ssh') ? 'sshsig-' + e.message : 'sshsig-error') }
 }
