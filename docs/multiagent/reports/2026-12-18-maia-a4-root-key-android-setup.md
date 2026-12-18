@@ -101,6 +101,20 @@ node ~/maia-phone-sign.cjs init 30
 - 3번에서 기대대로 거부되지 않으면, 2안의 보장 수준을 대표님과 다시 정한다.
 - 잠금 해제 유효 시간은 요청마다 사람이 확인하는 절차를 대신하지 않는다. 요청별 확인은 휴대폰 화면 승인이 맡는다.
 
+## U18 실측 결과 (2026-12-18, 대표님 휴대폰) — PASS
+
+| # | 결과 |
+|---|---|
+| 1 | 공개키·지문 `f238d77ac9b051b50b86e27b87c15beb925447641a5536539f7a3c7d4159fef9`. PC 재계산 지문·키 좌표가 `list -d` 와 일치. `pubkey` 자체 시험 통과 |
+| 2 | 시험 위임서 `D-MC-20261218-90`(시험 전용, 운영 미사용) 서명 → PC `attach` 통과, OpenSSH `ssh-keygen -Y verify` 별도 통과, 요청 바이트 1바이트 변조 시 거부 |
+| 3 | 잠금 해제 40초 후 `termux-keystore sign` 출력 0바이트(거부), 해제 직후 70바이트(서명). 도구는 0바이트를 "서명 출력 형식을 알 수 없음"으로 멈춘다 |
+| 4 | 틀린 8자 입력 시 서명 안 함 |
+| 5 | `inside_secure_hardware: true`, `user_authentication.required: true`, `enforced_by_secure_hardware: true`, `validity_duration_seconds: 30` |
+
+- 키는 이전 `init` 실행에서 만들어졌고 출력이 끝나기 전에 멈춘 것으로 보인다. `list -d` 로 생성 조건이 `init 30` 과 같음을 확인하고 재사용했다.
+- 이 휴대폰에서 node 첫 실행 때 `libcrypto.so.4` 누락 오류가 났다. `pkg upgrade` 후 `pkg install openssl nodejs` 로 해결했다(node v26.15.0).
+- 남은 일: 운영 루트 지문 고정 파일 설치(승인 묶음 C)와 첫 실제 위임서 서명은 별도 단계로 한다.
+
 ## 시험 근거 (로컬)
 
 - `scripts/maia-handoff/phone-sign.test.cjs`: termux-keystore 대역(`fixtures/fake-termux-keystore.cjs`)으로 종단 시험을 했다. 결과 11/11(코드 L2 r1·r2 재현 사례 포함: 하위 키 원문 표시·지문 대조, 허용 문자 목록,: 배열 경계 표시, 중복·비정규 바이트, 제어·양방향 문자, 알 수 없는 키 목록 형식).
