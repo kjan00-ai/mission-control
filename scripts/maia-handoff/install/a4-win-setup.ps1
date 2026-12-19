@@ -25,7 +25,8 @@ $Issuer = "$env:COMPUTERNAME\maia-issuer"
 $Ai = "$env:COMPUTERNAME\$AiUser"
 $SYS = '*S-1-5-18'; $ADM = '*S-1-5-32-544'
 
-function Fail($m) { Write-Host "중단: $m" -ForegroundColor Red; exit 1 }
+# exit 는 대표님 PowerShell 창 자체를 닫는다(M1 실측 2026-12-20) → 예외로 멈추고 창은 남긴다
+function Fail($m) { Write-Host "중단: $m" -ForegroundColor Red; throw "MAIA 설치 중단: $m" }
 function Need-Admin {
   $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
   if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Fail '관리자 PowerShell 에서 실행하세요.' }
@@ -34,17 +35,16 @@ function Need-Admin {
   try { Get-LocalUser -Name $AiUser | Out-Null } catch { Fail "AI 계정 $AiUser 이 없습니다." }
 }
 function Ic([string]$path, [string[]]$a) { & icacls.exe $path @a | Out-Null; if ($LASTEXITCODE -ne 0) { Fail "icacls 실패: $path $($a -join ' ')" } }
-# 폴더 하나: 상속 끊기 → 소유자 → 명시 권한(기존 명시 ACE 모두 교체)
+# 폴더 하나: 소유자 → 명시 권한 → 상속 끊기. 순서가 중요하다 — 상속을 먼저 끊으면 DACL 이 비어
+# 다음 단계(소유자 변경)가 거부된다(M1 실측 2026-12-20). 새로 만든 폴더만 받는다(기존 명시 ACE 없음, 남는 계정은 verify 가 잡는다).
 function Set-Dir([string]$path, [string]$owner, [string[]]$grants) {
-  if (-not (Test-Path -LiteralPath $path)) { New-Item -ItemType Directory -Path $path | Out-Null }
+  if (Test-Path -LiteralPath $path) { Fail "이미 있는 폴더입니다(새로 만든 폴더만 받음): $path" }
+  New-Item -ItemType Directory -Path $path | Out-Null
   $it = Get-Item -LiteralPath $path -Force
   if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) { Fail "재분석 지점(링크)입니다: $path" }
-  Ic $path @('/inheritance:r')
   Ic $path @('/setowner', $owner)
-  $acl = Get-Acl -LiteralPath $path
-  foreach ($r in @($acl.Access)) { if (-not $r.IsInherited) { [void]$acl.RemoveAccessRuleSpecific($r) } }
-  Set-Acl -LiteralPath $path -AclObject $acl
   Ic $path (@('/grant:r') + $grants)
+  Ic $path @('/inheritance:r')
 }
 $FullBoth = @("${SYS}:(OI)(CI)F", "${ADM}:(OI)(CI)F")
 
@@ -204,7 +204,7 @@ function Do-Verify {
     }
   }
   if (-not $base) { Write-Host '  (설치 직후 권한 기록이 없어 그 대조는 건너뜀)' -ForegroundColor Yellow }
-  if ($bad -eq 0) { Write-Host '검증 통과: 소유자·상속·권한이 표와 맞습니다.' -ForegroundColor Green } else { Write-Host "어긋남 $bad 건" -ForegroundColor Red; exit 2 }
+  if ($bad -eq 0) { Write-Host '검증 통과: 소유자·상속·권한이 표와 맞습니다.' -ForegroundColor Green } else { Write-Host "어긋남 $bad 건" -ForegroundColor Red; throw "MAIA 검증 어긋남 $bad 건" }
 }
 
 Need-Admin
